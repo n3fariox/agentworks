@@ -29,10 +29,32 @@ pub fn key_present(provider: &str) -> bool {
 pub fn use_api_key() -> bool {
     std::env::var("AGENTWORKS_AUTH_MODE").is_ok_and(|mode| mode == "api_key")
 }
+fn repo_root_from_cwd() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BUILD_WORKSPACE_DIRECTORY")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+    {
+        return dir;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return PathBuf::from(".");
+    };
+    let mut top_cargo = None;
+    for dir in cwd.ancestors() {
+        if dir.join("MODULE.bazel").is_file() || dir.join("Cargo.lock").is_file() {
+            return dir.to_path_buf();
+        }
+        if dir.join("Cargo.toml").is_file() {
+            top_cargo = Some(dir.to_path_buf());
+        }
+    }
+    top_cargo.unwrap_or(cwd)
+}
+
 pub fn runtime_root() -> PathBuf {
     std::env::var_os("AGENTWORKS_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")))
+        .unwrap_or_else(repo_root_from_cwd)
 }
 /// Test hook: an ACP agent executable that stands in for the Claude/Codex bridges.
 fn acp_override() -> Option<PathBuf> {

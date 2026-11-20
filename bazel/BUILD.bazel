@@ -1,0 +1,26 @@
+load(":ghostty.bzl", "ghostty_vt_lib")
+
+package(default_visibility = ["//visibility:public"])
+
+platform(
+    name = "linux_x86_64_gnu228",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+        "@zig_sdk//libc:gnu.2.28",
+    ],
+)
+
+platform(
+    name = "windows_x86_64",
+    constraint_values = [
+        "@platforms//os:windows",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+ghostty_vt_lib(
+    name = "ghostty_vt",
+    ghostty_srcs = ["@ghostty//:srcs"],
+    zig_system_srcs = ["@ghostty_zig_system//:srcs"],
+)

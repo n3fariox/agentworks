@@ -31,8 +31,13 @@ rust_test(
     ] + all_crate_deps(normal = True, normal_dev = True),
     compile_data = [
         "//tests:fixtures/bazel-events.json",
+    ],
+    data = [
         "//tests:fixtures/bazel-progress-events.json",
     ],
+    env = {
+        "AGENTWORKS_BAZEL_PROGRESS_EVENTS": "$(rootpath //tests:fixtures/bazel-progress-events.json)",
+    },
 )
 
 rust_test(

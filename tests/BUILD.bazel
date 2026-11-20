@@ -1,0 +1,9 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "claude-acp.test.py",
+    "codex-acp.test.py",
+    "fixtures/bazel-events.json",
+    "fixtures/bazel-progress-events.json",
+    "fixtures/codex-quota.mjs",
+])

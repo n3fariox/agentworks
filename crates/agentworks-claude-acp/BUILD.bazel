@@ -1,0 +1,27 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "agentworks-claude-acp",
+    srcs = ["src/lib.rs"],
+    aliases = aliases(),
+    crate_name = "agentworks_claude_acp",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.0",
+    deps = all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "agentworks-claude-acp-bin",
+    srcs = ["src/bin/agentworks-claude-acp.rs"],
+    aliases = aliases(),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.0",
+    deps = [":agentworks-claude-acp"] + all_crate_deps(normal = True),
+)

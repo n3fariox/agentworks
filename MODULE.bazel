@@ -1,0 +1,85 @@
+module(
+    name = "agentworks",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "rules_cc", version = "0.2.22")
+bazel_dep(name = "rules_rust", version = "0.75.0")
+single_version_override(
+    module_name = "rules_rust",
+    patch_strip = 1,
+    patches = [
+        "//bazel:rules_rust-proc-macro-root.patch",
+        "//bazel:rules_rust-use-bootstrap.patch",
+    ],
+)
+bazel_dep(name = "rules_zig", version = "0.17.0")
+bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
+bazel_dep(name = "rules_nodejs", version = "6.7.3", dev_dependency = True)
+
+# Hermetic C/C++ toolchain via zig cc (Linux and Windows).
+zig_cc = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
+use_repo(zig_cc, "zig_sdk")
+
+register_toolchains(
+    "@zig_sdk//libc_aware/toolchain/...",
+    "@zig_sdk//toolchain/...",
+)
+
+# Hermetic Zig 0.15.2 toolchain for building libghostty-vt.
+zig = use_extension("@rules_zig//zig:extensions.bzl", "zig")
+zig.toolchain(zig_version = "0.15.2")
+use_repo(zig, "zig_toolchains")
+register_toolchains("@zig_toolchains//:all")
+
+# Pinned Rust toolchain matching rust-toolchain.toml / mise.toml.
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    versions = ["1.98.1"],
+)
+use_repo(rust, "rust_toolchains")
+register_toolchains("@rust_toolchains//:all")
+
+# Hermetic Node.js toolchain for JS test fixtures under --incompatible_strict_action_env.
+node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node", dev_dependency = True)
+node.toolchain(node_version = "24.11.0")
+use_repo(node, "nodejs_toolchains", "nodejs_host")
+register_toolchains("@nodejs_toolchains//:all")
+
+# Pre-fetched Ghostty source + Zig package deps for hermetic libghostty-vt build.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "ghostty",
+    build_file_content = """
+package(default_visibility = ["//visibility:public"])
+filegroup(
+    name = "srcs",
+    srcs = glob(["**"]),
+)
+""",
+    sha256 = "fb4b2f9ffa0af125983041fdbe4ef94d3fa79fb9f2d22b9c213c0e3847a866b6",
+    strip_prefix = "ghostty-a887df42c56f6de86c0fe6da9c4eeca37931e083",
+    urls = ["https://github.com/ghostty-org/ghostty/archive/a887df42c56f6de86c0fe6da9c4eeca37931e083.tar.gz"],
+)
+
+ghostty_zig_system_repo = use_repo_rule("//bazel:ghostty_deps.bzl", "ghostty_zig_system_repo")
+
+ghostty_zig_system_repo(name = "ghostty_zig_system")
+
+# Cargo workspace + vendored crates from Cargo.lock.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.annotation(
+    crate = "libghostty-vt-sys",
+    gen_build_script = "off",
+    deps = ["@@//bazel:ghostty_vt"],
+)
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = ["//:Cargo.toml"],
+)
+use_repo(crate, "crates")

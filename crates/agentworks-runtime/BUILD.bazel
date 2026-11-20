@@ -1,0 +1,59 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+genrule(
+    name = "build_env",
+    outs = ["build.env"],
+    cmd = """
+num=$$(awk '$$1 == "STABLE_AGENTWORKS_BUILD_NUMBER" {print $$2}' bazel-out/stable-status.txt 2>/dev/null || true)
+if [ -n "$$num" ] && [ "$$num" != "dev" ]; then
+  echo "AGENTWORKS_BUILD=0.1.$$num" > $@
+else
+  echo "AGENTWORKS_BUILD=0.1.0-dev" > $@
+fi
+""",
+    stamp = 1,
+)
+
+rust_library(
+    name = "agentworks-runtime",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = ["goose"],
+    crate_name = "agentworks_runtime",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":build_env"],
+    version = "0.1.0",
+    deps = [
+        "//crates/agentworks-terminal",
+        "//crates/agentworks-workspace",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "unit_test",
+    crate = ":agentworks-runtime",
+)
+
+rust_test(
+    name = "discovery_test",
+    srcs = ["tests/discovery.rs"],
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [":agentworks-runtime"] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

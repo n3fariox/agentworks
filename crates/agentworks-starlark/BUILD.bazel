@@ -1,0 +1,96 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "agentworks-starlark",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    aliases = aliases(),
+    compile_data = glob([
+        "host/*.star",
+        "scripts/*.star",
+    ]),
+    crate_name = "agentworks_starlark",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.0",
+    deps = all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "agentworks-starlark-worker",
+    srcs = ["src/bin/worker.rs"],
+    aliases = aliases(),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.0",
+    deps = [":agentworks-starlark"] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "unit_test",
+    crate = ":agentworks-starlark",
+)
+
+rust_test(
+    name = "parser_test",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/parser.rs",
+    ],
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    compile_data = [
+        "scripts/bazel_progress.star",
+        "scripts/check_then_fix.star",
+        "//tests:fixtures/bazel-events.json",
+    ],
+    crate_root = "tests/parser.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [":agentworks-starlark"] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "worker_test",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/worker.rs",
+    ],
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    compile_data = [
+        "scripts/bazel_progress.star",
+        "scripts/check_then_fix.star",
+    ],
+    crate_root = "tests/worker.rs",
+    data = [":agentworks-starlark-worker"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    rustc_env = {
+        "CARGO_BIN_EXE_agentworks-starlark-worker": "$(rootpath :agentworks-starlark-worker)",
+    },
+    deps = [":agentworks-starlark"] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

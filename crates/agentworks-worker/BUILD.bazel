@@ -1,0 +1,45 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_WORKSPACE_DEPS = [
+    "//crates/agentworks-claude-acp",
+    "//crates/agentworks-codex-acp",
+    "//crates/agentworks-demo-acp",
+    "//crates/agentworks-goose-acp",
+    "//crates/agentworks-runtime",
+]
+
+rust_library(
+    name = "agentworks-worker",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = aliases(),
+    crate_features = ["goose"],
+    crate_name = "agentworks_worker",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.0",
+    deps = _WORKSPACE_DEPS + all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "agentworks-worker-bin",
+    srcs = ["src/main.rs"],
+    aliases = aliases(),
+    crate_features = ["goose"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.0",
+    deps = [":agentworks-worker"] + _WORKSPACE_DEPS + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "unit_test",
+    crate = ":agentworks-worker",
+)

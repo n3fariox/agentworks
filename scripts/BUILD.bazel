@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "embedded_scripts",
+    srcs = [
+        "remote-runtime/install.sh",
+        "remote-runtime/launch",
+        "remote-runtime/launch.cmd",
+        "service/agentworks.service.in",
+    ],
+)

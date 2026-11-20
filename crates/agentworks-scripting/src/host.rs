@@ -753,23 +753,24 @@ mod tests {
                 published.push(p);
             }
         }
+        let path = std::env::var_os("AGENTWORKS_BAZEL_PROGRESS_EVENTS")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("CARGO_MANIFEST_DIR")
+                    .map(|d| std::path::PathBuf::from(d).join("../../tests/fixtures/bazel-progress-events.json"))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("tests/fixtures/bazel-progress-events.json"));
         let actual = serde_json::to_string_pretty(&published).unwrap() + "\n";
         if std::env::var_os("UPDATE_GOLDEN").is_some() {
-            let manifest =
-                option_env!("CARGO_MANIFEST_DIR").expect("regenerate golden fixtures with Cargo");
-            let path = std::path::Path::new(manifest)
-                .join("../../tests/fixtures/bazel-progress-events.json");
-            std::fs::write(path, &actual).unwrap();
+            std::fs::write(&path, &actual).unwrap();
         } else {
             // JSON object key order is deliberately not checked: standalone and
             // unified builds can enable different serde_json map features.
             // Regenerate with the server selected too to preserve the fixture's
             // existing key order rather than introducing whole-file churn.
+            let expected = std::fs::read_to_string(&path).unwrap();
             assert_eq!(
-                serde_json::from_str::<Value>(include_str!(
-                    "../../../tests/fixtures/bazel-progress-events.json"
-                ))
-                .unwrap(),
+                serde_json::from_str::<Value>(&expected).unwrap(),
                 Value::Array(published.clone()),
                 "regenerate with UPDATE_GOLDEN=1 scripts/mise-cargo.sh test --locked -p agentworks -p agentworks-scripting u05_fixture"
             );

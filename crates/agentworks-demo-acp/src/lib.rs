@@ -133,9 +133,28 @@ fn is_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
 }
 fn runtime_root() -> PathBuf {
-    std::env::var_os("AGENTWORKS_RUNTIME_DIR")
+    if let Some(dir) = std::env::var_os("AGENTWORKS_RUNTIME_DIR").map(PathBuf::from) {
+        return dir;
+    }
+    if let Some(dir) = std::env::var_os("BUILD_WORKSPACE_DIRECTORY")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")))
+        .filter(|p| p.is_dir())
+    {
+        return dir;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return PathBuf::from(".");
+    };
+    let mut top_cargo = None;
+    for dir in cwd.ancestors() {
+        if dir.join("MODULE.bazel").is_file() || dir.join("Cargo.lock").is_file() {
+            return dir.to_path_buf();
+        }
+        if dir.join("Cargo.toml").is_file() {
+            top_cargo = Some(dir.to_path_buf());
+        }
+    }
+    top_cargo.unwrap_or(cwd)
 }
 fn system_prompt(params: &Value) -> Option<String> {
     let text: Vec<&str> = params["systemPrompt"]["content"]

@@ -811,7 +811,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let catalog_path = std::env::var_os("AGENTWORKS_CATALOG_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            agentworks_runtime::provider::runtime_root()
                 // Never the live service's store: install requires explicit paths in service.env.
                 .join(".agentworks/dev/catalog.json")
         });
