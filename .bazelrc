@@ -5,5 +5,4 @@ build --dynamic_mode=off
 build --workspace_status_command=bazel/workspace_status.sh
 build --host_platform=//bazel:linux_x86_64_gnu228
 build --platforms=//bazel:linux_x86_64_gnu228
-build:windows --platforms=//bazel:windows_x86_64
 test --test_output=errors
