@@ -4,7 +4,7 @@
 
 - **Bazel is used for incremental local testing** across worktrees:
   - Run `bazel test //crates/...` for the Rust workspace test suite, or target individual crates (for example `bazel test //crates/agentworks-presentation:unit_test //crates/agentworks-scripting:unit_test`).
-  - `.bazelrc` enables `--disk_cache=~/.cache/bazel-disk-cache` and isolated per-worktree output bases, so concurrent builds in separate git worktrees share compiled artifacts safely.
+  - Bazel uses isolated per-worktree output bases and a shared disk cache, so concurrent builds in separate git worktrees share compiled artifacts safely.
   - See [bazel/README.md](bazel/README.md) for toolchain details and current Bazel limitations.
 
 - **Cargo is the official release build path:**

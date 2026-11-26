@@ -4,7 +4,7 @@ Agentworks supports building and testing with Bazel (`bazel test //crates/...`) 
 
 ## Caching across worktrees
 
-`.bazelrc` configures `--disk_cache=~/.cache/bazel-disk-cache` so compiled crates and native artifacts (`libghostty-vt`, `aws-lc-sys`, `libsqlite3-sys`, `ring`, `zstd-sys`) are shared across git worktrees.
+Bazel uses isolated per-worktree output bases and a shared disk cache configured outside the repository so compiled crates and native artifacts (`libghostty-vt`, `aws-lc-sys`, `libsqlite3-sys`, `ring`, `zstd-sys`) are shared safely across git worktrees.
 
 ## `rules_rust` patches
 

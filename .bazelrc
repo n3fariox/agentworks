@@ -1,5 +1,4 @@
-build --symlink_prefix=.cache/bazel-
-build --disk_cache=~/.cache/bazel-disk-cache
+build --symlink_prefix=.bazel/
 build --incompatible_strict_action_env
 build --dynamic_mode=off
 build --workspace_status_command=bazel/workspace_status.sh
