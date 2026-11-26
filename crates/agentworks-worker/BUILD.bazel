@@ -11,6 +11,7 @@ _WORKSPACE_DEPS = [
     "//crates/agentworks-demo-acp",
     "//crates/agentworks-goose-acp",
     "//crates/agentworks-runtime",
+    "//crates/agentworks-secrets",
 ]
 
 rust_library(
