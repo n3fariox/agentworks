@@ -1,5 +1,9 @@
 //! Session secrets: sealed values and their assignments to sessions. Values arrive and
 //! leave sealed; encryption, validation and assignment rules are in agentworks-secrets.
+//!
+//! Service credentials live in their own table, keyed by the part of Agentworks that
+//! owns them (for example `octobot:<server>`). No assignment can reference that table,
+//! so they are never listed to, assigned to or released for a session.
 use crate::Store;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -73,6 +77,12 @@ fn audit(db: &Connection, action: &str, name: &str, now: i64) -> rusqlite::Resul
         params![action, format!("secret:{name}"), now],
     )
 }
+fn service_audit(db: &Connection, action: &str, owner: &str, now: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES ('human',?1,?2,'ok',?3)",
+        params![action, format!("service:{owner}"), now],
+    )
+}
 fn assignments(db: &Connection, session: &str) -> rusqlite::Result<Vec<SecretAssignment>> {
     db.prepare("SELECT a.secret_id,s.name,a.delivery,a.delegation,a.approval,a.origin FROM session_secrets a JOIN secrets s ON s.id=a.secret_id WHERE a.session_id=?1 ORDER BY s.name")?
         .query_map([session], |r| {
@@ -89,6 +99,81 @@ fn assignments(db: &Connection, session: &str) -> rusqlite::Result<Vec<SecretAss
 }
 
 impl Store {
+    /// A service credential as nonce‖ciphertext‖tag.
+    pub fn service_credential(&self, owner: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.connection
+            .query_row(
+                "SELECT nonce,value FROM service_credentials WHERE owner=?1",
+                [owner],
+                |r| {
+                    let mut sealed: Vec<u8> = r.get(0)?;
+                    sealed.extend(r.get::<_, Vec<u8>>(1)?);
+                    Ok(sealed)
+                },
+            )
+            .optional()
+    }
+    /// Owners of the stored service credentials that start with `prefix`.
+    pub fn service_credential_owners(&self, prefix: &str) -> rusqlite::Result<Vec<String>> {
+        self.connection
+            .prepare("SELECT owner FROM service_credentials WHERE substr(owner,1,length(?1))=?1 ORDER BY owner")?
+            .query_map([prefix], |r| r.get(0))?
+            .collect()
+    }
+    /// Stores or replaces a service credential, with its audit record.
+    pub fn set_service_credential(
+        &mut self,
+        owner: &str,
+        value: &SealedValue<'_>,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let tx = self.connection.transaction()?;
+        tx.execute(
+            "INSERT INTO service_credentials(owner,nonce,value,length,created,updated) VALUES (?1,?2,?3,?4,?5,?5)
+             ON CONFLICT(owner) DO UPDATE SET nonce=excluded.nonce,value=excluded.value,length=excluded.length,updated=excluded.updated",
+            params![owner, value.nonce, value.body, value.length as i64, now],
+        )?;
+        service_audit(&tx, "service.set", owner, now)?;
+        tx.commit()
+    }
+    /// Deletes a service credential and records the audit. False when it did not exist.
+    pub fn delete_service_credential(&mut self, owner: &str, now: i64) -> rusqlite::Result<bool> {
+        let tx = self.connection.transaction()?;
+        if tx.execute("DELETE FROM service_credentials WHERE owner=?1", [owner])? == 0 {
+            return Ok(false);
+        }
+        service_audit(&tx, "service.delete", owner, now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+    /// As `reseal_secrets`, for service credentials: `reseal` gets each owner and sealed
+    /// value. Runs in one transaction.
+    pub fn reseal_service_credentials<E: From<rusqlite::Error>>(
+        &mut self,
+        reseal: impl Fn(&str, &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, E>,
+    ) -> Result<usize, E> {
+        let tx = self.connection.transaction()?;
+        let rows: Vec<(String, Vec<u8>)> = tx
+            .prepare("SELECT owner,nonce,value FROM service_credentials")?
+            .query_map([], |r| {
+                let mut sealed: Vec<u8> = r.get(1)?;
+                sealed.extend(r.get::<_, Vec<u8>>(2)?);
+                Ok((r.get(0)?, sealed))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut changed = 0;
+        for (owner, sealed) in &rows {
+            if let Some((nonce, body)) = reseal(owner, sealed)? {
+                tx.execute(
+                    "UPDATE service_credentials SET nonce=?2,value=?3 WHERE owner=?1",
+                    params![owner, nonce, body],
+                )?;
+                changed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
     /// Every secret, by name.
     pub fn secrets(&self) -> rusqlite::Result<Vec<SealedSecret>> {
         self.connection
@@ -295,6 +380,54 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
+    }
+
+    #[test]
+    fn service_credentials_are_kept_apart_from_session_secrets() {
+        let mut db = Store::memory().unwrap();
+        db.set_service_credential("octobot:a", &value(b"nnkey"), 1)
+            .unwrap();
+        db.set_service_credential("octobot:b", &value(b"nnold"), 1)
+            .unwrap();
+        db.set_service_credential("octobot:b", &value(b"nnnew"), 2)
+            .unwrap();
+        db.set_service_credential("provider:x", &value(b"nnapi"), 2)
+            .unwrap();
+        assert_eq!(
+            db.service_credential("octobot:b").unwrap().unwrap(),
+            b"nnnew"
+        );
+        assert_eq!(db.service_credential("octobot:c").unwrap(), None);
+        assert_eq!(
+            db.service_credential_owners("octobot:").unwrap(),
+            ["octobot:a", "octobot:b"]
+        );
+        assert!(db.secrets().unwrap().is_empty(), "never listed as a secret");
+        let changed = db
+            .reseal_service_credentials::<rusqlite::Error>(|owner, sealed| {
+                Ok((owner != "provider:x")
+                    .then(|| (b"NN".to_vec(), sealed[2..].to_ascii_uppercase())))
+            })
+            .unwrap();
+        assert_eq!(changed, 2);
+        assert_eq!(
+            db.service_credential("octobot:a").unwrap().unwrap(),
+            b"NNKEY"
+        );
+        assert_eq!(
+            db.service_credential("provider:x").unwrap().unwrap(),
+            b"nnapi"
+        );
+        assert!(db.delete_service_credential("octobot:a", 3).unwrap());
+        assert!(!db.delete_service_credential("octobot:a", 3).unwrap());
+        assert_eq!(
+            audits(&db)
+                .iter()
+                .filter(|(a, _)| a.starts_with("service."))
+                .count(),
+            5
+        );
+        assert!(audits(&db).contains(&("service.delete".into(), "service:octobot:a".into())));
     }
 
     #[test]

@@ -138,7 +138,7 @@ fn peek() -> Option<Arc<Vault>> {
         _ => None,
     })
 }
-fn is_locked() -> bool {
+pub(crate) fn is_locked() -> bool {
     STORAGE
         .get()
         .is_some_and(|s| matches!(&*s.state.lock().unwrap(), VaultState::Locked))
@@ -193,6 +193,20 @@ fn complete_rotation(app: &App, storage: &Storage, vault: Arc<Vault>) -> mail::R
             Some(Err(error)) => Err(Failure::Seal(error)),
         }
     })?;
+    // Until the previous key is dropped below, values open under either key, so a crash
+    // between the two transactions loses nothing.
+    let changed = changed
+        + app
+            .store
+            .lock()
+            .unwrap()
+            .reseal_service_credentials(|owner, sealed| {
+                match vault.reseal_service(owner, sealed) {
+                    None => Ok(None),
+                    Some(Ok(sealed)) => Ok(Some(sealed)),
+                    Some(Err(error)) => Err(Failure::Seal(error)),
+                }
+            })?;
     let finished = Arc::new(
         vault
             .finish_rotation(&storage.path)
@@ -256,6 +270,88 @@ async fn rotate(
     touch(storage);
     audit_human(app, "secrets.rotate", "started")?;
     complete_rotation(app, storage, rotated)
+}
+
+/// Why a service credential could not be read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServiceCredentialError {
+    /// Secrets are locked; unlocking makes it readable.
+    Locked,
+    /// Nothing is stored for this owner.
+    Missing,
+    /// Stored under a different key file; it must be entered again.
+    NeedsReentry,
+    Unavailable(String),
+}
+/// A credential only Agentworks itself uses: never listed, assigned or released to a
+/// session. Reading one counts as a use for the idle lock.
+pub fn service_credential(
+    app: &App,
+    owner: &str,
+) -> Result<Zeroizing<String>, ServiceCredentialError> {
+    let sealed = app
+        .store
+        .lock()
+        .unwrap()
+        .service_credential(owner)
+        .map_err(|_| ServiceCredentialError::Unavailable("could not read it".into()))?
+        .ok_or(ServiceCredentialError::Missing)?;
+    let Some(vault) = loaded() else {
+        return Err(match STORAGE.get().map(|s| s.state.lock().unwrap()) {
+            Some(state) => match &*state {
+                VaultState::Unavailable(error) => {
+                    ServiceCredentialError::Unavailable(error.clone())
+                }
+                _ => ServiceCredentialError::Locked,
+            },
+            None => ServiceCredentialError::Unavailable("not initialized".into()),
+        });
+    };
+    vault
+        .open_service(owner, &sealed)
+        .ok_or(ServiceCredentialError::NeedsReentry)
+}
+/// Stores or replaces a service credential. Needs secrets unlocked.
+pub fn set_service_credential(
+    app: &App,
+    owner: &str,
+    value: &str,
+) -> Result<(), (StatusCode, String)> {
+    validate_value(value).map_err(bad)?;
+    // Sealed under the store lock, like session secrets, so a key replacement running
+    // now either re-seals it or sees it sealed with the new key.
+    let mut store = app.store.lock().unwrap();
+    let vault = vault()?;
+    let (nonce, body) = vault
+        .seal_service(owner, value)
+        .map_err(|error| unavailable(&error))?;
+    store
+        .set_service_credential(
+            owner,
+            &SealedValue {
+                nonce: &nonce,
+                body: &body,
+                length: value.len(),
+            },
+            now(),
+        )
+        .map_err(db_error)
+}
+/// Deletes a service credential; works while locked, since it needs no key.
+pub fn delete_service_credential(app: &App, owner: &str) -> Result<bool, (StatusCode, String)> {
+    app.store
+        .lock()
+        .unwrap()
+        .delete_service_credential(owner, now())
+        .map_err(db_error)
+}
+/// Owners of stored service credentials starting with `prefix`.
+pub fn service_credential_owners(app: &App, prefix: &str) -> Vec<String> {
+    app.store
+        .lock()
+        .unwrap()
+        .service_credential_owners(prefix)
+        .unwrap_or_default()
 }
 
 fn locked() -> (StatusCode, String) {
@@ -434,6 +530,7 @@ pub async fn unlock(State(app): State<App>, Json(input): Json<Unlock>) -> ApiRes
             audit_human(&app, "secrets.unlock", &format!("ok:{method}"))?;
             resume_rotation_locked(&app, storage);
             restart_started_locked(&app);
+            crate::github::octobot::secrets_unlocked(&app);
             Ok(Json(status()))
         }
         Err(PasswordError::Wrong) => {
@@ -480,6 +577,9 @@ pub async fn lock_now(State(app): State<App>) -> ApiResult {
         .ok_or_else(|| unavailable("not initialized"))?;
     if lock(storage) {
         audit_human(&app, "secrets.lock", "ok")?;
+        // An explicit lock also drops what Agentworks holds for itself; the idle lock
+        // does not, so octobot can still reconnect unattended.
+        crate::github::octobot::secrets_locked(&app);
     }
     Ok(Json(status()))
 }

@@ -12,12 +12,15 @@ use super::{
     browser::{PENDING_REVIEW_FIELDS, pending_reviews},
     *,
 };
+use crate::secrets::ServiceCredentialError;
+use agentworks_secrets::protected::Protected;
 use futures::StreamExt;
 use octobot_events::{
     client::{self, Cause, Update},
     sign::{AgentSigner, Signer},
 };
 use std::{path::PathBuf, sync::Arc};
+use zeroize::Zeroizing;
 
 const MAX_SERVERS: usize = 10;
 /// Hints for one PR within this window share a single fetch. A review with many
@@ -52,6 +55,15 @@ pub struct Server {
     /// Reconciliation polling while connected; `DEFAULT_POLL_MINUTES` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_minutes: Option<u32>,
+    /// Fingerprint of an SSH key stored with the secrets (a service credential, see
+    /// `credential_owner`). It signs first; the agent remains a fallback. Set only by
+    /// storing or removing the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_key: Option<String>,
+}
+/// A server's stored SSH key among the service credentials.
+fn credential_owner(server_key: &str) -> String {
+    format!("octobot:{server_key}")
 }
 fn key(endpoint: &str, login: &str) -> String {
     format!(
@@ -104,6 +116,10 @@ struct Stream {
 pub struct Supervisor {
     streams: std::sync::Mutex<HashMap<String, Stream>>,
     statuses: Arc<std::sync::Mutex<HashMap<String, Status>>>,
+    /// Stored keys read from the secrets, by credential owner. Held until Agentworks
+    /// stops, the server goes away or its key changes, or secrets are locked by hand,
+    /// so reconnects work while secrets are idle-locked.
+    held: Held,
     /// Raw GraphQL PRs served instead of GitHub, keyed by number, and how often each was fetched.
     #[cfg(test)]
     fake_prs: std::sync::Mutex<HashMap<u64, Value>>,
@@ -147,6 +163,12 @@ pub(crate) fn sync(app: &App) {
         .map(|s| (s.key(), s.clone()))
         .collect();
     let supervisor = &app.github.octobot;
+    supervisor.held.lock().unwrap().retain(|owner, held| {
+        wanted.values().any(|server| {
+            credential_owner(&server.key()) == *owner
+                && server.stored_key.as_deref() == Some(held.fingerprint.as_str())
+        })
+    });
     let mut streams = supervisor.streams.lock().unwrap();
     let mut stopped = Vec::new();
     streams.retain(|key, stream| {
@@ -283,15 +305,172 @@ fn agent_path(socket: Option<&str>) -> Option<PathBuf> {
         .or_else(|| cfg!(windows).then(|| PathBuf::from(WINDOWS_AGENT_PIPE)))
 }
 
-fn signer(server: &Server) -> Result<Arc<dyn Signer>, String> {
-    let path = agent_path(server.agent_socket.as_deref()).ok_or(
-        "No ssh-agent found: this service has no SSH_AUTH_SOCK and there is no ~/.ssh/agent directory. Choose an agent socket or directory for this octobot server.",
-    )?;
-    Ok(if path.is_dir() {
-        Arc::new(AgentDirectory::new(path))
-    } else {
-        Arc::new(AgentSigner::new(path))
+/// How a stream signs, and why its stored key was unusable at the last connect.
+struct Signing {
+    signer: Arc<dyn Signer>,
+    stored_problem: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+fn signing(app: &App, server: &Server) -> Result<Signing, String> {
+    let agent = agent_path(server.agent_socket.as_deref()).map(|path| -> Arc<dyn Signer> {
+        if path.is_dir() {
+            Arc::new(AgentDirectory::new(path))
+        } else {
+            Arc::new(AgentSigner::new(path))
+        }
+    });
+    let stored_problem = Arc::default();
+    if server.stored_key.is_none() {
+        let agent = agent.ok_or(
+            "No ssh-agent found: this service has no SSH_AUTH_SOCK and there is no ~/.ssh/agent directory. Store an SSH key for this octobot server, or choose an agent socket or directory.",
+        )?;
+        return Ok(Signing {
+            signer: agent,
+            stored_problem,
+        });
+    }
+    let owner = credential_owner(&server.key());
+    let load: Load = {
+        let (app, owner) = (app.clone(), owner.clone());
+        Arc::new(move || crate::secrets::service_credential(&app, &owner))
+    };
+    Ok(Signing {
+        signer: Arc::new(StoredKey {
+            owner,
+            load,
+            held: app.github.octobot.held.clone(),
+            agent,
+            problem: Arc::clone(&stored_problem),
+        }),
+        stored_problem,
     })
+}
+
+type Held = Arc<std::sync::Mutex<HashMap<String, Arc<HeldKey>>>>;
+type Load = Arc<dyn Fn() -> Result<Zeroizing<String>, ServiceCredentialError> + Send + Sync>;
+
+/// A stored SSH key read from the secrets. Only its OpenSSH text is held, in
+/// protected memory; a usable private key exists only while signing.
+struct HeldKey {
+    public: ssh_key::PublicKey,
+    fingerprint: String,
+    openssh: Protected,
+}
+impl HeldKey {
+    fn new(openssh: &str) -> Result<Self, String> {
+        let key = ssh_key::PrivateKey::from_openssh(openssh)
+            .map_err(|_| "The stored SSH key could not be read; store it again.".to_owned())?;
+        if key.is_encrypted() {
+            return Err(
+                "The stored SSH key is still encrypted; store it again with its passphrase.".into(),
+            );
+        }
+        Ok(Self {
+            fingerprint: key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+            public: key.public_key().clone(),
+            openssh: Protected::new(openssh.as_bytes())?,
+        })
+    }
+    fn sign(&self, msg: &[u8]) -> anyhow::Result<ssh_key::SshSig> {
+        self.openssh.with(|bytes| {
+            let key = ssh_key::PrivateKey::from_openssh(std::str::from_utf8(bytes)?)?;
+            Signer::sign(&key, key.public_key(), msg)
+        })
+    }
+}
+
+/// Signs with the server's stored key, read from the secrets once and then held, and
+/// falls back to an agent when there is one.
+struct StoredKey {
+    owner: String,
+    load: Load,
+    held: Held,
+    agent: Option<Arc<dyn Signer>>,
+    problem: Arc<std::sync::Mutex<Option<String>>>,
+}
+/// Starts the error a connect fails with when only the stored key could have signed.
+const STORED_KEY_ERROR: &str = "stored SSH key unavailable: ";
+impl StoredKey {
+    fn key(&self) -> Result<Arc<HeldKey>, String> {
+        if let Some(held) = self.held.lock().unwrap().get(&self.owner) {
+            return Ok(held.clone());
+        }
+        let text = (self.load)().map_err(|error| match error {
+            ServiceCredentialError::Locked => "Secrets are locked, so octobot cannot read its stored SSH key. Unlock secrets and the stream reconnects.".to_owned(),
+            ServiceCredentialError::Missing => "The stored SSH key is missing; store it again.".into(),
+            ServiceCredentialError::NeedsReentry => "The stored SSH key was saved under a different secrets key; store it again.".into(),
+            ServiceCredentialError::Unavailable(error) => format!("Secret storage is unavailable: {error}"),
+        })?;
+        let key = Arc::new(HeldKey::new(&text)?);
+        self.held
+            .lock()
+            .unwrap()
+            .insert(self.owner.clone(), key.clone());
+        Ok(key)
+    }
+}
+impl Signer for StoredKey {
+    fn keys(&self) -> anyhow::Result<Vec<ssh_key::PublicKey>> {
+        let stored = self.key();
+        *self.problem.lock().unwrap() = stored.as_ref().err().cloned();
+        let mut keys: Vec<_> = stored.iter().map(|key| key.public.clone()).collect();
+        // An unreachable agent only matters when the stored key is unusable too.
+        if let Some(Ok(found)) = self.agent.as_ref().map(|agent| agent.keys()) {
+            keys.extend(found);
+        }
+        match stored {
+            Err(problem) if keys.is_empty() => anyhow::bail!("{STORED_KEY_ERROR}{problem}"),
+            _ => Ok(keys),
+        }
+    }
+    fn sign(&self, key: &ssh_key::PublicKey, msg: &[u8]) -> anyhow::Result<ssh_key::SshSig> {
+        let held = self.held.lock().unwrap().get(&self.owner).cloned();
+        match (held, &self.agent) {
+            (Some(held), _) if held.public.key_data() == key.key_data() => held.sign(msg),
+            (_, Some(agent)) => agent.sign(key, msg),
+            _ => anyhow::bail!("the stored SSH key is no longer held"),
+        }
+    }
+}
+
+/// Lock now: drop every stored key held in memory. Open streams stay up; the next
+/// connect needs secrets unlocked or an agent.
+pub(crate) fn secrets_locked(app: &App) {
+    app.github.octobot.held.lock().unwrap().clear();
+}
+/// Secrets were unlocked: streams waiting to read a stored key connect now rather
+/// than at their next retry.
+pub(crate) fn secrets_unlocked(app: &App) {
+    let waiting: Vec<String> = {
+        let supervisor = &app.github.octobot;
+        let streams = supervisor.streams.lock().unwrap();
+        let statuses = supervisor.statuses.lock().unwrap();
+        streams
+            .iter()
+            .filter(|(key, stream)| {
+                stream.server.stored_key.is_some()
+                    && statuses.get(*key).is_none_or(|s| s.state != "connected")
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    };
+    for key in waiting {
+        restart(app, &key);
+    }
+}
+/// Restarts one running stream now; false when it is not running.
+fn restart(app: &App, key: &str) -> bool {
+    let removed = app.github.octobot.streams.lock().unwrap().remove(key);
+    let Some(stream) = removed else {
+        return false;
+    };
+    stream.task.abort();
+    resume_polling(app, &stream.server);
+    sync(app);
+    true
 }
 
 #[cfg(unix)]
@@ -407,7 +586,18 @@ fn agent_sockets() -> Vec<String> {
 /// Turns a signing failure into what the user can do about it. A
 /// passphrase-protected key works once it is unlocked into the agent;
 /// Agentworks never asks for or stores the passphrase.
-async fn explain(error: String, server: &Server, signer: &Arc<dyn Signer>) -> String {
+async fn explain(
+    error: String,
+    server: &Server,
+    signer: &Arc<dyn Signer>,
+    stored_problem: Option<String>,
+) -> String {
+    // The stored key signs first, so its problem is the one to fix.
+    if let Some(problem) = stored_problem
+        && (error.contains(STORED_KEY_ERROR) || error.contains("none of the signer's keys"))
+    {
+        return problem;
+    }
     let agent = agent_path(server.agent_socket.as_deref())
         .map_or_else(String::new, |p| p.display().to_string());
     if error.contains("no ssh-agent sockets in") {
@@ -449,8 +639,18 @@ async fn run(
     key: String,
     statuses: Arc<std::sync::Mutex<HashMap<String, Status>>>,
 ) {
-    match signer(&server) {
-        Ok(signer) => follow(app, server, key, statuses, signer).await,
+    match signing(&app, &server) {
+        Ok(signing) => {
+            follow(
+                app,
+                server,
+                key,
+                statuses,
+                signing.signer,
+                signing.stored_problem,
+            )
+            .await
+        }
         Err(error) => {
             if let Some(status) = statuses.lock().unwrap().get_mut(&key) {
                 status.state = "disconnected";
@@ -468,6 +668,7 @@ async fn follow(
     key: String,
     statuses: Arc<std::sync::Mutex<HashMap<String, Status>>>,
     signer: Arc<dyn Signer>,
+    stored_problem: Arc<std::sync::Mutex<Option<String>>>,
 ) {
     let set = |f: &dyn Fn(&mut Status)| {
         if let Some(status) = statuses.lock().unwrap().get_mut(&key) {
@@ -543,7 +744,8 @@ async fn follow(
                     };
                     let mut error = agentworks_runtime::provider::safe_error(&error);
                     if cause == "config" {
-                        error = explain(error, &server, &probe).await;
+                        let stored = stored_problem.lock().unwrap().clone();
+                        error = explain(error, &server, &probe, stored).await;
                     }
                     set(&|s| {
                         s.state = "disconnected";
@@ -938,6 +1140,15 @@ pub fn validate(config: &Config, servers: &mut [Server]) -> Result<(), &'static 
 pub async fn list(State(app): State<App>) -> ApiResult {
     let config = app.catalog.lock().unwrap().data.github.clone();
     let statuses = app.github.octobot.statuses.lock().unwrap().clone();
+    let held: HashMap<String, ()> = app
+        .github
+        .octobot
+        .held
+        .lock()
+        .unwrap()
+        .keys()
+        .map(|owner| (owner.clone(), ()))
+        .collect();
     let servers: Vec<_> = config
         .octobot
         .iter()
@@ -948,12 +1159,13 @@ pub async fn list(State(app): State<App>) -> ApiResult {
                     .then(|| "Enable this GitHub connection to connect".into()),
                 ..Status::default()
             });
-            json!({"server":server,"status":status})
+            let held = held.contains_key(&credential_owner(&server.key()));
+            json!({"server":server,"status":status,"keyHeld":held})
         })
         .collect();
     let socket = std::env::var_os("SSH_AUTH_SOCK").is_some_and(|s| !s.is_empty());
     Ok(Json(
-        json!({"servers":servers,"serviceAgent":socket,"agentSockets":agent_sockets(),"defaultAgent":agent_path(None).map(|p|p.display().to_string()),"defaultPollMinutes":DEFAULT_POLL_MINUTES}),
+        json!({"servers":servers,"serviceAgent":socket,"agentSockets":agent_sockets(),"defaultAgent":agent_path(None).map(|p|p.display().to_string()),"defaultPollMinutes":DEFAULT_POLL_MINUTES,"secretsLocked":crate::secrets::is_locked()}),
     ))
 }
 
@@ -963,20 +1175,147 @@ pub struct Save {
     servers: Vec<Server>,
 }
 pub async fn save(State(app): State<App>, Json(Save { mut servers }): Json<Save>) -> ApiResult {
-    {
+    let kept: Vec<String> = {
         let mut catalog = app.catalog.lock().unwrap();
         let mut config = catalog.data.github.clone();
         validate(&config, &mut servers).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+        // Only storing or removing a key changes it; the list cannot claim one.
+        for server in &mut servers {
+            server.stored_key = config
+                .octobot
+                .iter()
+                .find(|old| old.key() == server.key())
+                .and_then(|old| old.stored_key.clone());
+        }
         config.octobot = servers;
-        catalog.github(config).map_err(|_| {
+        catalog.github(config.clone()).map_err(|_| {
             fail(
                 StatusCode::INSUFFICIENT_STORAGE,
                 "Could not save octobot servers",
             )
         })?;
+        config
+            .octobot
+            .iter()
+            .filter(|s| s.stored_key.is_some())
+            .map(|s| credential_owner(&s.key()))
+            .collect()
+    };
+    // A removed server's key goes with it.
+    for owner in crate::secrets::service_credential_owners(&app, "octobot:") {
+        if !kept.contains(&owner) {
+            crate::secrets::delete_service_credential(&app, &owner)?;
+        }
     }
     sync(&app);
     list(State(app)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreKey {
+    endpoint: String,
+    login: String,
+    /// OpenSSH private key text.
+    key: Zeroizing<String>,
+    /// For a passphrase-protected key; used once to decrypt it and never stored.
+    #[serde(default)]
+    passphrase: Zeroizing<String>,
+}
+/// Stores a server's SSH key with the secrets, decrypted, so the secrets' unlock
+/// stands in for its passphrase. Needs secrets unlocked.
+pub async fn store_key(State(app): State<App>, Json(input): Json<StoreKey>) -> ApiResult {
+    let server_key = key(&input.endpoint, &input.login);
+    if !app
+        .catalog
+        .lock()
+        .unwrap()
+        .data
+        .github
+        .octobot
+        .iter()
+        .any(|s| s.key() == server_key)
+    {
+        return Err(fail(StatusCode::NOT_FOUND, "Add this octobot server first"));
+    }
+    // Decrypting a protected key is deliberately slow.
+    let (openssh, fingerprint) =
+        tokio::task::spawn_blocking(move || decode_key(&input.key, &input.passphrase))
+            .await
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the key"))??;
+    let owner = credential_owner(&server_key);
+    crate::secrets::set_service_credential(&app, &owner, &openssh)?;
+    set_stored_key(&app, &server_key, Some(fingerprint))?;
+    app.github.octobot.held.lock().unwrap().remove(&owner);
+    sync(&app);
+    list(State(app)).await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveKey {
+    endpoint: String,
+    login: String,
+}
+/// Removes a server's stored key; it signs through the agent again.
+pub async fn remove_key(State(app): State<App>, Json(input): Json<RemoveKey>) -> ApiResult {
+    let server_key = key(&input.endpoint, &input.login);
+    let owner = credential_owner(&server_key);
+    crate::secrets::delete_service_credential(&app, &owner)?;
+    set_stored_key(&app, &server_key, None)?;
+    app.github.octobot.held.lock().unwrap().remove(&owner);
+    sync(&app);
+    list(State(app)).await
+}
+fn set_stored_key(
+    app: &App,
+    server_key: &str,
+    fingerprint: Option<String>,
+) -> Result<(), (StatusCode, String)> {
+    let mut catalog = app.catalog.lock().unwrap();
+    let mut config = catalog.data.github.clone();
+    let Some(server) = config.octobot.iter_mut().find(|s| s.key() == server_key) else {
+        return Err(fail(StatusCode::NOT_FOUND, "Add this octobot server first"));
+    };
+    server.stored_key = fingerprint;
+    catalog.github(config).map_err(|_| {
+        fail(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "Could not save octobot servers",
+        )
+    })
+}
+/// An OpenSSH private key, decrypted with `passphrase` when it has one, as unencrypted
+/// OpenSSH text and its fingerprint.
+fn decode_key(
+    text: &str,
+    passphrase: &str,
+) -> Result<(Zeroizing<String>, String), (StatusCode, String)> {
+    let key = ssh_key::PrivateKey::from_openssh(text.trim()).map_err(|_| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "Paste an OpenSSH private key: the text from -----BEGIN OPENSSH PRIVATE KEY----- to -----END OPENSSH PRIVATE KEY-----",
+        )
+    })?;
+    let key = if key.is_encrypted() {
+        if passphrase.is_empty() {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "This key has a passphrase. Enter it once: the key is stored decrypted with your secrets, which protect it instead.",
+            ));
+        }
+        key.decrypt(passphrase.as_bytes())
+            .map_err(|_| fail(StatusCode::FORBIDDEN, "The passphrase is not correct"))?
+    } else {
+        key
+    };
+    let openssh = key
+        .to_openssh(ssh_key::LineEnding::LF)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "This key cannot be stored"))?;
+    let fingerprint = key
+        .public_key()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string();
+    Ok((openssh, fingerprint))
 }
 
 #[derive(Deserialize)]
@@ -988,22 +1327,12 @@ pub struct Reconnect {
 /// Restarts one stream now, for example right after `ssh-add`, instead of
 /// waiting out the client's backoff.
 pub async fn reconnect(State(app): State<App>, Json(input): Json<Reconnect>) -> ApiResult {
-    let removed = app
-        .github
-        .octobot
-        .streams
-        .lock()
-        .unwrap()
-        .remove(&key(&input.endpoint, &input.login));
-    let Some(stream) = removed else {
+    if !restart(&app, &key(&input.endpoint, &input.login)) {
         return Err(fail(
             StatusCode::CONFLICT,
             "This octobot server is not enabled",
         ));
-    };
-    stream.task.abort();
-    resume_polling(&app, &stream.server);
-    sync(&app);
+    }
     list(State(app)).await
 }
 
@@ -1029,6 +1358,7 @@ mod tests {
             enabled: true,
             agent_socket: Some("  ".into()),
             poll_minutes: None,
+            stored_key: None,
         }
     }
 
@@ -1253,6 +1583,7 @@ OCVjmrGVWwJ6OOXaN5VNAAAADG9jdG9ib3QtdGVzdAE=
             enabled: true,
             agent_socket: None,
             poll_minutes: Some(45),
+            stored_key: None,
         };
         let key = server.key();
         let statuses = f.app.github.octobot.statuses.clone();
@@ -1268,6 +1599,7 @@ OCVjmrGVWwJ6OOXaN5VNAAAADG9jdG9ib3QtdGVzdAE=
             key.clone(),
             statuses.clone(),
             signer,
+            Arc::default(),
         ));
         f.app.github.octobot.streams.lock().unwrap().insert(
             key.clone(),
@@ -1435,23 +1767,24 @@ OCVjmrGVWwJ6OOXaN5VNAAAADG9jdG9ib3QtdGVzdAE=
         server.agent_socket = Some("/run/agent.sock".into());
         let none = "none of the signer's keys are registered on GitHub for octo".to_owned();
         let empty: Arc<dyn Signer> = Arc::new(Agent(0));
-        let message = explain(none.clone(), &server, &empty).await;
+        let message = explain(none.clone(), &server, &empty, None).await;
         assert!(
             message.contains("/run/agent.sock has no keys loaded"),
             "{message}"
         );
         assert!(message.contains("ssh-add"));
         let two: Arc<dyn Signer> = Arc::new(Agent(2));
-        let message = explain(none, &server, &two).await;
+        let message = explain(none, &server, &two, None).await;
         assert!(message.contains("None of the 2 keys"), "{message}");
         let message = explain(
             "connecting to ssh-agent at /run/agent.sock: No such file or directory".into(),
             &server,
             &empty,
+            None,
         )
         .await;
         assert!(message.starts_with("Cannot reach the ssh-agent at /run/agent.sock"));
-        let other = explain("PERMISSION_DENIED".into(), &server, &empty).await;
+        let other = explain("PERMISSION_DENIED".into(), &server, &empty, None).await;
         assert_eq!(other, "PERMISSION_DENIED");
     }
 
@@ -1557,6 +1890,192 @@ OCVjmrGVWwJ6OOXaN5VNAAAADG9jdG9ib3QtdGVzdAE=
             alert(Some(&status("connected", None, None)), true, start),
             None
         );
+    }
+
+    // A throwaway key with the passphrase "correct horse"; registered nowhere.
+    const ENCRYPTED_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABDx68fXYM
+DRslL4BZ+PBrCMAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIBUsUoqHbn9djNQ4
+wpfald6ow01ajTR/w/u5+cWFacK+AAAAoB9LNlr05exibvRAeil5q+h1T1IEM9clFFc63Z
+FUpKn4irUm2f9+iTWk5TWt2plz1JgE8CkP5ugyzenjPY000EYd0453hpd0HuiIKHOiiCbw
+DGlAsZl6pVY4KvqZBjwycczcEoKNzos3oYIgSbg5VRLERs1MFdgRShFcU5BYs1DAAJSlI9
+oOdUc9VH9zdk9jFNV07OzT8ttIocm9KTfBjwE=
+-----END OPENSSH PRIVATE KEY-----
+";
+    const ENCRYPTED_FINGERPRINT: &str = "SHA256:hyaL7x11Sg4BH93spnd5NAPg8HiWm97N/JH7SZUtC4s";
+
+    #[test]
+    fn a_stored_key_is_read_once_held_and_reports_locked_secrets_before_agent_advice() {
+        let answer: Arc<std::sync::Mutex<Result<Zeroizing<String>, ServiceCredentialError>>> =
+            Arc::new(std::sync::Mutex::new(Err(ServiceCredentialError::Locked)));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let load: Load = {
+            let (answer, reads) = (answer.clone(), reads.clone());
+            Arc::new(move || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answer.lock().unwrap().clone()
+            })
+        };
+        let held: Held = Arc::default();
+        let signer = |agent: Option<Arc<dyn Signer>>| StoredKey {
+            owner: "octobot:test".into(),
+            load: load.clone(),
+            held: held.clone(),
+            agent,
+            problem: Arc::default(),
+        };
+
+        // Locked, no agent: the error names the stored key, not an agent.
+        let alone = signer(None);
+        let error = format!("{:#}", alone.keys().unwrap_err());
+        assert!(error.starts_with(STORED_KEY_ERROR), "{error}");
+        assert!(error.contains("Secrets are locked"), "{error}");
+
+        // Locked with an agent: the agent still offers its keys, and if none is
+        // registered, the status says to unlock rather than to ssh-add.
+        let with_agent = signer(Some(Arc::new(Agent(1))));
+        assert_eq!(with_agent.keys().unwrap().len(), 1);
+        let problem = with_agent.problem.lock().unwrap().clone();
+        assert!(problem.as_deref().unwrap().contains("Secrets are locked"));
+        let none = "none of the signer's keys are registered on GitHub for octo".to_owned();
+        let agent: Arc<dyn Signer> = Arc::new(Agent(1));
+        let message = futures::executor::block_on(explain(
+            none,
+            &server("https://octobot.example.com"),
+            &agent,
+            problem,
+        ));
+        assert!(message.starts_with("Secrets are locked"), "{message}");
+
+        // Unlocked: read once, then held; it signs without another read.
+        *answer.lock().unwrap() = Ok(Zeroizing::new(KEY.to_owned()));
+        let keys = alone.keys().unwrap();
+        assert_eq!(
+            keys[0].fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+            FINGERPRINT
+        );
+        assert_eq!(*alone.problem.lock().unwrap(), None);
+        let reads_after_load = reads.load(std::sync::atomic::Ordering::SeqCst);
+        let msg = octobot_events::signed_message("octobot.example.com", b"nonce");
+        let signature = alone.sign(&keys[0], &msg).unwrap();
+        keys[0]
+            .verify(octobot_events::NAMESPACE, &msg, &signature)
+            .unwrap();
+        *answer.lock().unwrap() = Err(ServiceCredentialError::Locked);
+        assert_eq!(alone.keys().unwrap().len(), 1, "held across an idle lock");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            reads_after_load
+        );
+
+        // Lock now drops it; the next connect needs secrets again.
+        held.lock().unwrap().clear();
+        assert!(alone.keys().is_err());
+        assert!(alone.sign(&keys[0], &msg).is_err());
+    }
+
+    #[test]
+    fn stored_keys_are_decrypted_once_with_their_passphrase() {
+        let (plain, fingerprint) = decode_key(KEY, "").unwrap();
+        assert_eq!(fingerprint, FINGERPRINT);
+        assert!(plain.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        let refused = |passphrase| decode_key(ENCRYPTED_KEY, passphrase).unwrap_err();
+        assert_eq!(refused("").0, StatusCode::BAD_REQUEST);
+        assert!(refused("").1.contains("has a passphrase"));
+        assert_eq!(refused("wrong").0, StatusCode::FORBIDDEN);
+        let (decrypted, fingerprint) = decode_key(ENCRYPTED_KEY, "correct horse").unwrap();
+        assert_eq!(fingerprint, ENCRYPTED_FINGERPRINT);
+        assert!(
+            !ssh_key::PrivateKey::from_openssh(&*decrypted)
+                .unwrap()
+                .is_encrypted()
+        );
+        assert_eq!(
+            decode_key("not a key", "").unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_are_stored_as_service_credentials_and_go_with_their_server() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let dir = std::env::temp_dir().join(format!("octobot-vault-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::secrets::init(dir.join("secrets.key"));
+        let app = f.app.clone();
+        // Disabled, so no stream starts; storing a key does not need one.
+        let server = json!({"endpoint":"http://127.0.0.1:9","host":"github.com","login":"fixture","enabled":false,"storedKey":"SHA256:claimed"});
+        let Json(saved) = save(
+            State(app.clone()),
+            Json(serde_json::from_value(json!({"servers":[server]})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            saved["servers"][0]["server"].get("storedKey").is_none(),
+            "the list cannot claim a key"
+        );
+
+        let store = |key: &str, passphrase: &str| {
+            store_key(
+                State(app.clone()),
+                Json(serde_json::from_value(json!({"endpoint":"http://127.0.0.1:9/","login":"Fixture","key":key,"passphrase":passphrase})).unwrap()),
+            )
+        };
+        assert_eq!(
+            store(ENCRYPTED_KEY, "wrong").await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        let Json(stored) = store(ENCRYPTED_KEY, "correct horse").await.unwrap();
+        assert_eq!(
+            stored["servers"][0]["server"]["storedKey"],
+            ENCRYPTED_FINGERPRINT
+        );
+        let owner = credential_owner(&key("http://127.0.0.1:9", "fixture"));
+        let value = crate::secrets::service_credential(&app, &owner).unwrap();
+        assert!(
+            !ssh_key::PrivateKey::from_openssh(&*value)
+                .unwrap()
+                .is_encrypted()
+        );
+        assert!(
+            app.store.lock().unwrap().secrets().unwrap().is_empty(),
+            "not a session secret"
+        );
+        let catalog = serde_json::to_string(&app.catalog.lock().unwrap().data.github).unwrap();
+        assert!(
+            !catalog.contains("PRIVATE KEY"),
+            "only the fingerprint is in the config"
+        );
+
+        // A connect reads and holds it; Lock now drops it.
+        let config: Server =
+            serde_json::from_value(stored["servers"][0]["server"].clone()).unwrap();
+        let signing = signing(&app, &config).unwrap();
+        let keys = tokio::task::spawn_blocking(move || signing.signer.keys())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            keys[0].fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+            ENCRYPTED_FINGERPRINT
+        );
+        assert!(app.github.octobot.held.lock().unwrap().contains_key(&owner));
+        secrets_locked(&app);
+        assert!(app.github.octobot.held.lock().unwrap().is_empty());
+
+        // Removing the server removes its key.
+        let _ = save(
+            State(app.clone()),
+            Json(serde_json::from_value(json!({"servers":[]})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::secrets::service_credential(&app, &owner).unwrap_err(),
+            ServiceCredentialError::Missing
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

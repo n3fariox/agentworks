@@ -7,13 +7,20 @@ Configure servers in **Settings → GitHub → Octobot event streams**. Each ser
 - **Address**, such as `https://octobot.example.com`. Plain `http://` is accepted for local testing.
 - **GitHub account**: one of the configured GitHub connections. Octobot is asked for that login's hints, and they are applied to repositories on that connection's host. The stream runs only while both the server entry and the GitHub connection are enabled.
 - **ssh-agent socket or directory** (optional). Octobot checks identity by having the client sign a challenge with an SSH key registered to the GitHub account. Agentworks signs through an ssh-agent on the main host. No GitHub token is sent to octobot. When the field is empty, it uses the service's `SSH_AUTH_SOCK`, or else every agent in `~/.ssh/agent` (see below), or on Windows the OpenSSH Authentication Agent service (`\\.\pipe\openssh-ssh-agent`). The field suggests agents found on the server.
+- **SSH key** (optional): a key stored with your secrets, used before any agent. See below.
 - **Poll every (minutes) while connected**: the reconciliation interval, 5–240 minutes, 30 by default.
 
 Several servers can be configured, for example one per GitHub Enterprise instance.
 
-## SSH agents and passphrases
+## Signing: a stored key or an ssh-agent
 
-Agentworks only signs through an ssh-agent, so a key with a passphrase works once it is added to the agent (`ssh-add`). The agent keeps the unlocked key; Agentworks never asks for, stores or sees the passphrase, and does not read key files.
+A stream signs with the server's stored key when it has one, and otherwise, or when that key cannot be read, through an ssh-agent.
+
+**Stored key.** **Store key…** takes an OpenSSH private key, pasted or loaded from a file in the browser. A passphrase-protected key is decrypted once with its passphrase, which is not kept; the decrypted key is stored as a [service credential](SECRETS.md#service-credentials), encrypted with your secrets. Unlocking secrets then protects it in place of the passphrase, and no session can list, be assigned or use it. Only its fingerprint is in the settings. It works the same on every platform and needs no agent.
+
+The first connect after Agentworks starts reads the key, so secrets must be unlocked then. Octobot then holds it until Agentworks stops, the server is removed or its key replaced, or you choose **Lock now** in Settings → Secrets; the idle lock does not drop it, so reconnects work unattended overnight. It is held as OpenSSH text in memory of its own: on Linux excluded from core dumps and, where the memory-lock limit allows, from swap; everywhere zeroed when dropped. A usable private key exists only while a challenge is signed. While secrets are locked and the key is not held, the server's status says so and an unlock reconnects it at once; an agent with a registered key still signs meanwhile. Removing the server or its key deletes the stored credential.
+
+**ssh-agent.** A key with a passphrase works once it is added to the agent (`ssh-add`). The agent keeps the unlocked key; Agentworks never sees the passphrase.
 
 A stream signs once, when it connects. An open stream needs nothing more from the agent; octobot itself rechecks every 5 minutes that the account and key are still registered. Every reconnect (octobot restarting, a network drop, Agentworks restarting) signs again, so an agent must hold the key at that moment.
 
@@ -63,6 +70,7 @@ The **GitHub** tab shows a warning banner, like the unsubmitted-review one, for 
 - `GET /api/github/octobot`: configured servers with their status, `serviceAgent` (whether the service has `SSH_AUTH_SOCK`), `agentSockets` (agent sockets found on the server) and `defaultPollMinutes`.
 - `PUT /api/github/octobot` with `{"servers":[{"endpoint","host","login","enabled","agentSocket"?,"pollMinutes"?}]}`: replaces the list (at most 10) and restarts affected streams.
 - `POST /api/github/octobot/reconnect` with `{"endpoint","login"}`: restarts that enabled server's stream now.
+- `POST /api/github/octobot/key` with `{"endpoint","login","key","passphrase"?}` stores the server's SSH key (secrets must be unlocked: `423` otherwise; a wrong passphrase is `403`); `DELETE` with `{"endpoint","login"}` removes it. Server listings carry `storedKey` (the fingerprint) and `keyHeld`, plus `secretsLocked`.
 - `GET /api/github/pulls` marks hosts with a connected stream as `live`, and lists enabled servers that are not delivering hints under `octobot` (after the grace period).
 
 The client is octobot's `octobot_events` crate, vendored under `vendor/octobot-events-0.1.0`; see [its provenance](../vendor/OCTOBOT-EVENTS-SOURCES.md).

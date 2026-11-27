@@ -113,11 +113,13 @@ export function setupGithub({api,getActive}) {
         const verify=node('button','Verify identity','text-button');verify.type='button';verify.onclick=async()=>{verify.disabled=true;try{const result=await api('/api/github/verify',{method:'POST',body:JSON.stringify({host:connection.host,login:connection.login,enabled:true})});state.textContent=result.ok?`Verified ${result.login} on ${result.host}`:result.message;}catch(error){state.textContent=error.message;}finally{verify.disabled=false;}};
         row.append(label,state,verify);rows.append(row);
       }
-      octobot.connections=data.connections;await loadOctobot(gen);
+      octobot.connections=data.connections;octobot.keyForm=null;await loadOctobot(gen);
     }catch(error){if(gen===settingsGeneration)$('github-connections-status').textContent=error.message;}
   }
   // Octobot servers save as a whole list; the server validates and restarts streams.
-  const octobot={connections:[],servers:[],timer:0};
+  // keyForm: the server whose key form is open; refreshes wait so typing is not lost.
+  const octobot={connections:[],servers:[],timer:0,keyForm:null};
+  const serverId=server=>JSON.stringify([server.endpoint.toLowerCase(),server.login.toLowerCase()]);
   const time=ms=>new Date(ms).toLocaleTimeString();
   function octobotStatus(status){
     if(status.state==='connected'){const hints=status.changes?` · ${status.changes} hint${status.changes===1?'':'s'}, last at ${time(status.lastChangeAt)}`:' · no hints yet';const failed=status.hintError?` · last hinted PR could not be fetched: ${status.hintError}`:'';return `Connected since ${time(status.connectedAt)}${hints}${failed}`;}
@@ -131,11 +133,13 @@ export function setupGithub({api,getActive}) {
   function renderOctobot(data){
     octobot.servers=data.servers.map(row=>row.server);
     const rows=$('octobot-servers');rows.replaceChildren();
-    for(const [index,{server,status}] of data.servers.entries()){
+    for(const [index,{server,status,keyHeld}] of data.servers.entries()){
       const row=node('div',undefined,'github-connection octobot-server'),label=node('label',undefined,'workspace-check'),input=node('input');input.type='checkbox';input.checked=server.enabled;
       label.append(input,document.createTextNode(`${server.endpoint} · ${server.host} · ${server.login}`));
       const state=node('p',octobotStatus(status),'field-note');state.dataset.state=status.state;
-      const socket=node('p',`ssh-agent: ${server.agentSocket||(data.defaultAgent?`default (${data.defaultAgent})`:'none found')}`,'field-note');
+      const agent=server.agentSocket||(data.defaultAgent?`default (${data.defaultAgent})`:'none found');
+      const socket=node('p',server.storedKey?`Fallback ssh-agent: ${agent}`:`ssh-agent: ${agent}`,'field-note');
+      const keyRow=keyControls(server,keyHeld,data,state);
       const pollRow=node('div',undefined,'github-polling-row'),pollLabel=node('label','Poll every (minutes) while connected'),poll=node('input');poll.type='number';poll.min='5';poll.max='240';poll.step='1';poll.value=String(server.pollMinutes||data.defaultPollMinutes);poll.setAttribute('aria-label',`Polling minutes while connected to ${server.endpoint}`);pollLabel.append(poll);
       const savePoll=node('button','Save interval','text-button');savePoll.type='button';pollRow.append(pollLabel,savePoll);
       const edit=list=>async()=>{input.disabled=remove.disabled=savePoll.disabled=true;try{await saveOctobot(list);}catch(error){input.checked=server.enabled;state.textContent=error.message;}finally{input.disabled=remove.disabled=savePoll.disabled=false;}};
@@ -145,7 +149,7 @@ export function setupGithub({api,getActive}) {
       const actions=node('div',undefined,'octobot-actions');
       // After ssh-add, skip the client's backoff (up to a minute).
       if(server.enabled&&['disconnected','connecting'].includes(status.state)){const again=node('button','Reconnect now','text-button');again.type='button';again.onclick=async()=>{again.disabled=true;try{renderOctobot(await api('/api/github/octobot/reconnect',{method:'POST',body:JSON.stringify({endpoint:server.endpoint,login:server.login})}));}catch(error){state.textContent=error.message;again.disabled=false;}};actions.append(again);}
-      actions.append(remove);row.append(label,state,socket,pollRow,actions);rows.append(row);
+      actions.append(remove);row.append(label,state,keyRow,socket,pollRow,actions);rows.append(row);
     }
     const select=$('octobot-account'),chosen=select.value;select.replaceChildren();
     for(const c of octobot.connections){const option=node('option',`${c.host} · ${c.login}${c.enabled?'':' (disabled)'}`);option.value=JSON.stringify([c.host,c.login]);select.append(option);}
@@ -157,8 +161,39 @@ export function setupGithub({api,getActive}) {
     if(!data.defaultAgent&&!socket.value&&sockets.length)socket.value=sockets[0];
     $('octobot-status').textContent=octobot.connections.length?'':'Add a GitHub connection above first.';
   }
+  // The stored key: a status line, and a form to store or replace it. The key text and
+  // passphrase go to the server once and are cleared from the page afterwards.
+  function keyControls(server,keyHeld,data,state){
+    const box=node('div',undefined,'octobot-key'),id=serverId(server);
+    const line=node('div',undefined,'octobot-actions');
+    line.append(node('span',server.storedKey?`SSH key: stored with secrets · ${server.storedKey}${keyHeld?' · in memory':data.secretsLocked?' · unlock secrets to use it':''}`:'SSH key: from ssh-agent','field-note'));
+    const open=node('button',server.storedKey?'Replace key':'Store key…','text-button');open.type='button';open.onclick=()=>{octobot.keyForm=id;renderOctobot(data);};line.append(open);
+    if(server.storedKey){const drop=node('button','Remove key','text-button');drop.type='button';drop.onclick=async()=>{drop.disabled=true;try{renderOctobot(await api('/api/github/octobot/key',{method:'DELETE',body:JSON.stringify({endpoint:server.endpoint,login:server.login})}));}catch(error){state.textContent=error.message;drop.disabled=false;}};line.append(drop);}
+    box.append(line);
+    if(octobot.keyForm!==id)return box;
+    const form=node('div',undefined,'octobot-key-form'),slug=id.replace(/[^a-z0-9]+/g,'-');
+    const keyLabel=node('label','Private key'),text=node('textarea');text.rows=4;text.spellcheck=false;text.autocomplete='off';text.id=`octobot-key-${slug}`;text.placeholder='-----BEGIN OPENSSH PRIVATE KEY-----';keyLabel.htmlFor=text.id;
+    const fileLabel=node('label','Or load it from a file'),file=node('input');file.type='file';file.id=`octobot-key-file-${slug}`;fileLabel.htmlFor=file.id;
+    file.onchange=async()=>{const chosen=file.files?.[0];if(chosen&&chosen.size<=64*1024)text.value=await chosen.text();file.value='';};
+    const passLabel=node('label','Passphrase, if the key has one'),pass=node('input');pass.type='password';pass.autocomplete='off';pass.id=`octobot-key-pass-${slug}`;passLabel.htmlFor=pass.id;
+    const note=node('p','The passphrase is asked for once. The key is then kept encrypted with your secrets, so unlocking secrets protects it instead, and no session can use it. Octobot holds it in protected memory until Agentworks stops or you choose Lock now; the ssh-agent remains a fallback.','field-note');
+    const status=node('p',undefined,'field-note octobot-key-status');status.setAttribute('role','status');
+    const buttons=node('div',undefined,'octobot-actions'),save=node('button','Save key','text-button'),cancel=node('button','Cancel','text-button');save.type=cancel.type='button';
+    const clear=()=>{text.value='';pass.value='';};
+    cancel.onclick=()=>{clear();octobot.keyForm=null;renderOctobot(data);loadOctobot(settingsGeneration);};
+    save.onclick=async()=>{
+      if(!text.value.trim()){status.textContent='Paste the private key or load it from a file.';return;}
+      save.disabled=true;status.textContent='Saving…';
+      try{const next=await api('/api/github/octobot/key',{method:'POST',body:JSON.stringify({endpoint:server.endpoint,login:server.login,key:text.value,passphrase:pass.value})});clear();octobot.keyForm=null;renderOctobot(next);loadOctobot(settingsGeneration);}
+      catch(error){pass.value='';status.textContent=error.message;save.disabled=false;}
+    };
+    buttons.append(save,cancel);form.append(keyLabel,text,fileLabel,file,passLabel,pass,note,buttons,status);box.append(form);
+    return box;
+  }
   async function loadOctobot(gen){
     clearTimeout(octobot.timer);
+    // An open key form keeps its fields; the refresh resumes when it closes.
+    if(octobot.keyForm)return;
     try{const data=await api('/api/github/octobot');if(gen!==settingsGeneration)return;renderOctobot(data);}
     catch(error){if(gen===settingsGeneration)$('octobot-status').textContent=error.message;}
     // Follow connect/disconnect while the panel is on screen.

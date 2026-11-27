@@ -361,9 +361,32 @@ for(const mobile of [false,true])test(`octobot servers add, validate, report sta
   const saved=await api('/api/github/octobot');expect(saved.servers).toHaveLength(1);expect(saved.servers[0].server).toEqual({endpoint,host:'github.com',login:'personal',enabled:true,agentSocket:'/nonexistent/agent.sock',pollMinutes:45});
   const poll=row.getByLabel(`Polling minutes while connected to ${endpoint}`);await expect(poll).toHaveValue('45');await poll.fill('90');await row.getByRole('button',{name:'Save interval'}).click();
   await expect.poll(async()=>(await api('/api/github/octobot')).servers[0].server.pollMinutes).toBe(90);
+  // A passphrase-protected key (a throwaway registered nowhere; passphrase "correct horse"),
+  // stored with the secrets so no agent is needed.
+  const encrypted=`-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABDx68fXYM
+DRslL4BZ+PBrCMAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIBUsUoqHbn9djNQ4
+wpfald6ow01ajTR/w/u5+cWFacK+AAAAoB9LNlr05exibvRAeil5q+h1T1IEM9clFFc63Z
+FUpKn4irUm2f9+iTWk5TWt2plz1JgE8CkP5ugyzenjPY000EYd0453hpd0HuiIKHOiiCbw
+DGlAsZl6pVY4KvqZBjwycczcEoKNzos3oYIgSbg5VRLERs1MFdgRShFcU5BYs1DAAJSlI9
+oOdUc9VH9zdk9jFNV07OzT8ttIocm9KTfBjwE=
+-----END OPENSSH PRIVATE KEY-----
+`;
+  await row.getByRole('button',{name:'Store key…'}).click();
+  await row.getByLabel('Private key').fill(encrypted);await row.getByLabel('Passphrase, if the key has one').fill('wrong');
+  await row.getByRole('button',{name:'Save key'}).click();await expect(row.locator('.octobot-key-status')).toHaveText('The passphrase is not correct');
+  await expect(row.getByLabel('Passphrase, if the key has one')).toHaveValue('');await expect(row.getByLabel('Private key')).not.toHaveValue('');
+  await row.locator('.octobot-key-form').screenshot({path:`.cache/screenshots/octobot-key-form-${mobile?'mobile':'desktop'}.png`});
+  await row.getByLabel('Passphrase, if the key has one').fill('correct horse');await row.getByRole('button',{name:'Save key'}).click();
+  await expect(row).toContainText('SSH key: stored with secrets · SHA256:hyaL7x11Sg4BH93spnd5NAPg8HiWm97N/JH7SZUtC4s');
+  await expect(row).toContainText('Fallback ssh-agent: /nonexistent/agent.sock');await expect(row.locator('.octobot-key-form')).toHaveCount(0);
+  expect((await api('/api/github/octobot')).servers[0].server.storedKey).toBe('SHA256:hyaL7x11Sg4BH93spnd5NAPg8HiWm97N/JH7SZUtC4s');
+  await row.locator('.octobot-key').screenshot({path:`.cache/screenshots/octobot-key-stored-${mobile?'mobile':'desktop'}.png`});
+  await row.getByRole('button',{name:'Remove key'}).click();await expect(row).toContainText('SSH key: from ssh-agent');
+  expect((await api('/api/github/octobot')).servers[0].server.storedKey).toBeUndefined();
   await row.getByRole('checkbox').uncheck();await expect(row.locator('[data-state="disabled"]')).toHaveText('Disabled');
   expect((await api('/api/github/octobot')).servers[0].server.enabled).toBe(false);
-  await row.getByRole('button',{name:'Remove'}).click();await expect(servers.locator('.octobot-server')).toHaveCount(0);
+  await row.getByRole('button',{name:'Remove',exact:true}).click();await expect(servers.locator('.octobot-server')).toHaveCount(0);
   expect((await api('/api/github/octobot')).servers).toEqual([]);
 });
 

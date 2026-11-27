@@ -534,7 +534,7 @@ body[data-code-theme=github-light] .source-line::before{color:#6e7781}
 #github-dialog{width:min(680px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto}
 #github-dialog p,#github-dialog a,.github-connection{overflow-wrap:anywhere}
 .github-resource,.github-connection{padding:12px 0;border-top:1px solid var(--border,#333)}
-.octobot-add{display:grid;gap:6px;margin-top:12px}.octobot-add input,.octobot-add select{max-width:520px;width:100%;box-sizing:border-box}.octobot-add button{justify-self:start}.octobot-actions{display:flex;gap:8px;flex-wrap:wrap}.octobot-server [data-state="connected"]{color:var(--success,#3fb950)}
+.octobot-add{display:grid;gap:6px;margin-top:12px}.octobot-add input,.octobot-add select{max-width:520px;width:100%;box-sizing:border-box}.octobot-add button{justify-self:start}.octobot-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.octobot-key-form{display:grid;gap:6px;margin:8px 0;max-width:620px}.octobot-key-form textarea{width:100%;box-sizing:border-box;font-family:monospace;font-size:12px}.octobot-key-form input[type=password]{max-width:320px;width:100%;box-sizing:border-box}.octobot-server [data-state="connected"]{color:var(--success,#3fb950)}
 .github-resource p{margin:6px 0}.github-resource ul{padding-left:20px}
 .github-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
 .github-toolbar input{min-width:80px;width:110px}.github-toolbar select{width:auto;max-width:100%}

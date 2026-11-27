@@ -1,6 +1,6 @@
 # Session secrets (proposal)
 
-Status: storage, Settings → Secrets, per-session assignment, `environment` delivery (local and remote, with automatic restart), transcript scrubbing, discovery (`list_session_secrets`), `run_with_secrets`, and password or passkey unlock with an idle lock are implemented. Delegation, project default assignments and a manual **Restart with secrets** action are not.
+Status: storage, Settings → Secrets, per-session assignment, `environment` delivery (local and remote, with automatic restart), transcript scrubbing, discovery (`list_session_secrets`), `run_with_secrets`, and password or passkey unlock with an idle lock are implemented. Delegation, project default assignments and a manual **Restart with secrets** action are not. [Service credentials](#service-credentials), which only Agentworks uses, are implemented for octobot's SSH keys.
 
 Users keep credentials that agents and tools need (API tokens, registry tokens) without leaving them exported in their shell. Agentworks stores these secrets encrypted on the server host and makes them available only to the sessions a human assigns them to, either as harness environment variables or through a templated MCP tool.
 
@@ -45,7 +45,7 @@ Settings → Secrets → **Password** sets, changes or removes it.
 
 - Setting the **first** password also replaces the data key and re-encrypts every value (see [Replacing the key](#replacing-the-key)): a copy of the key file taken while it had no password would otherwise still open every value. The new key is wrapped under argon2id (64 MiB, 3 passes) with a new salt and `"password": true`. Changing the password needs the current one and re-wraps the same data key; removing it re-wraps under the empty password. Neither re-encrypts values. The key file is replaced atomically (a private temporary file beside it, synced and renamed), and never with a file for a different key. Passwords need at least 8 characters. The password is never stored or logged.
 - With a password the server starts **locked**. Every page shows an **Unlock secrets** banner; unlocking reads the key file again and derives the key off the async workers. A wrong password fails the AES-GCM tag check; failed attempts wait 1, 2, 4 … up to 60 seconds before the next one. Unlocks, failures, locks and password changes are audited (`secrets.unlock`, `secrets.lock`, `secrets.password`).
-- **Lock after inactivity** (15 minutes to 24 hours, or never; default 1 hour) counts from the last time a value was sealed or opened: a harness start with environment secrets, a `run_with_secrets` release, or saving a value. Listing secrets does not count. **Lock now** locks at once. Locking drops the server's reference to the data key; a release already in progress finishes. Without a password there is nothing to lock, so the setting has no effect.
+- **Lock after inactivity** (15 minutes to 24 hours, or never; default 1 hour) counts from the last time a value was sealed or opened: a harness start with environment secrets, a `run_with_secrets` release, or saving a value. Listing secrets does not count. **Lock now** locks at once. Locking drops the server's reference to the data key; a release already in progress finishes. The idle lock leaves [service credentials](#service-credentials) a reader already holds, such as octobot's SSH key, so unattended reconnects keep working; **Lock now** drops those too. Without a password there is nothing to lock, so the setting has no effect.
 - While locked, secrets are listed but cannot be added, changed or read (`423 Locked`). Sessions start without their `environment` secrets; the transcript says which, and unlocking restarts those sessions with them (now when idle, after their turn when busy). `run_with_secrets` waits for the unlock, as described below.
 - A forgotten password cannot be recovered. Remove the key file (Agentworks creates a new one) and enter the values again.
 
@@ -69,6 +69,20 @@ Settings → Secrets → **Passkeys** adds passkeys (Touch ID, Windows Hello, a 
 - Passkeys need HTTPS or `localhost`, and a hostname: a page opened by IP address cannot use them. Each passkey belongs to the hostname it was created on (for example `localhost` and a remote hostname need one each), and is offered only there. Browsers without PRF support (`PublicKeyCredential.getClientCapabilities()` reports it) do not offer them.
 - No third-party library is involved: the browser's WebAuthn API on one side, `ring` (HKDF, AES-GCM) on the other.
 - Not done: replacing the stored secret on every unlock. The browser could request the current and a new secret in one prompt so that each unlock re-wraps the slot under a fresh salt; until then a captured passkey secret keeps working, like a captured password.
+
+## Service credentials
+
+Some credentials are for Agentworks itself, not for agents: the SSH key an [octobot event stream](GITHUB-OCTOBOT.md#signing-a-stored-key-or-an-ssh-agent) signs with, and later provider API keys. These are *service credentials*. They share the vault (data key, password and passkey unlock, idle lock, **Unlock secrets** banner, key replacement) but nothing else:
+
+- **Own table.** `service_credentials` in `crates/agentworks-database/src/secrets.rs`, keyed by owner (`octobot:<server>`, later `provider:<profile>`). Session assignments reference `secrets(id)`, so a service credential cannot be assigned, listed by `list_session_secrets`, used by `run_with_secrets` or delegated: no query on those paths can reach the table. They are not listed in Settings → Secrets either; each is entered and shown (never its value) where it is used.
+- **Own associated data.** Values are sealed with `agentworks-service-credential:v1\0<owner>`, so a ciphertext cannot be moved between the two kinds or between owners (`Vault::seal_service`, `open_service`).
+- **One way in.** `crate::secrets::service_credential(app, owner)` returns the value, or `Locked`, `Missing`, `NeedsReentry` or `Unavailable`. No HTTP route returns a value. A read counts as a use for the idle lock; storing one needs secrets unlocked (`423` otherwise); deleting needs no key.
+- **Key replacement** re-seals them in a second transaction before the previous key is dropped, so a crash between the two loses nothing.
+- **Audit**: `service.set` and `service.delete`, target `service:<owner>`.
+
+How long the reader keeps a value is the reader's policy. Octobot keeps its key until Agentworks stops or **Lock now**, because reconnects must work unattended; the idle lock does not drop it. **Lock now** drops every service credential Agentworks holds. Long-held values use `agentworks_secrets::protected::Protected`: separate pages, on Linux excluded from core dumps (`MADV_DONTDUMP`) and locked out of swap where `RLIMIT_MEMLOCK` allows, zeroed on drop. This keeps them out of crash dumps; like every secret here, it is not isolation from a process running as the same user.
+
+Provider API keys still live in `model-providers/credentials.json` (mode 0600, plaintext) and are planned to move here. Moving them protects them at rest and from other sessions; it cannot hide a key from the session whose harness uses it, which receives it in its environment.
 
 ## Model
 

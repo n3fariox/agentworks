@@ -1791,6 +1791,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/github/octobot/reconnect",
             post(github::octobot::reconnect),
         )
+        .route(
+            "/api/github/octobot/key",
+            post(github::octobot::store_key).delete(github::octobot::remove_key),
+        )
         .route("/api/github/pulls", get(github::pulls))
         .route("/api/github/sessions", get(github::sessions))
         .route(

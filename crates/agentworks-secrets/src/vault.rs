@@ -500,9 +500,28 @@ impl Vault {
     /// Decrypts a value sealed for the same row; `None` when it was sealed under another
     /// key file or for another row.
     pub fn open_value(&self, id: &str, name: &str, sealed: &[u8]) -> Option<Zeroizing<String>> {
-        let aad = value_aad(id, name);
-        let bytes = aead_open(&self.key, &aad, sealed)
-            .or_else(|| aead_open(self.previous.as_ref()?, &aad, sealed))?;
+        self.open_with(&value_aad(id, name), sealed)
+    }
+    /// Encrypts a service credential: a value only Agentworks itself uses, never a
+    /// session. Its associated data differs from every session secret's, so a value
+    /// cannot be moved between the two kinds.
+    pub fn seal_service(&self, owner: &str, value: &str) -> Result<Sealed, String> {
+        let mut sealed = aead_seal(&self.key, &service_aad(owner), value.as_bytes())?;
+        let body = sealed.split_off(NONCE_LEN);
+        Ok((sealed, body))
+    }
+    /// Decrypts a service credential sealed for the same owner.
+    pub fn open_service(&self, owner: &str, sealed: &[u8]) -> Option<Zeroizing<String>> {
+        self.open_with(&service_aad(owner), sealed)
+    }
+    /// As `reseal_value`, for a service credential.
+    pub fn reseal_service(&self, owner: &str, sealed: &[u8]) -> Option<Result<Sealed, String>> {
+        let value = self.open_service(owner, sealed)?;
+        Some(self.seal_service(owner, &value))
+    }
+    fn open_with(&self, aad: &[u8], sealed: &[u8]) -> Option<Zeroizing<String>> {
+        let bytes = aead_open(&self.key, aad, sealed)
+            .or_else(|| aead_open(self.previous.as_ref()?, aad, sealed))?;
         String::from_utf8(bytes.to_vec()).ok().map(Zeroizing::new)
     }
 }
@@ -751,6 +770,9 @@ fn write_key_file(path: &Path, file: &KeyFile) -> std::io::Result<()> {
 fn value_aad(id: &str, name: &str) -> Vec<u8> {
     format!("agentworks-secret:v1\0{id}\0{name}").into_bytes()
 }
+fn service_aad(owner: &str) -> Vec<u8> {
+    format!("agentworks-service-credential:v1\0{owner}").into_bytes()
+}
 
 #[cfg(test)]
 mod tests {
@@ -801,6 +823,33 @@ mod tests {
         assert_eq!(wrapped.len(), NONCE_LEN + KEY_LEN + AES_256_GCM.tag_len());
         let second = open_or_create(&path, TEST_KDF).unwrap();
         assert_eq!(&*aead_open(&second.key, b"aad", &sealed).unwrap(), b"value");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn service_credentials_are_bound_to_their_owner_and_never_open_as_session_secrets() {
+        let dir = temp();
+        let vault = open_or_create(&dir.join("k"), TEST_KDF).unwrap();
+        let (nonce, body) = vault.seal_service("octobot:a", "key").unwrap();
+        let sealed = [nonce, body].concat();
+        assert_eq!(
+            vault.open_service("octobot:a", &sealed).unwrap().as_str(),
+            "key"
+        );
+        assert!(vault.open_service("octobot:b", &sealed).is_none());
+        // Neither kind opens as the other, whatever the row or owner is called.
+        assert!(vault.open_value("octobot:a", "", &sealed).is_none());
+        let (nonce, body) = vault.seal_value("id", "TOKEN", "secret").unwrap();
+        let secret = [nonce, body].concat();
+        assert!(vault.open_service("id\0TOKEN", &secret).is_none());
+        let (nonce, body) = vault.reseal_service("octobot:a", &sealed).unwrap().unwrap();
+        assert_eq!(
+            vault
+                .open_service("octobot:a", &[nonce, body].concat())
+                .unwrap()
+                .as_str(),
+            "key"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -129,7 +129,7 @@ export function setupSecrets({$,api,el,toast,lock}){
         <div class="model-provider-actions"><button type="button" class="text-button" data-passkey-cancel>Cancel</button><button type="button" class="primary" data-passkey-save>Create passkey</button></div>
       </div>
       <label for="secret-lock-minutes">Lock after inactivity</label><select id="secret-lock-minutes"></select>
-      <p class="field-note">Counted from the last time a session used a secret. Locking drops the key from memory.</p>
+      <p class="field-note">Counted from the last time a secret was used. Locking drops the secrets key from memory; an octobot SSH key already read stays held until Lock now or a restart, so its stream can reconnect.</p>
     </div>
     <div class="project-field-heading"><h3>Stored secrets</h3><button type="button" class="text-button" data-new>＋ Add secret</button></div>
     <div data-list></div>

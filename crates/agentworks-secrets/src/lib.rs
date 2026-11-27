@@ -5,6 +5,8 @@
 //! belong to the service.
 pub mod exec;
 pub mod model;
+#[cfg(feature = "vault")]
+pub mod protected;
 pub mod redact;
 #[cfg(feature = "vault")]
 pub mod vault;
