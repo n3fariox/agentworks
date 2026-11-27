@@ -987,6 +987,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let input_scheduler = tokio::spawn(input_queue::scheduler(app.clone()));
     tokio::spawn(automations::scheduler(app.clone()));
     tokio::spawn(github_tracking::scheduler(app.clone()));
+    agentworks_runtime::model_providers::install_key_store(Box::new(
+        model_providers::VaultKeys(app.clone()),
+    ));
+    model_providers::migrate_keys(&app);
     github::octobot::sync(&app);
     tokio::spawn(idle_sleep::scheduler(app.clone()));
     secrets::set_lock_minutes(
@@ -3739,6 +3743,10 @@ fn start_worker(app: &App, s: &Arc<Session>) {
         }
         if let Err(error) = session_runtime::run(worker_s.clone(), rx).await {
             tracing::warn!("The session stopped: {error}");
+            // A model provider key it needs was locked: start it once secrets are unlocked.
+            if error.to_string().contains("Secrets are locked") {
+                secrets::start_after_unlock(&worker_s.id);
+            }
             worker_s.clear_approvals();
             // A dropped host link is handled like a server restart: the turn
             // is not retried and the session resumes once the host is back.

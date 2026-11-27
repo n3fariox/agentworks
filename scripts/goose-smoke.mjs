@@ -114,7 +114,8 @@ try{
  const profile=await api(endpoint,{operation:'save',profile:connection});
  assert.equal(profile.keyConfigured,true);assert(!JSON.stringify(profile).includes('fixture-only'));
  const listing=await api(endpoint);assert(!JSON.stringify(listing).includes('fixture-only'));
- assert.equal((await stat(join(dir,'providers','credentials.json'))).mode&0o777,0o600);
+ // Keys are service credentials, encrypted with the secrets, not in the old plaintext file.
+ assert(!(await readFile(join(dir,'providers','credentials.json'),'utf8').catch(()=>'')).includes('fixture-only'));
  assert(!(await readFile(join(dir,'providers','profiles.json'),'utf8')).includes('fixture-only'));
  await api(endpoint,{operation:'test',profile:{...connection,apiKey:'wrong-fixture-key'}},'POST',400);
  await api(endpoint,{operation:'save',profile:{...connection,baseUrl:'https://user:password@host/v1'}},'POST',400);

@@ -531,6 +531,7 @@ pub async fn unlock(State(app): State<App>, Json(input): Json<Unlock>) -> ApiRes
             resume_rotation_locked(&app, storage);
             restart_started_locked(&app);
             crate::github::octobot::secrets_unlocked(&app);
+            crate::model_providers::migrate_keys(&app);
             Ok(Json(status()))
         }
         Err(PasswordError::Wrong) => {
@@ -552,25 +553,42 @@ pub async fn unlock(State(app): State<App>, Json(input): Json<Unlock>) -> ApiRes
     }
 }
 /// Sessions that started while locked restart now, or after their turn, with their
-/// environment secrets.
+/// environment secrets. Sessions that could not start at all (their model provider's
+/// key was locked) start now.
 fn restart_started_locked(app: &App) {
-    let ids: Vec<String> = started_locked().drain().collect();
+    let mut ids: Vec<(String, bool)> = started_locked().drain().map(|id| (id, false)).collect();
+    ids.extend(start_after_unlock_set().drain().map(|id| (id, true)));
     if ids.is_empty() {
         return;
     }
     let app = app.clone();
     tokio::spawn(async move {
-        for id in ids {
+        for (id, detached) in ids {
             let Some(s) = app.sessions.lock().unwrap().get(&id).cloned() else {
                 continue;
             };
             let _gate = app.communication_lock.lock().await;
-            if let Err((_, error)) = crate::communication::refresh_harness(&app, &s, false).await {
+            if let Err((_, error)) = crate::communication::refresh_harness(&app, &s, detached).await
+            {
                 tracing::warn!(session = %id, "Could not restart with unlocked secrets: {error}");
             }
         }
     });
 }
+/// Starts a session once secrets are unlocked: its harness could not start because
+/// a service credential it needs (a model provider's API key) was locked.
+pub fn start_after_unlock(session: &str) {
+    if is_locked() {
+        start_after_unlock_set().insert(session.to_owned());
+    }
+}
+fn start_after_unlock_set() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    START_AFTER_UNLOCK
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+}
+static START_AFTER_UNLOCK: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 pub async fn lock_now(State(app): State<App>) -> ApiResult {
     let storage = STORAGE
         .get()
@@ -934,6 +952,7 @@ pub fn forget(session: &str) {
     delivered().remove(session);
     allowed_uses().remove(session);
     started_locked().remove(session);
+    start_after_unlock_set().remove(session);
 }
 pub fn scrub_text(session: &str, text: &str) -> String {
     SCRUBBERS.text(session, text)

@@ -2,7 +2,13 @@
 use agent_client_protocol::AcpAgentConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io::Write, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::OnceLock,
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -79,7 +85,7 @@ pub fn connection(id: &str, host: &str) -> Result<Connection> {
     }
     Ok(Connection {
         profile: p,
-        api_key: secrets()?.remove(id),
+        api_key: key(id)?,
     })
 }
 
@@ -90,7 +96,7 @@ pub fn server_connection(id: &str) -> Result<Connection> {
     let p = profile(id)?;
     Ok(Connection {
         profile: p,
-        api_key: secrets()?.remove(id),
+        api_key: key(id)?,
     })
 }
 
@@ -121,7 +127,7 @@ pub fn draft_connection(request: &Value, host: &str) -> Result<Connection> {
     let key = if remove {
         None
     } else {
-        supplied.or(secrets()?.remove(&p.id))
+        supplied.or(key(&p.id)?)
     };
     Ok(Connection {
         profile: p,
@@ -211,8 +217,70 @@ pub(crate) fn write(name: &str, value: &impl Serialize) -> Result<()> {
 fn profiles() -> Result<Vec<Profile>> {
     read("profiles.json")
 }
-fn secrets() -> Result<BTreeMap<String, String>> {
-    read("credentials.json")
+/// Where API keys live. The service installs one backed by its secrets; without one
+/// (the worker, tests) they stay in `credentials.json`. Every method runs with the
+/// store lock held, which `legacy` proves; implementations must not take it again.
+pub trait KeyStore: Send + Sync {
+    /// `Ok(None)` when no key is stored; `Err` when one is but cannot be read now, for
+    /// example while secrets are locked.
+    fn get(&self, legacy: &LegacyKeys, id: &str) -> Result<Option<String>>;
+    fn set(&self, legacy: &LegacyKeys, id: &str, key: &str) -> Result<()>;
+    fn remove(&self, legacy: &LegacyKeys, id: &str) -> Result<()>;
+    /// Profiles with a key, without reading any.
+    fn configured(&self, legacy: &LegacyKeys) -> Result<BTreeSet<String>>;
+}
+/// Plaintext keys in `credentials.json` (mode 0600): the store when no other is
+/// installed, and keys not yet moved into one. Only exists while the store lock is held.
+pub struct LegacyKeys(());
+impl LegacyKeys {
+    pub fn all(&self) -> Result<BTreeMap<String, String>> {
+        read("credentials.json")
+    }
+    pub fn save(&self, keys: &BTreeMap<String, String>) -> Result<()> {
+        write("credentials.json", keys)
+    }
+    /// Drops one key from the file, if it is there.
+    pub fn forget(&self, id: &str) -> Result<()> {
+        let mut all = self.all()?;
+        if all.remove(id).is_some() {
+            self.save(&all)?;
+        }
+        Ok(())
+    }
+}
+struct FileKeys;
+impl KeyStore for FileKeys {
+    fn get(&self, legacy: &LegacyKeys, id: &str) -> Result<Option<String>> {
+        Ok(legacy.all()?.remove(id))
+    }
+    fn set(&self, legacy: &LegacyKeys, id: &str, key: &str) -> Result<()> {
+        let mut all = legacy.all()?;
+        all.insert(id.to_owned(), key.to_owned());
+        legacy.save(&all)
+    }
+    fn remove(&self, legacy: &LegacyKeys, id: &str) -> Result<()> {
+        legacy.forget(id)
+    }
+    fn configured(&self, legacy: &LegacyKeys) -> Result<BTreeSet<String>> {
+        Ok(legacy.all()?.into_keys().collect())
+    }
+}
+static KEYS: OnceLock<Box<dyn KeyStore>> = OnceLock::new();
+/// Installs the key store for this process; only the first call takes effect.
+pub fn install_key_store(store: Box<dyn KeyStore>) {
+    let _ = KEYS.set(store);
+}
+fn keys() -> &'static dyn KeyStore {
+    KEYS.get().map_or(&FileKeys, |store| store.as_ref())
+}
+/// Runs `f` with the store locked, for moving legacy keys into an installed store.
+pub fn with_legacy_keys<R>(f: impl FnOnce(&LegacyKeys) -> Result<R>) -> Result<R> {
+    let _lock = storage_lock()?;
+    f(&LegacyKeys(()))
+}
+/// A stored key, read with the store lock held.
+fn key(id: &str) -> Result<Option<String>> {
+    keys().get(&LegacyKeys(()), id)
 }
 fn profile(id: &str) -> Result<Profile> {
     profiles()?
@@ -220,9 +288,9 @@ fn profile(id: &str) -> Result<Profile> {
         .find(|p| p.id == id)
         .ok_or_else(|| "Model provider profile no longer exists on this host".into())
 }
-fn view(profile: &Profile, keys: &BTreeMap<String, String>) -> Value {
+fn view(profile: &Profile, keys: &BTreeSet<String>) -> Value {
     let mut value = json!(profile);
-    value["keyConfigured"] = json!(keys.contains_key(&profile.id));
+    value["keyConfigured"] = json!(keys.contains(&profile.id));
     value["type"] = json!(profile.kind);
     if profile.kind == "chatgpt_codex" {
         value["signedIn"] = json!(crate::codex_auth::has_credentials(&profile.id));
@@ -314,7 +382,7 @@ pub fn dispatch(request: &Value) -> Result<Value> {
     let _lock = storage_lock()?;
     match request["operation"].as_str().unwrap_or("") {
         "list" => {
-            let keys = secrets()?;
+            let keys = keys().configured(&LegacyKeys(()))?;
             Ok(json!({"profiles":profiles()?.iter().map(|p| view(p, &keys)).collect::<Vec<_>>()}))
         }
         "save" => {
@@ -322,21 +390,21 @@ pub fn dispatch(request: &Value) -> Result<Value> {
                 .map_err(|_| "Invalid model provider profile")?;
             let (p, key, remove) = validate(input)?;
             let mut profiles = profiles()?;
-            let mut keys = secrets()?;
+            let legacy = LegacyKeys(());
+            // Keys first: when the key cannot be stored (secrets locked), nothing changes.
             if remove || p.kind != "openai-compatible" {
-                keys.remove(&p.id);
+                keys().remove(&legacy, &p.id)?;
             }
             if let Some(key) = key {
-                keys.insert(p.id.clone(), key);
+                keys().set(&legacy, &p.id, &key)?;
             }
             if let Some(old) = profiles.iter_mut().find(|old| old.id == p.id) {
                 *old = p.clone();
             } else {
                 profiles.push(p.clone());
             }
-            write("credentials.json", &keys)?;
             write("profiles.json", &profiles)?;
-            Ok(view(&p, &keys))
+            Ok(view(&p, &keys().configured(&legacy)?))
         }
         "delete" => {
             let id = request["id"].as_str().ok_or("Missing profile ID")?;
@@ -344,9 +412,7 @@ pub fn dispatch(request: &Value) -> Result<Value> {
             profiles.retain(|p| p.id != id);
             crate::codex_auth::remove_unlocked(id)?;
             write("profiles.json", &profiles)?;
-            let mut keys = secrets()?;
-            keys.remove(id);
-            write("credentials.json", &keys)?;
+            keys().remove(&LegacyKeys(()), id)?;
             Ok(json!({"ok":true}))
         }
         _ => Err("Unknown model provider operation".into()),
@@ -364,12 +430,12 @@ pub async fn execute(request: &Value) -> Result<Value> {
                 let key = if remove {
                     None
                 } else {
-                    supplied.or(secrets()?.remove(&p.id))
+                    supplied.or(key(&p.id)?)
                 };
                 (p, key)
             } else {
                 let id = request["id"].as_str().ok_or("Select a model provider")?;
-                (profile(id)?, secrets()?.remove(id))
+                (profile(id)?, key(id)?)
             }
         };
         models(p, key).await
@@ -502,7 +568,8 @@ mod tests {
         let input = json!({"name":"Local", "baseUrl":"http://localhost:8080/v1/", "defaultModel":"model", "apiKey":"private-fixture"});
         let (p, key, _) = validate(serde_json::from_value(input.clone()).unwrap()).unwrap();
         assert_eq!(p.base_url, "http://localhost:8080/v1");
-        let keys = BTreeMap::from([(p.id.clone(), key.unwrap())]);
+        assert_eq!(key.as_deref(), Some("private-fixture"));
+        let keys = BTreeSet::from([p.id.clone()]);
         assert_eq!(view(&p, &keys)["keyConfigured"], true);
         assert!(!view(&p, &keys).to_string().contains("private-fixture"));
         for url in [

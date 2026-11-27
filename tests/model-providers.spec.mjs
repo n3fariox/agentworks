@@ -96,6 +96,8 @@ test('configure a provider, discover models, create a bound session, and keep it
   await expect.poll(async()=>(await api('/api/sessions')).find(s=>s.id===session.id)?.model).toBe('ui-fixture-model');
   await page.reload();await expect(page.locator('#provider-label')).toContainText('Goose');
   expect((await readFile(join(dir,'providers','profiles.json'),'utf8'))).not.toContain('ui-fixture-key');
+  // Kept with the secrets, not in the plaintext credentials file.
+  expect((await readFile(join(dir,'providers','credentials.json'),'utf8').catch(()=>''))).not.toContain('ui-fixture-key');
   await page.goto(base+'/?settings');await page.getByRole('tab',{name:'Model providers',exact:true}).click();
   await page.locator('#model-provider-list').getByRole('button',{name:'Edit',exact:true}).click();
   await page.locator(`#model-provider-hosts input[value="${remote.id}"]`).uncheck();await page.locator('#save-model-provider').click();

@@ -26,6 +26,79 @@ pub async fn list(State(_app): State<App>, Query(query): Query<HostQuery>) -> Ap
     }
     Ok(Json(result))
 }
+/// API keys as service credentials (`provider:<id>`), so they are encrypted with the
+/// secrets and no session can list or be assigned them. Keys still in the legacy
+/// plaintext file are read from it until `migrate_keys` moves them.
+pub struct VaultKeys(pub App);
+fn key_owner(id: &str) -> String {
+    format!("provider:{id}")
+}
+impl profiles::KeyStore for VaultKeys {
+    fn get(&self, legacy: &profiles::LegacyKeys, id: &str) -> Result<Option<String>, String> {
+        use crate::secrets::ServiceCredentialError as E;
+        match crate::secrets::service_credential(&self.0, &key_owner(id)) {
+            Ok(key) => Ok(Some(key.to_string())),
+            Err(E::Missing) => Ok(legacy.all()?.remove(id)),
+            Err(E::Locked) => Err(
+                "Secrets are locked. Unlock them in Settings → Secrets to use this provider's API key"
+                    .into(),
+            ),
+            Err(E::NeedsReentry) => Err(
+                "This provider's API key was stored under a different secrets key; enter it again in its settings"
+                    .into(),
+            ),
+            Err(E::Unavailable(error)) => Err(format!("Secret storage is unavailable: {error}")),
+        }
+    }
+    fn set(&self, legacy: &profiles::LegacyKeys, id: &str, key: &str) -> Result<(), String> {
+        crate::secrets::set_service_credential(&self.0, &key_owner(id), key)
+            .map_err(|(_, message)| message)?;
+        legacy.forget(id)
+    }
+    fn remove(&self, legacy: &profiles::LegacyKeys, id: &str) -> Result<(), String> {
+        crate::secrets::delete_service_credential(&self.0, &key_owner(id))
+            .map_err(|(_, message)| message)?;
+        legacy.forget(id)
+    }
+    fn configured(
+        &self,
+        legacy: &profiles::LegacyKeys,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut ids: std::collections::BTreeSet<String> =
+            crate::secrets::service_credential_owners(&self.0, "provider:")
+                .into_iter()
+                .filter_map(|owner| owner.strip_prefix("provider:").map(str::to_owned))
+                .collect();
+        ids.extend(legacy.all()?.into_keys());
+        Ok(ids)
+    }
+}
+/// Moves API keys still in the plaintext file into the secrets. Runs whenever secrets
+/// are readable (at startup, and on unlock); a key that cannot be stored stays in the
+/// file and keeps working.
+pub fn migrate_keys(app: &App) {
+    if crate::secrets::is_locked() {
+        return;
+    }
+    let moved = profiles::with_legacy_keys(|legacy| {
+        let mut all = legacy.all()?;
+        let before = all.len();
+        all.retain(|id, key| {
+            crate::secrets::set_service_credential(app, &key_owner(id), key).is_err()
+        });
+        if all.len() != before {
+            legacy.save(&all)?;
+        }
+        Ok(before - all.len())
+    });
+    match moved {
+        Ok(0) => {}
+        Ok(moved) => tracing::info!("Moved {moved} model provider API keys into secrets"),
+        Err(error) => {
+            tracing::warn!("Could not move model provider API keys into secrets: {error}")
+        }
+    }
+}
 fn bad(message: impl Into<String>) -> (StatusCode, String) {
     fail(StatusCode::BAD_REQUEST, message)
 }
