@@ -249,11 +249,11 @@ pub async fn run() -> Result<()> {
             })
         }), std::env::var("AGENTWORKS_CODEX_API_URL").ok()).map_err(failure)?;
     }
-    let agent = server.create_agent().await.map_err(failure)?;
+    let connection = server.create_connection().await.map_err(failure)?;
     let (client_io, goose_io) = tokio::io::duplex(1024 * 1024);
     let (goose_read, goose_write) = tokio::io::split(goose_io);
     let serving = tokio::spawn(goose::acp::server::serve(
-        agent,
+        connection,
         goose_read.compat(),
         goose_write.compat_write(),
     ));

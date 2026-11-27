@@ -25,7 +25,7 @@ const fixture=createServer(async(req,res)=>{
   if(publicEndpoint)assert.equal(req.headers.authorization,undefined,'keyless profiles must not inherit a host API key');
   if(req.method==='GET'){
    res.writeHead(200,{'Content-Type':'application/json'});
-   res.end(JSON.stringify({object:'list',data:[{id:model,object:'model',owned_by:'fixture'}]}));return;
+   res.end(JSON.stringify({object:'list',data:[model,profileModel].map(id=>({id,object:'model',owned_by:'fixture'}))}));return;
   }
   assert(['/v1/chat/completions','/public/v1/chat/completions'].includes(req.url),req.url);
   let raw='';for await(const chunk of req)raw+=chunk;
@@ -77,16 +77,17 @@ async function start(){
 }
 async function directProtocolChecks(){
  const child=spawn(resolve(process.env.AGENTWORKS_TEST_BINARY||'target/debug/agentworks'),['goose-acp'],{env:{...env,GOOSE_PATH_ROOT:join(dir,'direct-acp')},stdio:['pipe','pipe','pipe']});
- let next=0,stderr='';const pending=new Map();child.stderr.on('data',b=>stderr+=b);
+ let next=0,stderr='';const pending=new Map(),updates=[];child.stderr.on('data',b=>stderr+=b);
  const lines=createInterface({input:child.stdout});lines.on('line',line=>{
   const value=JSON.parse(line),waiter=pending.get(value.id);
   if(waiter&&!value.method){pending.delete(value.id);value.error?waiter.reject(Error(JSON.stringify(value.error))):waiter.resolve(value.result);}
+  else if(value.method==='session/update')updates.push(value.params.update);
   else if(value.method&&value.id!==undefined)child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:value.id,result:{outcome:{outcome:'cancelled'}}})+'\n');
  });
  child.on('exit',()=>{for(const waiter of pending.values())waiter.reject(Error('Goose exited: '+stderr));pending.clear();});
  const rpc=(method,params)=>new Promise((resolve,reject)=>{const id=++next;const timer=setTimeout(()=>{pending.delete(id);reject(Error('Goose ACP timeout: '+method+' '+stderr));},30000);pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v);},reject:e=>{clearTimeout(timer);reject(e);}});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
  try{
-  const init=await rpc('initialize',{protocolVersion:1,clientCapabilities:{}});
+  const init=await rpc('initialize',{protocolVersion:1,clientCapabilities:{session:{compaction:{}}}});
   assert.deepEqual(init.agentCapabilities.sessionCapabilities.systemPrompt,{});assert.deepEqual(init.agentCapabilities.sessionCapabilities.fork,{});
   const prompt={mode:'append',content:[{type:'text',text:'DIRECT_ROLE_INSTRUCTIONS'}]};
   for(const bad of [{...prompt,mode:'override'},{...prompt,mode:'unknown'},{...prompt,content:[{type:'image',data:'x',mimeType:'image/png'}]}])await assert.rejects(rpc('session/new',{cwd:project,mcpServers:[],systemPrompt:bad}));
@@ -99,6 +100,14 @@ async function directProtocolChecks(){
   await rpc('session/load',{sessionId:created.sessionId,cwd:project,mcpServers:[]});
   await rpc('session/prompt',{sessionId:created.sessionId,prompt:[{type:'text',text:'direct cleared prompt'}]});
   assert(!JSON.stringify(requests.at(-1).messages.filter(m=>['system','developer'].includes(m.role))).includes('DIRECT_ROLE_INSTRUCTIONS'),'omitting systemPrompt on load clears prior managed instructions');
+  // Manual compaction reports its lifecycle as ACP compaction updates (vendor/GOOSE-SOURCES.md).
+  await rpc('session/prompt',{sessionId:created.sessionId,prompt:[{type:'text',text:'/compact'}]});
+  const compaction=updates.filter(u=>u.sessionUpdate==='compaction_update');
+  assert.deepEqual(compaction.map(u=>u.status),['in_progress','completed'],JSON.stringify(updates));
+  assert.equal(compaction[0].compactionId,compaction[1].compactionId);
+  assert.equal(compaction[1]._meta['_goose/compaction'].trigger,'manual');
+  assert(compaction[1].summary[0].text.includes('GOOSE_FIXTURE_OK'),JSON.stringify(compaction[1]));
+  assert(compaction[1]._meta['_goose/compaction'].postTokens>0);
  }finally{lines.close();await stopChild(child,{signal:'SIGTERM'});}
 }
 try{

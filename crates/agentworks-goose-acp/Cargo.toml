@@ -8,9 +8,9 @@ publish.workspace = true
 [dependencies]
 agent-client-protocol.workspace = true
 agentworks-runtime = { path = "../agentworks-runtime" }
-goose = { path = "../../vendor/goose-1.56.0", version = "1.56.0", default-features = false, features = ["rustls-tls"] }
+goose = { path = "../../vendor/goose-1.61.1", version = "1.61.1", default-features = false, features = ["rustls-tls"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat"] }
