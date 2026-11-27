@@ -17,7 +17,7 @@ await writeFile(ssh,`#!/bin/sh
 exec env ${quote('AGENTWORKS_MODEL_PROVIDERS_DIR='+remoteProviders)} ${quote(resolve('scripts/fake-ssh.sh'))} "$@"
 `,{mode:0o700});
 const model='agentworks-fixture-model',profileModel='gpt-5';
-const requests=[];let slowStarted=false,fixtureError;
+const requests=[];let slowStarted=false,hangNext=false,fixtureError;
 const fixture=createServer(async(req,res)=>{
  try{
   const publicEndpoint=req.url.startsWith('/public/');
@@ -30,6 +30,7 @@ const fixture=createServer(async(req,res)=>{
   assert(['/v1/chat/completions','/public/v1/chat/completions'].includes(req.url),req.url);
   let raw='';for await(const chunk of req)raw+=chunk;
   const body=JSON.parse(raw);requests.push(body);
+  if(hangNext){hangNext=false;return;}
   assert([model,profileModel].includes(body.model));
   if(!publicEndpoint)assert.equal(req.headers.authorization,'Bearer fixture-only');
   const lastUser=body.messages.findLast(m=>m.role==='user');
@@ -108,6 +109,18 @@ async function directProtocolChecks(){
   assert.equal(compaction[1]._meta['_goose/compaction'].trigger,'manual');
   assert(compaction[1].summary[0].text.includes('GOOSE_FIXTURE_OK'),JSON.stringify(compaction[1]));
   assert(compaction[1]._meta['_goose/compaction'].postTokens>0);
+  // A /compact interrupted before its summary arrives is cleaned up as stale on the next turn,
+  // and that cleanup must end the compaction with one failed update.
+  updates.length=0;hangNext=true;
+  const interrupted=rpc('session/prompt',{sessionId:created.sessionId,prompt:[{type:'text',text:'/compact'}]});
+  await until(()=>!hangNext&&updates.some(u=>u.sessionUpdate==='compaction_update'));
+  child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:created.sessionId}})+'\n');
+  assert.equal((await interrupted).stopReason,'cancelled');
+  await rpc('session/prompt',{sessionId:created.sessionId,prompt:[{type:'text',text:'after interrupted compaction'}]});
+  const stale=updates.filter(u=>u.sessionUpdate==='compaction_update');
+  assert.deepEqual(stale.map(u=>u.status),['in_progress','failed'],JSON.stringify(updates));
+  assert.equal(stale[0].compactionId,stale[1].compactionId);
+  assert.equal(stale[1].error,'Compaction was interrupted');
  }finally{lines.close();await stopChild(child,{signal:'SIGTERM'});}
 }
 try{
