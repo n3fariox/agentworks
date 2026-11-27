@@ -30,6 +30,10 @@ pub struct Access {
     /// never part of a role preset or inherited by child sessions.
     #[serde(default)]
     pub manage_automations: bool,
+    /// Explicit opt-in to pass this session's passable secrets to sessions it did not
+    /// start (`share_secrets`); never part of a role preset or inherited.
+    #[serde(default)]
+    pub share_secrets: bool,
 }
 impl Access {
     pub fn enabled(&self) -> bool {
@@ -41,6 +45,7 @@ impl Access {
             || self.restart_service
             || self.archive_sessions
             || self.manage_automations
+            || self.share_secrets
     }
 }
 

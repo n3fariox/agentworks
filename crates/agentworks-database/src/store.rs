@@ -167,6 +167,19 @@ impl Store {
         access: Option<&Access>,
         creation_key: Option<&str>,
     ) -> Result<()> {
+        self.insert_granting(metadata, state, access, creation_key, &[])
+    }
+    /// As `insert`, also granting secrets, each with its origin (`human` or the session
+    /// that passed it on), in the same transaction, so the session's first harness start
+    /// already has them.
+    pub fn insert_granting(
+        &mut self,
+        metadata: &Metadata,
+        state: &SessionData,
+        access: Option<&Access>,
+        creation_key: Option<&str>,
+        secrets: &[(&str, crate::secrets::SecretGrant<'_>)],
+    ) -> Result<()> {
         let tx = self.connection.transaction()?;
         tx.execute(
             "INSERT INTO sessions(id,metadata,state) VALUES (?1,?2,?3)",
@@ -202,6 +215,7 @@ impl Store {
         if let Some(origin) = &state.automation {
             tx.execute("INSERT INTO automation_runs(id,automation_id,request_id,session_id,name,provider,created,status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![origin.run_id,origin.automation_id,origin.request_id,metadata.id,origin.name,metadata.provider,i64::try_from(metadata.created)?,run_status(state)])?;
         }
+        crate::secrets::grant(&tx, &metadata.id, secrets, metadata.created as i64)?;
         if let Some(key) = creation_key {
             tx.execute(
                 "UPDATE session_creations SET session_id=?2,error=NULL WHERE request_key=?1",

@@ -1,6 +1,6 @@
 # Session secrets (proposal)
 
-Status: storage, Settings → Secrets, per-session assignment, `environment` delivery (local and remote, with automatic restart), transcript scrubbing, discovery (`list_session_secrets`), `run_with_secrets`, and password or passkey unlock with an idle lock are implemented. Delegation, project default assignments and a manual **Restart with secrets** action are not. [Service credentials](#service-credentials), which only Agentworks uses, hold octobot's SSH keys and model provider API keys.
+Status: storage, Settings → Secrets, per-session assignment, `environment` delivery (local and remote, with automatic restart), transcript scrubbing, discovery (`list_session_secrets`), `run_with_secrets`, password or passkey unlock with an idle lock, and delegation (`start_session`, `share_secrets`, forks) are implemented. Project default assignments and a manual **Restart with secrets** action are not. [Service credentials](#service-credentials), which only Agentworks uses, hold octobot's SSH keys and model provider API keys.
 
 Users keep credentials that agents and tools need (API tokens, registry tokens) without leaving them exported in their shell. Agentworks stores these secrets encrypted on the server host and makes them available only to the sessions a human assigns them to, either as harness environment variables or through a templated MCP tool.
 
@@ -120,18 +120,23 @@ Only humans create or widen assignments. Project settings may hold a default ass
 
 ### Delegation
 
-A session that creates another session (`start_session`, forks) may pass on only its own `passable` assignments, and only the ones it names:
+A session may pass on only its own `passable` assignments, and only the ones it names. Every copy records its giver as `origin`, and is never looser than what the giver holds:
 
-```
-start_session { ..., secrets: ["GITHUB_TOKEN"] }
-```
+- **Delivery** defaults to `tool`; `environment` only if the giver has it as `environment`.
+- **Approval** defaults to the giver's; `eachUse` cannot be turned off.
+- **Delegation** defaults to `restricted`, so passing it further is an explicit choice at each hop.
 
-- Nothing passes implicitly, consistent with grants ("started sessions inherit no grants").
-- A passed assignment keeps the parent's `delivery` and `approval`, or narrower values if the caller asks (`environment` → `tool`, `none` → `eachUse`). It can never widen.
-- The child's assignment is `restricted` unless the parent's is `passable` and the caller sets `passable: true`, so transitive delegation is an explicit choice at each hop.
-- Naming a secret the caller lacks or holds as `restricted` fails the whole call; nothing is created.
-- Human forks offer the parent's assignments preselected; the human can change them.
-- Revoking an assignment does not cascade automatically, but the UI shows which sessions received it from this one and offers to revoke those too.
+Naming a secret the caller lacks, holds as `restricted`, or asking for looser terms fails the whole call; nothing is created or changed. `list_session_secrets` tells the agent which secrets are passable.
+
+Three ways in:
+
+- **Sessions it starts:** `start_session {..., secrets: [{name: "GITHUB_TOKEN", delivery?, delegation?, approval?}]}`. The copies are written in the same transaction as the new session, so its first harness start already has its `environment` secrets.
+- **Sessions it did not start:** `share_secrets {sessionId, secrets: [...]}`, with the `shareSecrets` grant. That grant is an explicit opt-in in the session's Agentworks access, never part of a role preset or inherited. The call sets exactly which secrets this giver has passed to that session (an empty list withdraws them all). It never replaces an assignment the user or another session made (`409`). The orchestrator can share with any session; other sessions only within their project. Remote sessions cannot use it, as the relay carries only messaging and secret reads.
+- **Forks** (human): a fork starts with its parent's assignments, each keeping its origin.
+
+Copies follow their giver. Whenever a session's assignments change (the user edits them, a share replaces them, or a copy is revoked) or a session is deleted, every copy it passed on that it no longer covers is revoked, and so on down the chain: the giver lost the secret, made it `restricted`, or narrowed it below the copy. Affected sessions get a transcript notice and, if an `environment` secret went, a harness restart. Revocations are audited (`secrets.revoke`), as are grants (`secrets.delegate`).
+
+The user can edit a delegated assignment in Session settings, which names the giver. Saving it with the same terms keeps it delegated; changing its terms makes it the user's own.
 
 Harness subagents (Claude tasks, Codex subagents) share the harness process. They see `environment` secrets and can call the tool; delegation rules cannot restrict them. This is another reason `tool` is the default.
 
@@ -208,7 +213,7 @@ Values delivered to a session are registered with that session's scrubber when i
 - `POST /api/sessions/{id}/secrets/restart`: restart with current assignments.
 - `GET /api/secrets/status`: `{available, locked, password, passkeys, lockMinutes, keyFile, error}`, also included in `GET /api/secrets`.
 - `POST /api/secrets/unlock {password}` or `{passkey: {id, prf}}`, `POST /api/secrets/passkeys {current, label, credentialId, rpId, prfSalt, prf}`, `DELETE /api/secrets/passkeys/{id}`, `POST /api/secrets/rotate {current}`, `POST /api/secrets/lock`, `PUT /api/secrets/password {current, password}` (empty `password` removes it), `PUT /api/secrets/lock-timeout {minutes}` (0 never, otherwise 5–1440).
-- MCP: `list_session_secrets`, `run_with_secrets` (executed by the facade on the session's host), and a `secrets` argument on `start_session`.
+- MCP: `list_session_secrets`, `run_with_secrets` (executed by the facade on the session's host), a `secrets` argument on `start_session`, and `share_secrets` (with the `shareSecrets` grant).
 - Bridge: `resolve_secrets`, the only operation that returns values, relayed for remote sessions.
 
 Every value change, delivery, tool call, delegation and assignment change is audited by name, session, host and outcome.
@@ -218,7 +223,7 @@ Every value change, delivery, tool call, delegation and assignment change is aud
 1. Key file, envelope encryption and storage; definitions and the Settings UI; assignments in session settings.
 2. Environment delivery for local and remote sessions, Restart with secrets, Codex include override, transcript scrubbing.
 3. `run_with_secrets` with facade-side execution and `resolve_secrets`, locally, then through the remote relay.
-4. Delegation through `start_session` and forks.
+4. Delegation through `start_session`, `share_secrets` and forks (done).
 5. Password, unlock prompt and idle timeout (done).
 
 ## Not planned

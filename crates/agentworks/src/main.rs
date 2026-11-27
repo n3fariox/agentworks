@@ -3272,6 +3272,7 @@ async fn fork_session_locked(app: &App, id: &str, req: Fork, orchestrator_slot: 
             fork: Some(seed),
             already_routed,
             orchestrator_slot,
+            secrets: secrets::fork_grants(&app, &parent.id)?,
         },
         Some(&key),
     )
@@ -3334,6 +3335,10 @@ struct Create {
     /// Created by the orchestrator slot: the only way into the orchestrator directory.
     #[serde(skip)]
     orchestrator_slot: bool,
+    /// Secrets the session starts with: passed on by the session starting it, or a
+    /// fork's copy of its parent's. Never set by a client.
+    #[serde(skip)]
+    secrets: Vec<secrets::Granted>,
 }
 async fn create_session(State(app): State<App>, Json(req): Json<Create>) -> ApiResult {
     limit_resume::new_policy(req.resume_policy.clone())?;
@@ -3655,6 +3660,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         .take(80)
         .collect();
     let fork = req.fork;
+    let initial_secrets = req.secrets;
     let s = Arc::new(Session {
         id: Uuid::new_v4().to_string(),
         provider: req.provider.clone(),
@@ -3808,11 +3814,12 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         app.store
             .lock()
             .unwrap()
-            .insert(
+            .insert_granting(
                 &s.metadata(),
                 &s.data.lock().unwrap(),
                 initial_access.as_ref(),
                 creation_key,
+                &secrets::initial_grants(&initial_secrets),
             )
             .map_err(|_| {
                 fail(
@@ -4351,6 +4358,17 @@ async fn delete_session_locked(app: &App, s: &Session) -> Result<(), (StatusCode
     attachments::delete_session(&s.id);
     secrets::forget(&s.id);
     app.sessions.lock().unwrap().remove(&s.id);
+    // What this session passed on goes with it. Revoking can restart harnesses, which
+    // needs the run lock the caller holds, so it runs once the deletion has finished.
+    {
+        let (app, id) = (app.clone(), s.id.clone());
+        tokio::spawn(async move {
+            let _gate = app.communication_lock.lock().await;
+            if let Err((_, error)) = secrets::revoke_cascade(&app, vec![id]).await {
+                tracing::warn!("Could not revoke secrets passed on by a deleted session: {error}");
+            }
+        });
+    }
     app.scripts.forget(&s.id);
     s.status("closed");
     // Deleting the orchestrator empties its slot.

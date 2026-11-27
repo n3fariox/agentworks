@@ -228,6 +228,7 @@ fn permitted(a: &Access, capability: &str) -> bool {
         "restart_service" => a.restart_service,
         "archive_sessions" => a.archive_sessions,
         "manage_automations" => a.manage_automations,
+        "share_secrets" => a.share_secrets,
         _ => false,
     }
 }

@@ -37,6 +37,7 @@ pub struct SecretAssignment {
     pub origin: String,
 }
 /// What to assign; the origin is kept for a secret that was already assigned.
+#[derive(Clone, Copy)]
 pub struct SecretGrant<'a> {
     pub secret_id: &'a str,
     pub delivery: &'a str,
@@ -96,6 +97,61 @@ fn assignments(db: &Connection, session: &str) -> rusqlite::Result<Vec<SecretAss
             })
         })?
         .collect()
+}
+
+/// Grants secrets, each with its origin, to a session that has none of them yet. Fails,
+/// so the caller's transaction rolls back, when a secret no longer exists.
+pub(crate) fn grant(
+    db: &Connection,
+    session: &str,
+    grants: &[(&str, SecretGrant<'_>)],
+    now: i64,
+) -> rusqlite::Result<()> {
+    for (origin, grant) in grants {
+        if find(db, "id", grant.secret_id)?.is_none() {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        db.execute(
+            "INSERT INTO session_secrets(session_id,secret_id,delivery,delegation,approval,origin,created) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![session, grant.secret_id, grant.delivery, grant.delegation, grant.approval, origin, now],
+        )?;
+    }
+    let mut origins: Vec<&str> = grants.iter().map(|(origin, _)| *origin).collect();
+    origins.sort();
+    origins.dedup();
+    if !origins.is_empty() {
+        let held = assignments(db, session)?;
+        for origin in origins {
+            audit_delegation(db, origin, session, &held, now)?;
+        }
+    }
+    Ok(())
+}
+fn audit_delegation(
+    db: &Connection,
+    origin: &str,
+    session: &str,
+    now_held: &[SecretAssignment],
+    now: i64,
+) -> rusqlite::Result<usize> {
+    let names: Vec<&str> = now_held
+        .iter()
+        .filter(|a| a.origin == origin)
+        .map(|a| a.name.as_str())
+        .collect();
+    db.execute(
+        "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES (?1,'secrets.delegate',?2,?3,?4)",
+        params![origin, session, names.join(","), now],
+    )
+}
+/// The outcome of `share_secrets`.
+pub enum Shared {
+    /// The session's assignments before and after.
+    Done(Replaced),
+    /// A secret is already assigned to the session by the user or another session.
+    Taken(String),
+    /// A secret no longer exists.
+    Missing,
 }
 
 impl Store {
@@ -173,6 +229,97 @@ impl Store {
         }
         tx.commit()?;
         Ok(changed)
+    }
+    /// Makes `grants` exactly the secrets `origin` has passed to `session`: its other
+    /// earlier grants there are removed. Never replaces an assignment made by the user or
+    /// another session.
+    pub fn share_secrets(
+        &mut self,
+        session: &str,
+        origin: &str,
+        grants: &[SecretGrant<'_>],
+        now: i64,
+    ) -> rusqlite::Result<Shared> {
+        let tx = self.connection.transaction()?;
+        let before = assignments(&tx, session)?;
+        for grant in grants {
+            if find(&tx, "id", grant.secret_id)?.is_none() {
+                return Ok(Shared::Missing);
+            }
+            if let Some(held) = before
+                .iter()
+                .find(|b| b.secret_id == grant.secret_id && b.origin != origin)
+            {
+                return Ok(Shared::Taken(held.name.clone()));
+            }
+        }
+        tx.execute(
+            "DELETE FROM session_secrets WHERE session_id=?1 AND origin=?2",
+            params![session, origin],
+        )?;
+        for grant in grants {
+            tx.execute(
+                "INSERT INTO session_secrets(session_id,secret_id,delivery,delegation,approval,origin,created) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![session, grant.secret_id, grant.delivery, grant.delegation, grant.approval, origin, now],
+            )?;
+        }
+        let after = assignments(&tx, session)?;
+        if before != after {
+            audit_delegation(&tx, origin, session, &after, now)?;
+        }
+        tx.commit()?;
+        Ok(Shared::Done((before, after)))
+    }
+    /// Revokes delegated copies their giver no longer covers, following the chain: a
+    /// revoked copy also revokes what its holder passed on. `changed` are the sessions
+    /// whose assignments just changed (or that were deleted). Returns each affected
+    /// session with its assignments before.
+    pub fn revoke_uncovered(
+        &mut self,
+        changed: &[String],
+        covered: impl Fn(Option<&SecretAssignment>, &SecretAssignment) -> bool,
+        now: i64,
+    ) -> rusqlite::Result<Vec<(String, Vec<SecretAssignment>)>> {
+        let tx = self.connection.transaction()?;
+        let mut affected: Vec<(String, Vec<SecretAssignment>)> = Vec::new();
+        let mut pending: Vec<String> = changed.to_vec();
+        while let Some(giver) = pending.pop() {
+            let held = assignments(&tx, &giver)?;
+            let holders: Vec<String> = tx
+                .prepare("SELECT DISTINCT session_id FROM session_secrets WHERE origin=?1")?
+                .query_map([&giver], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for holder in holders {
+                let copies = assignments(&tx, &holder)?;
+                let revoked: Vec<&SecretAssignment> = copies
+                    .iter()
+                    .filter(|copy| copy.origin == giver)
+                    .filter(|copy| {
+                        let source = held.iter().find(|h| h.secret_id == copy.secret_id);
+                        !covered(source, copy)
+                    })
+                    .collect();
+                if revoked.is_empty() {
+                    continue;
+                }
+                for copy in &revoked {
+                    tx.execute(
+                        "DELETE FROM session_secrets WHERE session_id=?1 AND secret_id=?2",
+                        params![holder, copy.secret_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES (?1,'secrets.revoke',?2,?3,?4)",
+                        params![giver, holder, copy.name, now],
+                    )?;
+                }
+                if !affected.iter().any(|(id, _)| *id == holder) {
+                    affected.push((holder.clone(), copies.clone()));
+                }
+                pending.push(holder);
+            }
+        }
+        tx.commit()?;
+        Ok(affected)
     }
     /// Every secret, by name.
     pub fn secrets(&self) -> rusqlite::Result<Vec<SealedSecret>> {
@@ -332,9 +479,16 @@ impl Store {
             if find(&tx, "id", grant.secret_id)?.is_none() {
                 return Ok(None);
             }
+            // A grant kept with the same terms keeps its origin; changing the terms
+            // makes it the caller's own.
             let origin = before
                 .iter()
-                .find(|b| b.secret_id == grant.secret_id)
+                .find(|b| {
+                    b.secret_id == grant.secret_id
+                        && b.delivery == grant.delivery
+                        && b.delegation == grant.delegation
+                        && b.approval == grant.approval
+                })
                 .map_or(origin, |b| b.origin.as_str());
             tx.execute(
                 "INSERT INTO session_secrets(session_id,secret_id,delivery,delegation,approval,origin,created) VALUES (?1,?2,?3,?4,?5,?6,?7)",
@@ -502,9 +656,15 @@ mod tests {
             after,
             "a missing secret changes nothing"
         );
-        // Retained secrets keep their origin.
+        // Retained secrets with the same terms keep their origin.
         let (_, kept) = db
-            .replace_secret_assignments("s", &[grant("1", "tool")], "other-session", 5, summary)
+            .replace_secret_assignments(
+                "s",
+                &[grant("1", "environment")],
+                "other-session",
+                5,
+                summary,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(kept[0].origin, "human");
@@ -558,5 +718,108 @@ mod tests {
             ]
             .map(|(a, t)| (a.to_owned(), t.to_owned()))
         );
+    }
+
+    #[test]
+    fn shared_copies_follow_their_giver_and_revocation_cascades() {
+        let mut db = Store::memory().unwrap();
+        db.connection
+            .execute_batch(
+                "INSERT INTO sessions VALUES ('a','{}','{}'),('b','{}','{}'),('c','{}','{}');",
+            )
+            .unwrap();
+        db.create_secret("1", "TOKEN", "", &value(b"nnvalue"), 1)
+            .unwrap()
+            .unwrap();
+        let summary = |list: &[SecretAssignment]| {
+            list.iter()
+                .map(|a| format!("{} {} {}", a.name, a.delegation, a.origin))
+                .collect::<Vec<_>>()
+        };
+        let passable = SecretGrant {
+            secret_id: "1",
+            delivery: "tool",
+            delegation: "passable",
+            approval: "none",
+        };
+        db.replace_secret_assignments("a", &[passable], "human", 1, summary)
+            .unwrap()
+            .unwrap();
+        // a passes it to b (passable), b passes it to c.
+        assert!(matches!(
+            db.share_secrets("b", "a", &[passable], 2).unwrap(),
+            Shared::Done(_)
+        ));
+        assert!(matches!(
+            db.share_secrets("c", "b", &[grant("1", "tool")], 3)
+                .unwrap(),
+            Shared::Done(_)
+        ));
+        // Another giver cannot replace it, and a missing secret changes nothing.
+        assert!(matches!(
+            db.share_secrets("c", "a", &[grant("1", "tool")], 4).unwrap(),
+            Shared::Taken(name) if name == "TOKEN"
+        ));
+        assert!(matches!(
+            db.share_secrets("c", "b", &[grant("missing", "tool")], 4)
+                .unwrap(),
+            Shared::Missing
+        ));
+        assert_eq!(db.secret_assignments("c").unwrap()[0].origin, "b");
+
+        // Covered means the giver still holds it as passable.
+        let covered = |giver: Option<&SecretAssignment>, _: &SecretAssignment| {
+            giver.is_some_and(|g| g.delegation == "passable")
+        };
+        assert!(
+            db.revoke_uncovered(&["a".into()], covered, 5)
+                .unwrap()
+                .is_empty()
+        );
+        // The user makes it restricted on a: b's copy goes, and with it c's.
+        db.replace_secret_assignments("a", &[grant("1", "tool")], "human", 6, summary)
+            .unwrap()
+            .unwrap();
+        let affected = db.revoke_uncovered(&["a".into()], covered, 6).unwrap();
+        let mut ids: Vec<&str> = affected.iter().map(|(id, _)| id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["b", "c"]);
+        assert_eq!(
+            affected.iter().find(|(id, _)| id == "c").unwrap().1.len(),
+            1
+        );
+        assert!(db.secret_assignments("b").unwrap().is_empty());
+        assert!(db.secret_assignments("c").unwrap().is_empty());
+        assert_eq!(
+            audits(&db)
+                .iter()
+                .filter(|(a, _)| a == "secrets.revoke")
+                .count(),
+            2
+        );
+
+        // Sharing an empty list withdraws a giver's grants; a user edit that changes the
+        // terms of a delegated grant makes it the user's own.
+        db.replace_secret_assignments("a", &[passable], "human", 7, summary)
+            .unwrap()
+            .unwrap();
+        db.share_secrets("b", "a", &[grant("1", "tool")], 8)
+            .unwrap();
+        let Shared::Done((_, after)) = db.share_secrets("b", "a", &[], 9).unwrap() else {
+            panic!("withdrawn");
+        };
+        assert!(after.is_empty());
+        db.share_secrets("b", "a", &[grant("1", "tool")], 10)
+            .unwrap();
+        let (_, kept) = db
+            .replace_secret_assignments("b", &[grant("1", "tool")], "human", 11, summary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept[0].origin, "a", "same terms keep the origin");
+        let (_, taken) = db
+            .replace_secret_assignments("b", &[passable], "human", 12, summary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(taken[0].origin, "human", "changed terms become the user's");
     }
 }

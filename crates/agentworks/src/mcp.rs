@@ -66,6 +66,9 @@ fn tools(a: &mail::Access, session: bool, tasks_enabled: bool, orchestrates: boo
         tools.push(tool("list_session_secrets","List the credentials assigned to this session, what each is for and how to use it. Never returns values.",json!({}),&[]));
         tools.push(tool("run_with_secrets","Run a command with assigned secrets. Write {{secret:NAME}} in argv, env values, stdin or files, and {{file:KEY}} in argv or env for the path of a private temporary file from files. Runs without a shell, on the session's host, inside the session directory and outside the harness sandbox. Secret values are redacted from the output. Some secrets ask the user first.",json!({"argv":{"type":"array","items":{"type":"string"},"minItems":1},"env":{"type":"object","additionalProperties":{"type":"string"}},"files":{"type":"object","additionalProperties":{"type":"string"}},"stdin":{"type":"string"},"cwd":{"type":"string"},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":3600}}),&["argv"]));
     }
+    if session && a.share_secrets {
+        tools.push(tool("share_secrets","Set which of your passable secrets another session in your scope has from you, by name. Replaces what you shared with it before; an empty list withdraws everything you shared. Copies are never looser than yours, never replace the user's assignments, and go when you lose yours.",json!({"sessionId":{"type":"string"},"secrets":{"type":"array","maxItems":16,"items":{"type":"object","properties":{"name":{"type":"string"},"delivery":{"type":"string","enum":["tool","environment"],"description":"Default tool. environment only if you have it as an environment variable."},"delegation":{"type":"string","enum":["restricted","passable"],"description":"Whether it may pass it on in turn. Default restricted."},"approval":{"type":"string","enum":["none","eachUse"],"description":"Default: yours. eachUse cannot be turned off."}},"required":["name"],"additionalProperties":false}}}),&["sessionId","secrets"]));
+    }
     if a.enabled() {
         tools.push(tool("list_sessions",if orchestrates {"List participating sessions in every project, each with projectId and projectSlug. Each has an id and an agentworks://sessions/<id> uri; tools accept either."} else {"List participating peers and their status in this project. Each has an id and an agentworks://sessions/<id> uri; tools accept either. Coordinators and archive controllers also see project sessions without messaging access. orchestrator, when present, is the cross-project orchestrator session you may also message."},json!({}),&[]));
     }
@@ -114,7 +117,7 @@ fn tools(a: &mail::Access, session: bool, tasks_enabled: bool, orchestrates: boo
     if a.start_sessions {
         let mut provider_choices: Vec<&str> = agentworks_runtime::remote::PROVIDERS.to_vec();
         provider_choices.push("auto");
-        tools.push(tool("start_session","Start a session using the project's configured communication role; no grants are copied from the caller. Does not submit a prompt unless prompt is provided. Omit provider (or pass 'auto') to use the session router when configured; if routing is set to always, explicit provider and model choices are overridden. Reuse requestId on retry.",json!({"provider":{"type":"string","enum":provider_choices,"description":"Agent harness ID or 'auto'. May be omitted when session routing is enabled; ignored when routing is set to always."},"cwd":{"type":"string"},"inheritResumePolicy":{"type":"boolean","default":false},"title":{"type":"string"},"description":{"type":"string","maxLength":8192,"description":"Optional task description scored by the session router without submitting a turn."},"prompt":{"type":"string","maxLength":100000,"description":"Optional initial prompt queued when the session starts and scored by the session router."},"model":{"type":"string"},"modelProvider":{"type":"string"},"requestId":{"type":"string","maxLength":50},"project":{"type":"string","description":"Project ID or slug from list_projects. Required for the orchestrator; otherwise only your own project."},"hostId":{"type":"string","description":"Host ID or name from list_hosts. Defaults to your own host. cwd must be inside that host's roots, and the harness must be installed there."},"workspace":{"type":"object","properties":{"mode":{"type":"string","enum":["directory","newWorktree","existingWorktree"]},"branch":{"type":"string"},"baseRef":{"type":"string"},"path":{"type":"string"}},"required":["mode"],"additionalProperties":false}}),&["cwd","requestId"]));
+        tools.push(tool("start_session","Start a session using the project's configured communication role; no grants are copied from the caller. Does not submit a prompt unless prompt is provided. Omit provider (or pass 'auto') to use the session router when configured; if routing is set to always, explicit provider and model choices are overridden. Reuse requestId on retry.",json!({"provider":{"type":"string","enum":provider_choices,"description":"Agent harness ID or 'auto'. May be omitted when session routing is enabled; ignored when routing is set to always."},"cwd":{"type":"string"},"inheritResumePolicy":{"type":"boolean","default":false},"title":{"type":"string"},"description":{"type":"string","maxLength":8192,"description":"Optional task description scored by the session router without submitting a turn."},"prompt":{"type":"string","maxLength":100000,"description":"Optional initial prompt queued when the session starts and scored by the session router."},"model":{"type":"string"},"modelProvider":{"type":"string"},"requestId":{"type":"string","maxLength":50},"project":{"type":"string","description":"Project ID or slug from list_projects. Required for the orchestrator; otherwise only your own project."},"hostId":{"type":"string","description":"Host ID or name from list_hosts. Defaults to your own host. cwd must be inside that host's roots, and the harness must be installed there."},"workspace":{"type":"object","properties":{"mode":{"type":"string","enum":["directory","newWorktree","existingWorktree"]},"branch":{"type":"string"},"baseRef":{"type":"string"},"path":{"type":"string"}},"required":["mode"],"additionalProperties":false},"secrets":{"type":"array","maxItems":16,"description":"Your passable secrets (see list_session_secrets) for the new session, by name. Its copies are never looser than yours and go when you lose yours.","items":{"type":"object","properties":{"name":{"type":"string"},"delivery":{"type":"string","enum":["tool","environment"],"description":"Default tool. environment only if you have it as an environment variable."},"delegation":{"type":"string","enum":["restricted","passable"],"description":"Whether it may pass it on in turn. Default restricted."},"approval":{"type":"string","enum":["none","eachUse"],"description":"Default: yours. eachUse cannot be turned off."}},"required":["name"],"additionalProperties":false}}}),&["cwd","requestId"]));
     }
     if a.start_sessions {
         tools.push(tool("list_hosts","List the hosts you can start sessions on: local and enrolled remote hosts, with connection status, allowed roots and installed harnesses.",json!({}),&[]));
@@ -296,6 +299,13 @@ async fn dispatch(app: &App, a: &Actor, operation: &str, args: Value) -> mail::R
             Ok(crate::hosts::agent_list(app))
         }
         "list_session_secrets" => crate::secrets::agent_list(app, &session_only(a)?.id),
+        "share_secrets" => {
+            mail::require_actor(app, a, "share_secrets")?;
+            let giver = session_only(a)?;
+            let target = mail::peer_for(app, a, &field(&args, "sessionId")?)?;
+            let requests = crate::secrets::delegates(args.get("secrets"))?;
+            crate::secrets::share(app, giver, &target, &requests).await
+        }
         "resolve_secrets" => crate::secrets::resolve_use(app, session_only(a)?, args),
         "read_inbox" => {
             mail::require_actor(app, a, "communicate")?;
@@ -346,6 +356,12 @@ async fn dispatch(app: &App, a: &Actor, operation: &str, args: Value) -> mail::R
         }
         "start_session" => {
             mail::require_actor(app, a, "start_sessions")?;
+            let requested_secrets = crate::secrets::delegates(args.get("secrets"))?;
+            let secrets = if requested_secrets.is_empty() {
+                Vec::new()
+            } else {
+                crate::secrets::delegation(app, &session_only(a)?.id, &requested_secrets)?
+            };
             let scope = match args.get("project").and_then(Value::as_str) {
                 Some(r) if mail::actor_orchestrates(app, a) => mail::project_ref(app, r)?,
                 Some(r) if a.project.is_some() && a.project == mail::project_ref(app, r).ok() => {
@@ -460,6 +476,7 @@ async fn dispatch(app: &App, a: &Actor, operation: &str, args: Value) -> mail::R
                     actor_title: a.session.is_none().then(|| a.title.clone()),
                 }),
                 fork: None,
+                secrets,
                 ..Default::default()
             };
             crate::create_session(State(app.clone()), Json(req))

@@ -165,8 +165,65 @@ impl Assignment {
         if self.approval == Approval::EachUse {
             usage.push_str(" The user is asked before each run_with_secrets call.");
         }
+        if self.delegation == Delegation::Passable {
+            usage.push_str(
+                " Passable: you may give it to sessions you start (start_session secrets) or, with shareSecrets, share it with others (share_secrets).",
+            );
+        }
         usage
     }
+}
+
+/// A secret one session asks to pass to another. Unset fields take the safest choice:
+/// tool delivery, the giver's approval, and not passable further.
+#[derive(Clone, Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Delegate {
+    pub name: String,
+    #[serde(default)]
+    pub delivery: Option<Delivery>,
+    #[serde(default)]
+    pub delegation: Option<Delegation>,
+    #[serde(default)]
+    pub approval: Option<Approval>,
+}
+/// The policy a delegated copy gets from `giver`, never looser than the giver's own:
+/// the giver must hold it as passable, environment delivery only if the giver has it,
+/// and "ask each use" cannot be turned off.
+pub fn delegate(
+    giver: &Assignment,
+    request: &Delegate,
+) -> Result<(Delivery, Delegation, Approval), String> {
+    let name = &giver.name;
+    if giver.delegation != Delegation::Passable {
+        return Err(format!(
+            "{name} is restricted to this session; only the user can make it passable"
+        ));
+    }
+    let delivery = request.delivery.unwrap_or(Delivery::Tool);
+    if delivery == Delivery::Environment && giver.delivery != Delivery::Environment {
+        return Err(format!(
+            "{name} can only be passed on for tool use, as this session has it"
+        ));
+    }
+    let approval = request.approval.unwrap_or(giver.approval);
+    if giver.approval == Approval::EachUse && approval != Approval::EachUse {
+        return Err(format!("{name} must keep asking the user before each use"));
+    }
+    Ok((
+        delivery,
+        request.delegation.unwrap_or(Delegation::Restricted),
+        approval,
+    ))
+}
+/// Whether a delegated copy is still covered by what its giver holds now. A copy whose
+/// giver lost the secret, made it restricted, or narrowed it below the copy is revoked.
+pub fn covered(giver: Option<&Assignment>, copy: &Assignment) -> bool {
+    giver.is_some_and(|giver| {
+        giver.delegation == Delegation::Passable
+            && (copy.delivery == Delivery::Tool || giver.delivery == Delivery::Environment)
+            && (giver.approval == Approval::None || copy.approval == Approval::EachUse)
+    })
 }
 
 #[cfg(test)]
@@ -196,6 +253,80 @@ mod tests {
         assert!(validate_value("a\0b").is_err());
         assert!(validate_value(&"x".repeat(MAX_VALUE_BYTES + 1)).is_err());
         assert!(validate_value("ok").is_ok());
+    }
+
+    fn held(delivery: Delivery, delegation: Delegation, approval: Approval) -> Assignment {
+        Assignment {
+            secret_id: "s".into(),
+            name: "TOKEN".into(),
+            delivery,
+            delegation,
+            approval,
+            origin: "human".into(),
+        }
+    }
+    fn ask(
+        delivery: Option<Delivery>,
+        delegation: Option<Delegation>,
+        approval: Option<Approval>,
+    ) -> Delegate {
+        Delegate {
+            name: "TOKEN".into(),
+            delivery,
+            delegation,
+            approval,
+        }
+    }
+
+    #[test]
+    fn delegated_copies_are_never_looser_than_the_giver() {
+        use Approval::EachUse;
+        use Delegation::*;
+        use Delivery::*;
+        // Restricted secrets stay with the session.
+        assert!(
+            delegate(
+                &held(Environment, Restricted, Approval::None),
+                &ask(None, None, None)
+            )
+            .is_err()
+        );
+        // Defaults: tool delivery, the giver's approval, not passable further.
+        let env = held(Environment, Passable, Approval::None);
+        assert_eq!(
+            delegate(&env, &ask(None, None, None)).unwrap(),
+            (Tool, Restricted, Approval::None)
+        );
+        assert_eq!(
+            delegate(&env, &ask(Some(Environment), Some(Passable), Some(EachUse))).unwrap(),
+            (Environment, Passable, EachUse)
+        );
+        // Environment only from environment; asking cannot be switched off.
+        let tool_ask = held(Tool, Passable, EachUse);
+        assert!(delegate(&tool_ask, &ask(Some(Environment), None, None)).is_err());
+        assert!(delegate(&tool_ask, &ask(None, None, Some(Approval::None))).is_err());
+        assert_eq!(
+            delegate(&tool_ask, &ask(None, None, None)).unwrap(),
+            (Tool, Restricted, EachUse)
+        );
+
+        // A copy stays only while the giver still covers it.
+        let copy = held(Environment, Restricted, Approval::None);
+        assert!(covered(Some(&env), &copy));
+        assert!(!covered(None, &copy), "the giver lost it");
+        assert!(!covered(
+            Some(&held(Environment, Restricted, Approval::None)),
+            &copy
+        ));
+        assert!(
+            !covered(Some(&held(Tool, Passable, Approval::None)), &copy),
+            "narrowed to tool"
+        );
+        assert!(!covered(Some(&held(Environment, Passable, EachUse)), &copy));
+        assert!(covered(
+            Some(&held(Tool, Passable, EachUse)),
+            &held(Tool, Restricted, EachUse)
+        ));
     }
 
     #[test]
