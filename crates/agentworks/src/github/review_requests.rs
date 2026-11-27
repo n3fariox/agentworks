@@ -121,7 +121,10 @@ pub(crate) async fn review_requests(app: &App, scope: &GithubReview) -> Result<V
     if let Some((_, value)) = hub
         .review_requests
         .get(&key)
-        .filter(|(at, _)| at.elapsed().as_millis() < interval as u128)
+        // Membership has no CI to wait on; hints keep it current between searches.
+        .filter(|(at, _)| {
+            at.elapsed().as_millis() < fresh_for(app, &scope.host, &scope.login, []) as u128
+        })
     {
         return Ok(value.clone());
     }

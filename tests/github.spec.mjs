@@ -329,6 +329,69 @@ test('GitHub listing shares its cadence across workspace views and per-host inte
   await api('/api/github/polling',{host:'github.com',intervalSeconds:300},'PUT');
 });
 
+for(const mobile of [false,true])test(`octobot servers add, validate, report status, disable and remove through settings ${mobile?'mobile':'desktop'}`,async({page})=>{
+  if(mobile)await page.setViewportSize({width:390,height:844});
+  await connection('github.com','personal');
+  // Nothing listens on port 9, so the stream stays disconnected and retries.
+  const endpoint=`http://127.0.0.1:9`;
+  const rejected=await fetch(base+'/api/github/octobot',{method:'PUT',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({servers:[{endpoint,host:'github.com',login:'personal',enabled:true,agentSocket:'relative.sock'}]})});
+  expect(rejected.status).toBe(400);expect(await rejected.text()).toContain('absolute path');
+  await page.goto(base);await page.locator('#nav-settings').evaluate(node=>node.click());await page.locator('#settings-tab-github').click();
+  const address=page.getByLabel('Octobot address'),status=page.locator('#octobot-status'),servers=page.locator('#octobot-servers');
+  await expect(page.getByLabel('Subscribe as GitHub account').locator('option',{hasText:'github.com · personal'})).toHaveCount(1);
+  await address.fill('octobot.example.com');await page.getByRole('button',{name:'Add octobot server'}).click();
+  await expect(status).toContainText('Enter an octobot address like');await expect(servers.locator('.octobot-server')).toHaveCount(0);
+  await address.fill(endpoint+'/');await page.getByLabel('Subscribe as GitHub account').selectOption({label:'github.com · personal'});
+  await page.getByLabel('ssh-agent socket or directory (optional)').fill('/nonexistent/agent.sock');
+  await page.getByLabel('Poll every (minutes) while connected',{exact:true}).fill('3');await page.getByRole('button',{name:'Add octobot server'}).click();
+  await expect(status).toContainText('Poll every 5 to 240 minutes');await expect(servers.locator('.octobot-server')).toHaveCount(0);
+  await page.getByLabel('Poll every (minutes) while connected',{exact:true}).fill('45');
+  await page.getByRole('button',{name:'Add octobot server'}).click();
+  const row=servers.locator('.octobot-server');await expect(row).toHaveCount(1);
+  await expect(row).toContainText(`${endpoint} · github.com · personal`);await expect(row).toContainText('ssh-agent: /nonexistent/agent.sock');
+  await expect(address).toHaveValue('');
+  await expect(row.locator('[data-state="disconnected"]')).toContainText('retrying at',{timeout:10000});
+  // After ssh-add the user can skip the backoff; the stream restarts at once.
+  const reconnect=page.waitForResponse(r=>r.url().endsWith('/api/github/octobot/reconnect')&&r.request().method()==='POST');
+  await row.getByRole('button',{name:'Reconnect now'}).click();expect((await reconnect).ok()).toBe(true);
+  await expect(row.locator('[data-state="disconnected"]')).toContainText('retrying at',{timeout:10000});
+  const unknown=await fetch(base+'/api/github/octobot/reconnect',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({endpoint:'https://nowhere.example.com',login:'personal'})});
+  expect(unknown.status).toBe(409);
+  await mkdir('.cache/screenshots',{recursive:true});await page.locator('#settings-panel-github').screenshot({path:`.cache/screenshots/octobot-settings-${mobile?'mobile':'desktop'}.png`});
+  const saved=await api('/api/github/octobot');expect(saved.servers).toHaveLength(1);expect(saved.servers[0].server).toEqual({endpoint,host:'github.com',login:'personal',enabled:true,agentSocket:'/nonexistent/agent.sock',pollMinutes:45});
+  const poll=row.getByLabel(`Polling minutes while connected to ${endpoint}`);await expect(poll).toHaveValue('45');await poll.fill('90');await row.getByRole('button',{name:'Save interval'}).click();
+  await expect.poll(async()=>(await api('/api/github/octobot')).servers[0].server.pollMinutes).toBe(90);
+  await row.getByRole('checkbox').uncheck();await expect(row.locator('[data-state="disabled"]')).toHaveText('Disabled');
+  expect((await api('/api/github/octobot')).servers[0].server.enabled).toBe(false);
+  await row.getByRole('button',{name:'Remove'}).click();await expect(servers.locator('.octobot-server')).toHaveCount(0);
+  expect((await api('/api/github/octobot')).servers).toEqual([]);
+});
+
+for(const mobile of [false,true])test(`the GitHub tab warns when octobot hints stop and offers a reconnect ${mobile?'mobile':'desktop'}`,async({page})=>{
+  if(mobile)await page.setViewportSize({width:390,height:844});
+  // Real backend: an enabled server whose GitHub connection is off needs action at once.
+  await connection('github.com','personal');
+  await api('/api/github/octobot',{servers:[{endpoint:'http://127.0.0.1:9',host:'github.com',login:'personal',enabled:true}]},'PUT');
+  await connection('github.com','personal',false);
+  try{
+    const pulls=await api('/api/github/pulls');expect(pulls.octobotEnabled).toBe(true);
+    expect(pulls.octobot).toEqual([expect.objectContaining({endpoint:'http://127.0.0.1:9',login:'personal',cause:'connection'})]);
+  }finally{await connection('github.com','personal');await api('/api/github/octobot',{servers:[]},'PUT');}
+  // A dropped stream past the grace period, as the server reports it.
+  const data=githubBrowserData();data.octobotEnabled=true;
+  data.octobot=[{endpoint:'https://octobot.example.com',host:'github.com',login:'personal',cause:'ended',error:'stream ended by server',since:Date.now()-120000,retryAt:Date.now()+30000,pollMinutes:5}];
+  await page.route('**/api/github/pulls',route=>route.fulfill({json:data}));
+  let reconnected;await page.route('**/api/github/octobot/reconnect',route=>{reconnected=route.request().postDataJSON();data.octobot=[];return route.fulfill({json:{servers:[]}});});
+  await page.goto(base+'/?view=github');
+  const banner=page.locator('.github-octobot-alert');await expect(banner).toHaveCount(1);
+  await expect(banner).toContainText('Octobot is not connected for personal on github.com');
+  await expect(banner).toContainText('Updates fall back to polling every 5 min.');await expect(banner).toContainText('stream ended by server');
+  await expect(page.locator('.github-draft-review-summary')).toHaveCount(0);
+  await mkdir('.cache/screenshots',{recursive:true});await banner.screenshot({path:`.cache/screenshots/octobot-banner-${mobile?'mobile':'desktop'}.png`});
+  await banner.getByRole('button',{name:'Reconnect now'}).click();
+  await expect(banner).toHaveCount(0);expect(reconnected).toEqual({endpoint:'https://octobot.example.com',login:'personal'});
+});
+
 test('each host keeps one table while its repository groups collapse independently',async({page})=>{
   const data=githubBrowserData();data.hosts=data.hosts.slice(0,1);const extra=structuredClone(data.hosts[0].rows[0]);extra.repository.name='other';extra.pr.number=104;extra.pr.url='https://github.com/team/other/pull/104';extra.badge.label='PR#104';extra.badge.url=extra.pr.url;data.hosts[0].rows.push(extra);
   await page.route('**/api/github/pulls',route=>route.fulfill({json:data}));await page.goto(base+'/?view=github');await expect(page.locator('.github-pr-table')).toHaveCount(1);await expect(page.locator('.github-browser-row')).toHaveCount(2);

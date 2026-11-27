@@ -78,6 +78,22 @@ export function setupGithubBrowser({api,root,openSession,selectSession,openSetti
     if(href){const url=new URL(href);url.pathname=url.pathname.replace(/\/$/,'')+'/files';url.search='';url.hash='';alert.href=url.href;alert.target='_blank';alert.rel='noopener noreferrer';}
     return alert;
   }
+  // Hints from octobot keep this view current; say so when they stop.
+  function octobotAlerts(){
+    return (data.octobot||[]).map(alert=>{
+      const box=el('div',undefined,'github-octobot-alert');box.role='alert';box.dataset.cause=alert.cause;
+      const mark=el('span','!','github-draft-review-mark');mark.setAttribute('aria-hidden','true');
+      const action=['config','connection'].includes(alert.cause);
+      const text=el('div',undefined,'github-octobot-alert-text');
+      text.append(el('strong',`${action?'Octobot needs attention':'Octobot is not connected'} for ${alert.login} on ${alert.host}`),
+        el('span',`Updates fall back to polling every ${alert.pollMinutes} min.${alert.since?` Since ${new Date(alert.since).toLocaleTimeString()}.`:''}`),
+        ...(alert.error?[el('span',alert.error,'github-octobot-alert-error')]:[]));
+      const actions=el('div',undefined,'github-octobot-alert-actions');
+      if(alert.cause!=='connection'){const again=el('button','Reconnect now','text-button');again.onclick=async()=>{again.disabled=true;again.textContent='Reconnecting…';try{await api('/api/github/octobot/reconnect',{method:'POST',body:JSON.stringify({endpoint:alert.endpoint,login:alert.login})});}catch(error){again.textContent=error.message;return;}clearTimeout(timer);load();};actions.append(again);}
+      const settings=el('button','Settings','text-button');settings.onclick=openSettings;actions.append(settings);
+      box.append(mark,text,actions);return box;
+    });
+  }
   function draftSummary(){
     const pending=data.hosts.flatMap(host=>host.rows.filter(item=>draftState(item)==='pending').map(item=>({host,item})));
     if(!pending.length)return null;
@@ -161,12 +177,13 @@ export function setupGithubBrowser({api,root,openSession,selectSession,openSetti
     root.replaceChildren();rows.clear();const header=el('div',undefined,'github-browser-heading');header.append(el('h1','GitHub'),el('span','Open PRs created by you, assigned to you, or awaiting your review','field-note'));const settings=el('button','Connection and polling settings','text-button');settings.onclick=openSettings;header.append(settings);root.append(header);
     if(!data){root.append(el('p','Loading pull requests…','field-note'));return;}
     if(!data.hosts.length){root.append(el('p','Enable a GitHub account in Settings to see your pull requests.','field-note'));return;}
+    root.append(...octobotAlerts());
     const reminder=draftSummary();if(reminder)root.append(reminder);
     const unknown=data.hosts.flatMap(h=>h.rows).filter(item=>draftState(item)==='unknown').length;
     if(unknown)root.append(el('p',`Draft review status is unavailable for ${unknown} ${unknown===1?'PR':'PRs'}.`,'field-note'));
     root.append(controls());
     for(const host of data.hosts){
-      const filtered=host.rows.filter(matches),section=group('host:'+host.host,`${host.host} · ${filtered.length}${filtered.length!==host.rows.length?` of ${host.rows.length}`:''} open ${host.rows.length===1?'PR':'PRs'}`);section.append(el('p',`${host.accounts.join(', ')} · Poll every ${host.intervalMs/60000} min`,'field-note'));
+      const filtered=host.rows.filter(matches),section=group('host:'+host.host,`${host.host} · ${filtered.length}${filtered.length!==host.rows.length?` of ${host.rows.length}`:''} open ${host.rows.length===1?'PR':'PRs'}`);section.append(el('p',`${host.accounts.join(', ')} · Poll every ${Math.round(host.intervalMs/60000)} min${host.live?' · live updates from octobot':''}`,'field-note'));
       for(const message of host.messages)section.append(el('p',`${message.login}: ${message.message}`,'field-note'));
       for(const [kind,title] of [['requested','Review requested'],['other','Created or assigned']]){
         const items=filtered.filter(item=>kind==='requested'?item.reviewRequested:!item.reviewRequested);
@@ -191,7 +208,7 @@ export function setupGithubBrowser({api,root,openSession,selectSession,openSetti
     if(document.hidden||busy)return;busy=true;clearTimeout(timer);let failed=false;
     try{data=await api('/api/github/pulls');updateNavigation();if(active)render();}
     catch(error){failed=true;updateNavigation(true);if(active)root.replaceChildren(el('h1','GitHub'),el('p',error.message,'error-text'));}
-    finally{busy=false;if(!document.hidden){const due=failed?Date.now()+Math.min(...(data?.hosts||[]).map(h=>h.intervalMs||300000),300000):Math.min(...(data?.hosts||[]).map(h=>h.nextPollAt||Date.now()+300000),Date.now()+300000);timer=setTimeout(load,Math.max(1000,due-Date.now()));}}
+    finally{busy=false;if(!document.hidden){const due=failed?Date.now()+Math.min(...(data?.hosts||[]).map(h=>h.intervalMs||300000),300000):Math.min(...(data?.hosts||[]).map(h=>h.nextPollAt||Date.now()+300000),Date.now()+(data?.octobotEnabled?15000:300000));timer=setTimeout(load,Math.max(1000,due-Date.now()));}}
   }
   document.addEventListener('visibilitychange',()=>{clearTimeout(timer);if(!document.hidden)load();});
   document.addEventListener('github-polling-changed',()=>{clearTimeout(timer);load();});

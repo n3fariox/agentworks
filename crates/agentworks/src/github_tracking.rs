@@ -305,7 +305,7 @@ pub async fn scheduler(app: App) {
         }
     }
 }
-async fn tick(app: &App) -> Result<(), String> {
+pub(crate) async fn tick(app: &App) -> Result<(), String> {
     // No implicit monitoring before the user configures GitHub connections.
     if app
         .catalog

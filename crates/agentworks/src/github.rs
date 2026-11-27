@@ -1,6 +1,7 @@
 //! GitHub context. Git metadata may come from workers; credentials and API
 //! traffic always belong to this server's OS user. No agent write tools here.
 mod browser;
+pub(crate) mod octobot;
 mod review_requests;
 mod session_pivot;
 use crate::{ApiResult, App, fail, session};
@@ -34,6 +35,9 @@ pub struct Config {
     pub links: HashMap<String, Vec<Link>>,
     #[serde(default)]
     pub poll_intervals: HashMap<String, u64>,
+    /// Optional change-hint streams; see `octobot`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub octobot: Vec<octobot::Server>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -73,6 +77,7 @@ struct Account {
 pub struct Hub {
     tracking_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     state: Mutex<HubState>,
+    octobot: octobot::Supervisor,
 }
 #[derive(Default)]
 struct HubState {
@@ -110,6 +115,31 @@ pub(crate) fn poll_interval(app: &App, host: &str) -> u64 {
         .unwrap_or(300)
         .clamp(60, 3600)
         * 1000
+}
+/// Whether a PR is still waiting on CI, which octobot sends no hints about.
+pub(crate) fn ci_running(pr: &Value) -> bool {
+    pr["state"] == "OPEN" && matches!(pr["checks"]["state"].as_str(), Some("PENDING" | "EXPECTED"))
+}
+/// How long this account's cached reads stay fresh: the polling interval, or the
+/// longer octobot reconciliation interval while hints arrive and none of `prs`
+/// is waiting on CI.
+pub(crate) fn fresh_for<'a>(
+    app: &App,
+    host: &str,
+    login: &str,
+    prs: impl IntoIterator<Item = &'a Value>,
+) -> u64 {
+    match octobot::live_interval(app, host, login) {
+        Some(live) if !prs.into_iter().any(ci_running) => live,
+        _ => poll_interval(app, host),
+    }
+}
+fn snapshot_prs(snapshot: &Value) -> impl Iterator<Item = &Value> {
+    snapshot["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["kind"] == "pullRequest")
 }
 fn pr_key(repo: &Repository, login: &str, number: &Value) -> String {
     json!([repo.key(), login.to_ascii_lowercase(), number]).to_string()
@@ -393,6 +423,8 @@ pub async fn save_connection(
     hub.browser.clear();
     hub.review_requests.clear();
     hub.failures.clear();
+    drop(hub);
+    octobot::sync(&app);
     Ok(Json(json!({"ok":true})))
 }
 /// Legacy single-account gh configurations may have only a host-level token.
@@ -476,12 +508,15 @@ async fn verify_identity(
 struct Failure {
     message: String,
     retry_at: u64,
+    /// GitHub asked us to slow down, as opposed to refusing this one request.
+    limited: bool,
 }
 impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self {
             message,
             retry_at: now() + 30_000,
+            limited: false,
         }
     }
 }
@@ -510,6 +545,7 @@ fn api_error(error: &octocrab::Error) -> Failure {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(60);
             failure.retry_at = now().saturating_add(delay.saturating_mul(1000));
+            failure.limited = true;
             // A reset header is also present on ordinary permission failures.
             // Only primary-limit exhaustion justifies waiting for that window.
             let exhausted = source
@@ -735,15 +771,19 @@ pub async fn context(
     }
     if !hub.failures.contains_key(&connection_key) {
         if let Some((at, cached)) = hub.snapshots.get(&key) {
-            if at.elapsed() < Duration::from_millis(if query.refresh { 10_000 } else { interval }) {
-                let mut snapshot = cached.clone();
-                overlay_prs(&hub, &repo, &connection.login, &mut snapshot, interval);
-                if snapshot_deadline(&snapshot, interval) > now() {
-                    checkout_snapshot(&mut snapshot, context["commit"].as_str());
-                    view["snapshot"] = snapshot;
-                    view["status"] = json!("ready");
-                    return Ok(Json(view));
-                }
+            let mut snapshot = cached.clone();
+            let pool_ttl = fresh_for(&app, &repo.host, &connection.login, []);
+            overlay_prs(&hub, &repo, &connection.login, &mut snapshot, pool_ttl);
+            let fresh = fresh_for(&app, &repo.host, &connection.login, snapshot_prs(&snapshot));
+            let max_age = if query.refresh { 10_000 } else { fresh };
+            if at.elapsed() < Duration::from_millis(max_age)
+                && snapshot_deadline(&snapshot, fresh) > now()
+            {
+                checkout_snapshot(&mut snapshot, context["commit"].as_str());
+                view["pollIntervalMs"] = json!(fresh);
+                view["snapshot"] = snapshot;
+                view["status"] = json!("ready");
+                return Ok(Json(view));
             }
         }
     }
@@ -770,6 +810,12 @@ pub async fn context(
             }
             hub.snapshots
                 .insert(key, (Instant::now(), snapshot.clone()));
+            view["pollIntervalMs"] = json!(fresh_for(
+                &app,
+                &repo.host,
+                &connection.login,
+                snapshot_prs(&snapshot)
+            ));
             view["status"] = json!("ready");
             view["snapshot"] = snapshot;
         }

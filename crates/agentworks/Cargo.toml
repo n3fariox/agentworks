@@ -44,10 +44,17 @@ rig-core = { version = "=0.45.0", default-features = false }
 rig-reqwest = { version = "=0.45.0", default-features = false }
 zeroize = { version = "1", features = ["serde"] }
 octocrab = { version = "0.54.6", default-features = false, features = ["default-client", "rustls", "rustls-aws-lc-rs", "timeout", "reqwest"] }
+# Not on crates.io; see vendor/OCTOBOT-EVENTS-SOURCES.md.
+octobot_events = { path = "../../vendor/octobot-events-0.1.0" }
+# The event client's signer interface.
+anyhow = "1"
+ssh-key = "0.6.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Environment", "Win32_System_Threading"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.39.0", features = ["bundled"] }
+tokio-stream = { version = "0.1.17", features = ["net"] }
+tonic = "0.14"
 agentworks-database = { path = "../agentworks-database", features = ["test-support"] }

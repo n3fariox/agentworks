@@ -88,6 +88,42 @@ impl Store {
     pub fn invalidate_host_tracking(&self, host: &str) -> rusqlite::Result<usize> {
         self.connection.execute("UPDATE github_pr_tracking SET next_poll=0 WHERE json_extract(scope,'$[0]')=?1 OR scope IS NULL",[host])
     }
+    /// Makes tracking due now for one account's sessions that show PR `number`,
+    /// or track `branch` (where a new PR would appear). Matches ignore case,
+    /// except the branch.
+    pub fn wake_pr_tracking(
+        &self,
+        host: &str,
+        owner: &str,
+        repo: &str,
+        login: &str,
+        number: u64,
+        branch: Option<&str>,
+    ) -> rusqlite::Result<usize> {
+        self.connection.execute(
+            "UPDATE github_pr_tracking SET next_poll=0
+             WHERE lower(json_extract(scope,'$[0]'))=lower(?1)
+               AND lower(json_extract(scope,'$[1]'))=lower(?2)
+               AND lower(json_extract(scope,'$[2]'))=lower(?3)
+               AND lower(json_extract(scope,'$[3]'))=lower(?4)
+               AND (json_extract(snapshot,?5) IS NOT NULL OR json_extract(scope,'$[4]')=?6)",
+            params![host, owner, repo, login, format!("$.\"{number}\""), branch],
+        )
+    }
+    /// Brings one account's tracking polls scheduled after `due` back to `due`.
+    pub fn pull_in_account_tracking(
+        &self,
+        host: &str,
+        login: &str,
+        due: i64,
+    ) -> rusqlite::Result<usize> {
+        self.connection.execute(
+            "UPDATE github_pr_tracking SET next_poll=MIN(next_poll,?1)
+             WHERE lower(json_extract(scope,'$[0]'))=lower(?2)
+               AND lower(json_extract(scope,'$[3]'))=lower(?3)",
+            params![due, host, login],
+        )
+    }
     pub fn tracked_sessions_for_pr(
         &self,
         host: &str,

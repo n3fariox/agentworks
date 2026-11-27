@@ -62,12 +62,12 @@ fn account_key(connection: &Connection) -> String {
 }
 // Account-private review state stays on the membership row, outside the shared
 // PR status pool: a session refresh must not erase another account's reminder.
-const PENDING_REVIEW_FIELDS: &str = r#"
+pub(super) const PENDING_REVIEW_FIELDS: &str = r#"
  pendingReview: reviews(first:1, author:$login, states:[PENDING]) {
    totalCount nodes { state author { login } comments { totalCount } }
  }
 "#;
-fn pending_reviews(raw: &Value, login: &str) -> Value {
+pub(super) fn pending_reviews(raw: &Value, login: &str) -> Value {
     let mut result = json!({"complete":false,"accounts":[],"fetchedAt":now(),"stale":false});
     let reviews = &raw["pendingReview"];
     let (Some(total), Some(nodes)) = (reviews["totalCount"].as_u64(), reviews["nodes"].as_array())
@@ -218,10 +218,26 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
             .clamp(60, 3600)
             * 1000;
         let key = account_key(connection);
+        let live = octobot::live_interval(&app, &connection.host, &connection.login).is_some();
+        let fresh = |hub: &HubState| {
+            let listed = hub.browser.get(&key).into_iter().flat_map(|(_, v)| {
+                v["rows"].as_array().into_iter().flatten().map(|row| {
+                    let repo = serde_json::from_value::<Repository>(row["repository"].clone());
+                    repo.ok()
+                        .and_then(|repo| {
+                            hub.prs
+                                .get(&pr_key(&repo, &connection.login, &row["pr"]["number"]))
+                        })
+                        .map_or(&row["pr"], |(_, pr)| pr)
+                })
+            });
+            fresh_for(&app, &connection.host, &connection.login, listed)
+        };
+        let ttl = fresh(&hub);
         let due = hub
             .browser
             .get(&key)
-            .is_none_or(|(at, _)| at.elapsed().as_millis() >= interval as u128);
+            .is_none_or(|(at, _)| at.elapsed().as_millis() >= ttl as u128);
         let mut error = hub.failures.get(&key).map(|(_, message)| message.clone());
         let mut retry_at = 0;
         if due {
@@ -272,7 +288,11 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
                 }
             }
         }
-        let host=hosts.entry(connection.host.clone()).or_insert_with(||json!({"host":connection.host,"intervalMs":interval,"accounts":[],"rows":[],"messages":[],"nextPollAt":u64::MAX}));
+        let ttl = fresh(&hub);
+        let host=hosts.entry(connection.host.clone()).or_insert_with(||json!({"host":connection.host,"intervalMs":ttl,"live":false,"accounts":[],"rows":[],"messages":[],"nextPollAt":u64::MAX}));
+        if live {
+            host["live"] = json!(true);
+        }
         host["accounts"]
             .as_array_mut()
             .unwrap()
@@ -284,10 +304,14 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
                 .push(json!({"login":connection.login,"message":message}));
         }
         let cached = hub.browser.get(&key);
-        let next = cached
-            .map(|(at, _)| now() + interval.saturating_sub(at.elapsed().as_millis() as u64))
-            .unwrap_or(now() + interval)
+        let mut next = cached
+            .map(|(at, _)| now() + ttl.saturating_sub(at.elapsed().as_millis() as u64))
+            .unwrap_or(now() + ttl)
             .max(retry_at);
+        // Hints patch the cached listing; rereading it costs no GitHub request.
+        if live {
+            next = next.min(now() + 15_000);
+        }
         host["nextPollAt"] = json!(host["nextPollAt"].as_u64().unwrap_or(next).min(next));
         if let Some((at, value)) = cached {
             if value["complete"] != true {
@@ -307,7 +331,7 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
                     continue;
                 }
                 let mut badge = crate::session_badges::pr_badge(&row["pr"], false);
-                let stale = error.is_some() || at.elapsed().as_millis() >= 2 * interval as u128;
+                let stale = error.is_some() || at.elapsed().as_millis() >= 2 * ttl as u128;
                 if stale {
                     badge.tone = "neutral".into();
                     badge
@@ -360,7 +384,8 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
         host["rows"] = json!(unique.into_values().collect::<Vec<_>>());
     }
     Ok(Json(
-        json!({"hosts":hosts.into_values().collect::<Vec<_>>(),"defaultIntervalMs":DEFAULT_POLL_MS,"credentialHost":"local"}),
+        json!({"hosts":hosts.into_values().collect::<Vec<_>>(),"defaultIntervalMs":DEFAULT_POLL_MS,"credentialHost":"local",
+            "octobot":octobot::alerts(&app),"octobotEnabled":config.octobot.iter().any(|s| s.enabled)}),
     ))
 }
 

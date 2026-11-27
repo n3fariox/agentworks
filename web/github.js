@@ -113,8 +113,65 @@ export function setupGithub({api,getActive}) {
         const verify=node('button','Verify identity','text-button');verify.type='button';verify.onclick=async()=>{verify.disabled=true;try{const result=await api('/api/github/verify',{method:'POST',body:JSON.stringify({host:connection.host,login:connection.login,enabled:true})});state.textContent=result.ok?`Verified ${result.login} on ${result.host}`:result.message;}catch(error){state.textContent=error.message;}finally{verify.disabled=false;}};
         row.append(label,state,verify);rows.append(row);
       }
+      octobot.connections=data.connections;await loadOctobot(gen);
     }catch(error){if(gen===settingsGeneration)$('github-connections-status').textContent=error.message;}
   }
+  // Octobot servers save as a whole list; the server validates and restarts streams.
+  const octobot={connections:[],servers:[],timer:0};
+  const time=ms=>new Date(ms).toLocaleTimeString();
+  function octobotStatus(status){
+    if(status.state==='connected'){const hints=status.changes?` · ${status.changes} hint${status.changes===1?'':'s'}, last at ${time(status.lastChangeAt)}`:' · no hints yet';const failed=status.hintError?` · last hinted PR could not be fetched: ${status.hintError}`:'';return `Connected since ${time(status.connectedAt)}${hints}${failed}`;}
+    if(status.state==='connecting')return 'Connecting…';
+    if(status.state==='disconnected'){const fix=status.cause==='config'?'Needs attention: ':'';return `${fix}${status.error||'Disconnected'}${status.retryAt?` · retrying at ${time(status.retryAt)}`:''}`;}
+    return status.error||'Disabled';
+  }
+  async function saveOctobot(servers){
+    const data=await api('/api/github/octobot',{method:'PUT',body:JSON.stringify({servers})});renderOctobot(data);return data;
+  }
+  function renderOctobot(data){
+    octobot.servers=data.servers.map(row=>row.server);
+    const rows=$('octobot-servers');rows.replaceChildren();
+    for(const [index,{server,status}] of data.servers.entries()){
+      const row=node('div',undefined,'github-connection octobot-server'),label=node('label',undefined,'workspace-check'),input=node('input');input.type='checkbox';input.checked=server.enabled;
+      label.append(input,document.createTextNode(`${server.endpoint} · ${server.host} · ${server.login}`));
+      const state=node('p',octobotStatus(status),'field-note');state.dataset.state=status.state;
+      const socket=node('p',`ssh-agent: ${server.agentSocket||(data.defaultAgent?`default (${data.defaultAgent})`:'none found')}`,'field-note');
+      const pollRow=node('div',undefined,'github-polling-row'),pollLabel=node('label','Poll every (minutes) while connected'),poll=node('input');poll.type='number';poll.min='5';poll.max='240';poll.step='1';poll.value=String(server.pollMinutes||data.defaultPollMinutes);poll.setAttribute('aria-label',`Polling minutes while connected to ${server.endpoint}`);pollLabel.append(poll);
+      const savePoll=node('button','Save interval','text-button');savePoll.type='button';pollRow.append(pollLabel,savePoll);
+      const edit=list=>async()=>{input.disabled=remove.disabled=savePoll.disabled=true;try{await saveOctobot(list);}catch(error){input.checked=server.enabled;state.textContent=error.message;}finally{input.disabled=remove.disabled=savePoll.disabled=false;}};
+      savePoll.onclick=()=>edit(octobot.servers.map((s,i)=>i===index?{...s,pollMinutes:Number(poll.value)}:s))();
+      input.onchange=()=>edit(octobot.servers.map((s,i)=>i===index?{...s,enabled:input.checked}:s))();
+      const remove=node('button','Remove','text-button');remove.type='button';remove.onclick=edit(octobot.servers.filter((_,i)=>i!==index));
+      const actions=node('div',undefined,'octobot-actions');
+      // After ssh-add, skip the client's backoff (up to a minute).
+      if(server.enabled&&['disconnected','connecting'].includes(status.state)){const again=node('button','Reconnect now','text-button');again.type='button';again.onclick=async()=>{again.disabled=true;try{renderOctobot(await api('/api/github/octobot/reconnect',{method:'POST',body:JSON.stringify({endpoint:server.endpoint,login:server.login})}));}catch(error){state.textContent=error.message;again.disabled=false;}};actions.append(again);}
+      actions.append(remove);row.append(label,state,socket,pollRow,actions);rows.append(row);
+    }
+    const select=$('octobot-account'),chosen=select.value;select.replaceChildren();
+    for(const c of octobot.connections){const option=node('option',`${c.host} · ${c.login}${c.enabled?'':' (disabled)'}`);option.value=JSON.stringify([c.host,c.login]);select.append(option);}
+    if([...select.options].some(o=>o.value===chosen))select.value=chosen;
+    $('octobot-add').hidden=!octobot.connections.length;
+    const sockets=data.agentSockets||[],socket=$('octobot-socket');$('octobot-sockets').replaceChildren(...sockets.map(path=>{const option=node('option');option.value=path;return option;}));
+    socket.placeholder=data.defaultAgent?`Default: ${data.defaultAgent}`:sockets.length?'Required: choose an agent found on this server':'Required: no ssh-agent found on this server';
+    // Without a default, offer the first agent found rather than an empty required field.
+    if(!data.defaultAgent&&!socket.value&&sockets.length)socket.value=sockets[0];
+    $('octobot-status').textContent=octobot.connections.length?'':'Add a GitHub connection above first.';
+  }
+  async function loadOctobot(gen){
+    clearTimeout(octobot.timer);
+    try{const data=await api('/api/github/octobot');if(gen!==settingsGeneration)return;renderOctobot(data);}
+    catch(error){if(gen===settingsGeneration)$('octobot-status').textContent=error.message;}
+    // Follow connect/disconnect while the panel is on screen.
+    if(octobot.servers.length)octobot.timer=setTimeout(()=>{if(gen===settingsGeneration&&!$('settings-panel-github').hidden&&!document.hidden)loadOctobot(gen);},5000);
+  }
+  $('octobot-add-button').onclick=async()=>{
+    const add=$('octobot-add-button'),endpoint=$('octobot-endpoint').value.trim();
+    if(!endpoint){$('octobot-status').textContent='Enter the octobot address.';return;}
+    const [host,login]=JSON.parse($('octobot-account').value||'[]');const agentSocket=$('octobot-socket').value.trim(),pollMinutes=Number($('octobot-poll').value);
+    add.disabled=true;$('octobot-status').textContent='Saving…';
+    try{await saveOctobot([...octobot.servers,{endpoint,host,login,enabled:true,...(agentSocket?{agentSocket}:{}),...(pollMinutes?{pollMinutes}:{})}]);$('octobot-endpoint').value='';$('octobot-socket').value='';$('octobot-status').textContent='Saved. Connecting…';loadOctobot(settingsGeneration);}
+    catch(error){$('octobot-status').textContent=error.message;}finally{add.disabled=false;}
+  };
   $('github-discover').onclick=()=>loadSettings(true);
   $('settings-tab-github').addEventListener('click',()=>loadSettings());
   function sessionChanged(){generation++;view=null;busy=false;button.disabled=false;button.hidden=!getActive();button.textContent='GitHub';if(dialog.open)dialog.close();if(getActive())load();}

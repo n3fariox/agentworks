@@ -987,6 +987,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let input_scheduler = tokio::spawn(input_queue::scheduler(app.clone()));
     tokio::spawn(automations::scheduler(app.clone()));
     tokio::spawn(github_tracking::scheduler(app.clone()));
+    github::octobot::sync(&app);
     tokio::spawn(idle_sleep::scheduler(app.clone()));
     secrets::set_lock_minutes(
         app.catalog
@@ -1782,6 +1783,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             get(github::connections).post(github::save_connection),
         )
         .route("/api/github/verify", post(github::verify))
+        .route(
+            "/api/github/octobot",
+            get(github::octobot::list).put(github::octobot::save),
+        )
+        .route(
+            "/api/github/octobot/reconnect",
+            post(github::octobot::reconnect),
+        )
         .route("/api/github/pulls", get(github::pulls))
         .route("/api/github/sessions", get(github::sessions))
         .route(
