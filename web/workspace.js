@@ -94,8 +94,8 @@ export function createWorkspace(hooks){
   }
   const sideFiles={
     show(session){
-      if(side.location?.id!==session.locationId){side.location={id:session.locationId,path:session.cwd};side.path='';}
-      if(state.sideFile&&state.sideFile.location.path!==session.cwd)state.sideFile=null;
+      if(side.location?.id!==session.locationId){side.location={id:session.locationId,hostId:session.hostId||'local',path:session.cwd};side.path='';}
+      if(state.sideFile&&(state.sideFile.location.path!==session.cwd||(state.sideFile.location.hostId||'local')!==(session.hostId||'local')))state.sideFile=null;
       if(state.sideFile){$('side-file-browser').hidden=true;$('workspace-preview').hidden=false;renderPreview(state.sideFile,true);}else loadSideFiles();
     },
     hide(){side.generation++;},
@@ -175,7 +175,7 @@ export function createWorkspace(hooks){
       const limit=!file.source&&file.html?24000:100000;if(!file.line&&file.text.length>limit)body.append(el('p','field-note','Preview shortened. Download the file to read it in full.'));
     }else body.append(el('p','field-note','Preview is unavailable for this format. Use Download to save it.'));
     const footer=el('div','workspace-preview-footer'),ask=el('button','text-button','Ask about this file ↗');ask.disabled=!!file.error||file.loading;ask.onclick=()=>askAbout(file);footer.append(ask);
-    if(!side){const beside=el('button','text-button','Open beside chat');beside.disabled=!!file.error||file.loading;beside.onclick=()=>{const active=hooks.getActive();if(!active){hooks.openCreate({projectId:state.projectId,cwd:file.location.path});return;}if(active.cwd!==file.location.path){hooks.toast('Choose a session in this directory, or start one with Ask about this file.');return;}state.sideFile=file;showView('sessions');hooks.openPanel('files');};footer.append(beside);}
+    if(!side){const beside=el('button','text-button','Open beside chat');beside.disabled=!!file.error||file.loading;beside.onclick=()=>{const active=hooks.getActive();if(!active){hooks.openCreate({projectId:state.projectId,hostId:file.location.hostId||'local',cwd:file.location.path});return;}if(active.cwd!==file.location.path||(active.hostId||'local')!==(file.location.hostId||'local')){hooks.toast('Choose a session in this directory, or start one with Ask about this file.');return;}state.sideFile=file;showView('sessions');hooks.openPanel('files');};footer.append(beside);}
     area.append(footer);
   }
   async function openFile(location,path,side=false,line=null){
@@ -192,8 +192,8 @@ export function createWorkspace(hooks){
   }
   function askAbout(file){
     const active=hooks.getActive(),text=`Please read the local file ${file.path} and help me understand it.`;
-    if(active?.cwd===file.location.path){hooks.selectSession(active);hooks.appendDraft(text);state.sideFile=file;if(!narrow())hooks.openPanel('files');}
-    else{pendingFile={cwd:file.location.path,text,file};hooks.openCreate({projectId:state.projectId,cwd:file.location.path});}
+    if(active?.cwd===file.location.path&&(active.hostId||'local')===(file.location.hostId||'local')){hooks.selectSession(active);hooks.appendDraft(text);state.sideFile=file;if(!narrow())hooks.openPanel('files');}
+    else{pendingFile={hostId:file.location.hostId||'local',cwd:file.location.path,text,file};hooks.openCreate({projectId:state.projectId,hostId:file.location.hostId||'local',cwd:file.location.path});}
   }
   // A saved definition keeps its harness, even a hidden or retired one.
   function automationOptions(keep){
@@ -360,9 +360,9 @@ export function createWorkspace(hooks){
     const project=catalog.projects.find(p=>p.id===session.projectId);if(project&&!project.locationIds?.includes(session.locationId))(project.locationIds??=[]).push(session.locationId);
     if(state.locationKey!==session.locationId)resetFiles();
     state.projectId=session.projectId||null;state.locationKey=session.locationId;contextControls();showView('sessions');
-    if(state.sideFile&&state.sideFile.location.path!==session.cwd)state.sideFile=null;
+    if(state.sideFile&&(state.sideFile.location.path!==session.cwd||(state.sideFile.location.hostId||'local')!==(session.hostId||'local')))state.sideFile=null;
     const source=$('automation-source');source.hidden=!session.automation;source.textContent=session.automation?'Automation · '+session.automation.name:'';
-    if(pendingFile?.cwd===session.cwd){const pending=pendingFile;pendingFile=null;hooks.appendDraft(pending.text);state.sideFile=pending.file;if(!narrow())hooks.openPanel('files');}
+    if(pendingFile?.cwd===session.cwd&&pendingFile.hostId===(session.hostId||'local')){const pending=pendingFile;pendingFile=null;hooks.appendDraft(pending.text);state.sideFile=pending.file;if(!narrow())hooks.openPanel('files');}
   }
   // Below this width the side panel replaces the chat rather than sitting beside it.
   const narrow=()=>matchMedia('(max-width:800px)').matches;
@@ -406,7 +406,7 @@ export function createWorkspace(hooks){
     sync(next,list){catalog=next;sessions=list;contextControls();if(state.view==='automations')loadAutomations();},
     sessionSelected,showView,sideFiles,openAutomation,githubContext:githubBrowser.context,
     // Chat file links open in the side panel's Files tab.
-    openSideFile(session,path,line=null){openFile({id:session.locationId,path:session.cwd,sessionId:session.id},path,true,line);hooks.openPanel('files');},
+    openSideFile(session,path,line=null){openFile({id:session.locationId,hostId:session.hostId||'local',path:session.cwd,sessionId:session.id},path,true,line);hooks.openPanel('files');},
     context(){return {projectId:state.projectId,cwd:directory()};},
     restoreView(){if(initial.view&&initial.view!=='sessions'){state.projectId=initial.projectId||null;state.locationKey=initial.locationKey||'';state.path=initial.path||'';contextControls();showView(initial.view);if(initial.view==='files'&&initial.filePath){const expected=directory();ensureLocation().then(location=>{if(state.view==='files'&&directory()===expected&&!state.file)openFile(location,initial.filePath);}).catch(()=>{});}}},
     rootsChanged(){contextControls();if(state.view==='files')loadFiles();},

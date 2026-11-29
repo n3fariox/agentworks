@@ -17,7 +17,7 @@ test.beforeAll(async()=>{
   await new Promise((ok,fail)=>{server.once('error',fail);server.listen(port,'127.0.0.1',ok);});
 });
 test.afterAll(async()=>{await new Promise(ok=>server.close(ok));});
-async function fixture(page,{remembered,sessions=[],projectDirectories,remoteStatus='connected'}={}){
+async function fixture(page,{remembered,sessions=[],projectDirectories,remoteStatus='connected',workspace}={}){
   const state={
     tree:{'/repo':['existing','other'],'/repo/existing':[],'/repo/other':[]},
     projects:[{id:'a',name:'Alpha',locationIds:['loc-a'],defaultLocations:{local:'loc-a'}},{id:'b',name:'Beta',locationIds:[]}],
@@ -33,6 +33,7 @@ async function fixture(page,{remembered,sessions=[],projectDirectories,remoteSta
       project.defaultLocations[hostId]=location.id;project.locationIds.push(location.id);
     }
   }
+  if(workspace)await page.addInitScript(value=>localStorage.setItem('agentworks-workspace',JSON.stringify(value)),workspace);
   if(remembered)await page.addInitScript(value=>localStorage.setItem('agentworks-project-locations',JSON.stringify(value)),remembered);
   await page.routeWebSocket('**/api/sessions/*/events',()=>{});
   await page.route('**/api/**',async route=>{
@@ -246,6 +247,43 @@ test('a new project without folders never inherits the local server folder',asyn
   await page.locator('#create-submit').click();expect(s.creates).toEqual([]);
   await page.locator('#directory').fill('/repo/existing');await page.locator('#create-submit').click();
   await expect(page.locator('#create-dialog')).toBeHidden();expect(s.creates[0]).toMatchObject({cwd:'/repo/existing',projectId:'new'});
+});
+async function openLocalProjectFile(page){
+  await page.route('**/api/locations/*/files?**',route=>route.fulfill({json:{path:'',entries:[{name:'sample.txt',path:'sample.txt',kind:'file'}]}}));
+  await page.route('**/api/locations/*/file?**',route=>route.fulfill({contentType:'text/plain',body:'Local file content'}));
+  await page.locator('#nav-files').click();
+  await page.locator('#workspace-location').selectOption('loc-a');
+  await page.locator('#file-entries .file-entry').filter({hasText:'sample.txt'}).click();
+}
+for(const action of ['Open beside chat','Ask about this file ↗'])test(`file action keeps its local host despite a remote project default: ${action}`,async({page})=>{
+  const s=await fixture(page,{projectDirectories:{box:'/repo/other'},workspace:{view:'files',projectId:'a',locationKey:'loc-a'}});
+  await openLocalProjectFile(page);
+  await page.getByRole('button',{name:action,exact:true}).click();
+  await expect(page.locator('#create-dialog')).toBeVisible();
+  await expect(page.locator('#create-host')).toHaveValue('local');
+  await expect(page.locator('#directory')).toHaveValue('/repo/other');
+  await page.locator('#create-submit').click();await expect(page.locator('#create-dialog')).toBeHidden();
+  expect(s.creates[0]).toMatchObject({hostId:'local',cwd:'/repo/other',projectId:'a'});
+  if(action.startsWith('Ask'))await expect(page.locator('#prompt')).toHaveValue(/sample\.txt/);
+});
+test('pending file drafts and active sessions match both host and directory',async({page})=>{
+  await fixture(page,{projectDirectories:{box:'/repo/other'},workspace:{view:'files',projectId:'a',locationKey:'loc-a'}});
+  await openLocalProjectFile(page);
+  await page.getByRole('button',{name:'Ask about this file ↗',exact:true}).click();
+  // A user can override the file host; a same-path remote session must not
+  // receive the local file draft or reuse its preview.
+  await page.locator('#create-directory').selectOption('0');
+  await page.locator('#create-submit').click();await expect(page.locator('#create-dialog')).toBeHidden();
+  await expect(page.locator('#prompt')).toHaveValue('');
+  await openLocalProjectFile(page);
+  await page.getByRole('button',{name:'Open beside chat',exact:true}).click();
+  await expect(page.locator('#create-dialog')).toBeHidden();
+  await expect(page.locator('#workspace-files')).toBeVisible();
+  await page.getByRole('button',{name:'Ask about this file ↗',exact:true}).click();
+  await expect(page.locator('#create-dialog')).toBeVisible();
+  await expect(page.locator('#create-host')).toHaveValue('local');
+  await page.locator('#create-submit').click();await expect(page.locator('#create-dialog')).toBeHidden();
+  await expect(page.locator('#prompt')).toHaveValue(/sample\.txt/);
 });
 test('session Browse uses the selected host and shows its limits',async({page})=>{
   const s=await fixture(page);
