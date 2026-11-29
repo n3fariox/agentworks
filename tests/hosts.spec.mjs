@@ -132,7 +132,9 @@ test('host working directories enable remote sessions in the new-session dialog'
   await box.getByRole('button',{name:'New session in build-box'}).click();
   await expect(page.locator('#create-host')).toHaveValue('r1');
   await expect(page.locator('#create-host option[value="r2"]')).toBeDisabled();
-  await expect(page.locator('#directory')).toHaveValue('~/projects');
+  // Host roots are suggestions only; the working directory is chosen explicitly.
+  await expect(page.locator('#directory')).toHaveValue('');
+  await page.locator('#directory').fill('~/projects');
   await expect(page.locator('#load-models')).toBeEnabled();
   await expect(page.locator('#roots-note')).toContainText('Working directories on build-box: ~/projects, /srv/app');
   await page.locator('#create-submit').click();
@@ -200,12 +202,13 @@ test('remote availability and directories are independent of local provider conf
   await page.route('**/api/status',route=>route.fulfill({json:{roots:['/repo'],providers:[{id:'demo',name:'Demo agent',installed:false,authMode:'api_key',keyPresent:false}]}}));
   await page.reload();await page.locator('#view-hosts').click();
   await page.locator('[data-group="host:r1"]').getByRole('button',{name:'New session in build-box'}).click();
-  await expect(page.locator('#directory')).toHaveValue('/remote/project');
+  await expect(page.locator('#directory')).toHaveValue('');
+  await page.locator('#directory').fill('/remote/project');
   await expect(page.locator('#create-submit')).toBeEnabled();
   await expect(page.locator('#workspace-mode')).toBeEnabled();
   await expect(page.locator('#create-resume-policy')).toBeEnabled();
   await choosePlace(page,{host:'local'});
-  await expect(page.locator('#directory')).toHaveValue('/repo');
+  await expect(page.locator('#directory')).toHaveValue('');
   await expect(page.locator('#create-submit')).toBeDisabled();
   await expect(page.locator('#workspace-mode')).toBeEnabled();
 });
@@ -267,10 +270,11 @@ test('enrollment error allows retry and close cancels the terminal',async({page}
  test('model and worktree discovery target the selected remote host',async({page})=>{
   const s=await fixture(page);s.hosts.find(h=>h.id==='r1').roots=['/remote/project'];
   let modelRequest,treeRequest;
-  await page.route('**/api/models',route=>{modelRequest=route.request().postDataJSON();return route.fulfill({json:{options:[{value:'remote/model',name:'Remote model'}]}});});
+  await page.route('**/api/models',route=>{if(route.request().method()==='GET')return route.fulfill({json:{entries:[]}});modelRequest=route.request().postDataJSON();return route.fulfill({json:{options:[{value:'remote/model',name:'Remote model'}]}});});
   await page.route('**/api/worktrees/list',route=>{treeRequest=route.request().postDataJSON();return route.fulfill({json:{worktrees:[{path:'/remote/project/.worktrees/one',branch:'one',isMain:false}]}});});
   await page.locator('#view-hosts').click();
   await page.locator('[data-group="host:r1"]').getByRole('button',{name:'New session in build-box'}).click();
+  await page.locator('#directory').fill('/remote/project');
   await page.locator('#load-models').click();
   await expect(page.locator('#create-model option[value="remote/model"]')).toHaveCount(1);
   expect(modelRequest).toEqual({provider:'demo',cwd:'/remote/project',hostId:'r1',modelProvider:null});

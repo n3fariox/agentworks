@@ -64,6 +64,8 @@ test('global and project session router settings drive new session dialog',async
   await expect(page.locator('#provider')).toHaveValue('auto');
   await expect(page.locator('#provider')).toBeEnabled();
   await expect(page.locator('#create-model')).toBeDisabled();
+  // Without project folders the working directory is chosen explicitly.
+  await page.locator('#directory').fill(fixture);
   await page.locator('#session-title').fill('UI Routed Session');
   await page.locator('#create-initial-prompt').fill('Hello routed UI');
   await page.locator('#create-submit').click();

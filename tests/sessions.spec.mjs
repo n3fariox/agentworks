@@ -5,12 +5,14 @@ openCreateSections(test);
 async function create(page,name,directory){
   await page.locator('#new-session').click();
   await page.locator('#session-title').fill(name);
-  if(directory)await page.locator('#directory').fill(directory);
+  // Without project folders the working directory is always chosen explicitly.
+  await page.locator('#directory').fill(directory||await firstRoot(page));
   await page.locator('#create-submit').click();
   await expect(page.locator('#create-dialog')).not.toBeVisible();
   await expect(page.locator('#session-heading-title')).toHaveText(name);
   await expect(page.locator('#session-state')).toHaveText('Ready');
 }
+async function firstRoot(page){return (await page.evaluate(()=>fetch('/api/status').then(r=>r.json()))).roots[0];}
 async function send(page,text){
   await page.locator('#prompt-editor .cm-content').fill(text);await page.locator('#send').click();
 }
@@ -83,6 +85,7 @@ test('mobile: drawer, composer, image output, approval denial',async({page})=>{
   await expect(page.locator('#welcome-new')).toBeVisible();
   await page.locator('#welcome-new').click();
   await page.locator('#session-title').fill('Browser test mobile');
+  await page.locator('#directory').fill(await firstRoot(page));
   await page.locator('#create-submit').click();
   await expect(page.locator('#session-state')).toHaveText('Ready');
   await send(page,'image');
@@ -134,6 +137,7 @@ test('OpenCode: native session and advertised free model picker', async ({page})
   await page.locator('#provider').selectOption('opencode');
   await expect(page.locator('#provider-note')).toContainText('Native ACP');
   await page.locator('#session-title').fill('Browser test OpenCode');
+  await page.locator('#directory').fill(await firstRoot(page));
   await page.locator('#create-submit').click();
   await expect(page.locator('#session-state')).toHaveText('Ready', {timeout:60000});
   await expect(page.locator('#model-picker')).toBeVisible();
@@ -169,6 +173,7 @@ test('project hierarchies preserve draft, stream, selection and independent expa
   await page.locator('#new-session').click();
   await choosePlace(page,{project:{label:'Browser test Alpha'}});
   await page.locator('#session-title').fill('Browser test grouped');
+  await page.locator('#directory').fill(await firstRoot(page));
   await page.locator('#create-submit').click();
   await expect(page.locator('#session-state')).toHaveText('Ready');
   await send(page,'hello');
@@ -216,7 +221,7 @@ test('desktop session browser and composer: model label, resizable sidebar, usag
   await page.setViewportSize({width:1280,height:900});
   await page.goto('/');await page.evaluate(()=>localStorage.removeItem('agentworks-sidebar-width'));await page.reload();
   await page.locator('#new-session').click();await page.locator('#provider').selectOption('demo');
-  await page.locator('#load-models').click();await page.locator('#create-model').selectOption('demo/quick');
+  await page.locator('#directory').fill(await firstRoot(page));await page.locator('#load-models').click();await page.locator('#create-model').selectOption('demo/quick');
   await page.locator('#session-title').fill('Browser test desktop chrome');await page.locator('#create-submit').click();
   await expect(page.locator('#session-state')).toHaveText('Ready');
   // The session browser shows the model, not the working directory name.
@@ -263,6 +268,8 @@ test('models at creation, command and skill discovery, host settings',async({pag
     await page.reload();
     await page.locator('#new-session').click();
     await page.locator('#provider').selectOption('demo');
+    // Choose the place first: changing the directory resets the model choice.
+    await page.locator('#directory').fill(await firstRoot(page));
     await page.locator('#load-models').click();
     await expect(page.locator('#create-model option')).toHaveCount(3);
     await page.locator('#create-model').selectOption('demo/quick');
