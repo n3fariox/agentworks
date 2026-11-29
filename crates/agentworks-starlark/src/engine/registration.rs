@@ -155,21 +155,24 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
             "invalid trigger name"
         );
-        let mut seen = std::collections::HashSet::new();
         anyhow::ensure!(
             !events.items.is_empty()
-                && events.items.iter().all(|s| {
-                    seen.insert(s.as_str())
-                        && matches!(s.as_str(), "pr.assigned_to_me" | "pr.review_requested" | "pr.pushed")
-                }),
+                && events
+                    .items
+                    .iter()
+                    .all(|s| { matches!(s.as_str(), "pr.assigned_to_me" | "pr.review_requested" | "pr.pushed") }),
             "events must select one or more of pr.assigned_to_me, pr.review_requested and pr.pushed"
         );
+        // Repeating an event selects it once, as it always has.
+        let mut events = events.items;
+        let mut seen = std::collections::HashSet::new();
+        events.retain(|s| seen.insert(s.clone()));
         anyhow::ensure!(
             [host, repo, account].iter().all(|s| !s.is_empty() && s.len() <= 256),
             "invalid GitHub subscription"
         );
         let settings = settings.into_option().map(|s| s.to_json_value()).transpose()?;
-        let descriptor = serde_json::json!({"name":name,"host":host,"repo":repo,"account":account,"events":events.items,"includeExisting":include_existing,"settings":settings,"instructions":instructions.into_option(),"steps":steps.into_option().map(|s|s.items)}).to_string();
+        let descriptor = serde_json::json!({"name":name,"host":host,"repo":repo,"account":account,"events":events,"includeExisting":include_existing,"settings":settings,"instructions":instructions.into_option(),"steps":steps.into_option().map(|s|s.items)}).to_string();
         register(eval, function, "github_trigger", None, &descriptor, "", None)
     }
 

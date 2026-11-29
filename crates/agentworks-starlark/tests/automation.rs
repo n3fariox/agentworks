@@ -34,6 +34,41 @@ fn script_registers_subscription_and_composes_data_only_primitives() {
 }
 
 #[test]
+fn template_routes_pushes_away_from_own_prs_and_the_pushing_checkout() {
+    let engine = Engine::new().unwrap();
+    let source = GITHUB_REVIEW_SCRIPT.replace(
+        "events = [\"pr.assigned_to_me\", \"pr.review_requested\"]",
+        "events = [\"pr.pushed\", \"pr.review_requested\", \"pr.pushed\"]",
+    );
+    let recipe = engine.compile_automation("pushes.star", &source).unwrap();
+    // A repeated event is selected once.
+    assert_eq!(
+        recipe.hooks[0].trigger.as_ref().unwrap()["events"],
+        json!(["pr.pushed", "pr.review_requested"])
+    );
+    let link = json!([{"host":"github.com","owner":"team","repo":"repo","number":17}]);
+    let sessions = json!([
+        {"id":"author","archived":false,"pullRequests":link},
+        {"id":"reviewer","archived":false,"pullRequests":link},
+    ]);
+    let ctx = json!({"workflow":"run","owner":"human","state":{},"settings":{},"sessions":sessions,"instructions":"Check it"});
+    let call = |author: serde_json::Value, checked_out: serde_json::Value| {
+        let pr = json!({"host":"github.com","owner":"team","repo":"repo","number":17,"headSha":"b".repeat(40),"url":"https://github.com/team/repo/pull/17","author":author});
+        let event = json!({"id":"event","kind":"pr.pushed","data":{"pr":pr,"before":"a".repeat(40),"checkedOut":checked_out,"subscription":{"login":"fixture"}}});
+        engine.call(&recipe.handlers[0], &ctx, &event).unwrap().0["result"][0].clone()
+    };
+    let queued = call(json!("Octocat"), json!(["author"]));
+    assert_eq!(queued["kind"], "queue_input");
+    assert_eq!(queued["target"], "reviewer");
+    let prompt = queued["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("GitHub PR push: ") && prompt.contains(&"a".repeat(40)) && prompt.ends_with("Check it"));
+    assert_eq!(call(json!("FIXTURE"), json!(["author"]))["kind"], "skip");
+    assert_eq!(call(json!(null), json!(["author"]))["kind"], "skip");
+    // Two sessions could each be the reviewer: no guess.
+    assert_eq!(call(json!("octocat"), json!([]))["kind"], "skip");
+}
+
+#[test]
 fn script_kinds_are_enforced_and_mixed_registrations_are_rejected() {
     let engine = Engine::new().unwrap();
     assert!(

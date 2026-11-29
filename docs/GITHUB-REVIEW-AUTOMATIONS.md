@@ -55,7 +55,7 @@ agent.register_github_trigger(
 )
 ```
 
-`name` defaults to `default`; a second registration must use a different name. `include_existing` defaults to false. Event selection belongs to the source registration. Constructors return data; Rust validates, authorizes and durably dispatches proposed effects. Source cannot perform I/O or register hooks from inside a running callback.
+`name` defaults to `default`; a second registration must use a different name. A repeated event in `events` is selected once. `include_existing` defaults to false. Event selection belongs to the source registration. Constructors return data; Rust validates, authorizes and durably dispatches proposed effects. Source cannot perform I/O or register hooks from inside a running callback.
 
 ## Form → .star file
 
@@ -109,9 +109,18 @@ Callbacks receive the existing typed `WorkflowContext` and `Event`. `event.kind`
 
 ## Push events
 
-`pr.pushed` fires when the head SHA changes on an open PR in the subscription's repository that a non-archived session of the automation's project tracks, by explicit attachment or by its checkout's branch. It needs no extra GitHub request: the scheduler reads the sessions' own PR tracking baselines, so it detects pushes at the polling interval, and within seconds when an octobot stream is connected (a hint refreshes that PR and wakes the sessions showing it). The freshest `ready` baseline decides the head. A baseline that cannot currently read GitHub keeps the last observed head, so recovery is not mistaken for a push. Attaching a session, the first poll and a changed subscription only record a baseline; `include_existing` does not apply.
+`pr.pushed` fires when the head SHA changes on an open PR in the subscription's repository that a non-archived session of the automation's project tracks, by explicit attachment or by its checkout's branch. It needs no GitHub request: the scheduler reads the sessions' own PR tracking baselines, so pushes are seen at the polling interval, and within seconds when an octobot stream is connected (a hint refreshes that PR and wakes the sessions showing it). Push detection keeps its own baseline (`<trigger>#pushed`) and runs even while the review-request search fails; a failure of either is reported in the poll status without blocking the other.
 
-`event.data` additionally contains `before`, the previously observed head, and `checkedOut`, the IDs of tracking sessions whose checkout is already at the new head (usually where the push came from). `pr.headSha` is the new head and `pr.author` the PR author's login, or `None` when the shared PR pool has no copy. When a review request or assignment fires in the same poll, only that occurrence is recorded. The bundled template skips pushes to PRs authored by the subscription account (or with an unknown author) and sessions in `checkedOut`, then queues `push_prompt` into the single remaining matching session; with none or several, it skips. A PR linked only through a session whose checkout belongs to another repository is not watched.
+- **Agreement.** A new head is recorded only once every tracking session that can currently read GitHub reports it. A session that cannot read GitHub is ignored, since its last snapshot proves nothing. While sessions disagree, the previous head stands, so a push is recorded once, after the slowest session has seen it, and never depends on which session polled first.
+- **Seen heads.** Each PR remembers its last 20 heads. A head seen before never counts as a push, so a lagging or dropped session cannot move the head backwards and then forwards again. A force-push back to an earlier head is therefore not reported.
+- **Baselines.** Attaching a session, the first poll and a changed subscription only record a baseline; `include_existing` does not apply. Turning push selection on or off leaves the review-request baseline alone, so existing requests are not replayed.
+- **Coalescing.** When a review request or assignment fires for the PR in the same poll, only that occurrence is recorded; its prompt reviews the new head anyway.
+
+`event.data` additionally contains `before`, the previous head, and `checkedOut`, the IDs of tracking sessions whose checkout is at the new head (usually where the push came from). `pr.headSha` is the new head and `pr.author` the PR author's login, kept from earlier observations when the shared PR pool has no copy, or `None` if it was never known. Whatever a script returns, the host refuses to queue a push occurrence's input into a session in `checkedOut` and records the occurrence as skipped.
+
+The bundled template skips pushes to PRs authored by the subscription account (or with an unknown author), then queues `push_prompt` into the single matching session outside `checkedOut`; with none or several, it skips. Two automations or triggers selecting pushes for the same PR each record their own occurrence. A PR linked only through a session whose checkout belongs to another repository is not watched.
+
+Files generated from the form before push events existed still count as generated, so opening one in the form and saving regenerates it from the current template, push choice included. A handwritten file that adds `pr.pushed` should branch on `event.kind`; the older template's handler would send its review prompt for every push.
 
 `ctx.sessions` is a read-only input snapshot of known sessions associated with this event's PR in the bound project, including archived sessions. Associations come from explicit PR attachments and last-observed tracking snapshots, with the same freshness limitations as the GitHub panel's session chooser. Deleted sessions are absent. Effect targets are rechecked against live project/archive state before dispatch. The lookup primitive does not perform synchronous database or network I/O in the interpreter.
 

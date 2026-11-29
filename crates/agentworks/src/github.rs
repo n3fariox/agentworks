@@ -168,20 +168,26 @@ fn remember_prs(hub: &mut HubState, repo: &Repository, login: &str, snapshot: &V
         hub.prs.insert(key, (Instant::now(), pr.clone()));
     }
 }
-/// The most recently fetched pooled copy of one PR, under any account. Session
-/// tracking fills the pool with each PR it observes, so a PR whose tracked head
-/// just changed is normally present.
+/// The most recently fetched pooled copy of one PR, under any configured
+/// account for its host. Session tracking pools each PR it observes, so a PR
+/// whose tracked head just changed is normally present.
 pub(crate) async fn pooled_pr(app: &App, repo: &Repository, number: u64) -> Option<Value> {
-    let hub = app.github.state.lock().await;
-    let repo_key = repo.key();
-    hub.prs
+    let logins: Vec<String> = app
+        .catalog
+        .lock()
+        .unwrap()
+        .data
+        .github
+        .connections
         .iter()
-        .filter(|(key, _)| {
-            serde_json::from_str::<Value>(key).is_ok_and(|parts| {
-                parts[0].as_str() == Some(&repo_key) && parts[2].as_u64() == Some(number)
-            })
-        })
-        .map(|(_, (_, pr))| pr)
+        .filter(|c| c.host.eq_ignore_ascii_case(&repo.host))
+        .map(|c| c.login.clone())
+        .collect();
+    let hub = app.github.state.lock().await;
+    logins
+        .iter()
+        .filter_map(|login| hub.prs.get(&pr_key(repo, login, &json!(number))))
+        .map(|(_, pr)| pr)
         .max_by_key(|pr| pr["fetchedAt"].as_u64().unwrap_or_default())
         .cloned()
 }
@@ -1336,6 +1342,17 @@ mod tests {
 
 #[cfg(test)]
 impl Hub {
+    /// Holds every read for this account back, as a rate limit would.
+    pub(crate) async fn seed_failure(&self, account: &str, message: &str) {
+        self.state
+            .lock()
+            .await
+            .failures
+            .insert(account.into(), (u64::MAX, message.into()));
+    }
+    pub(crate) async fn clear_pool(&self) {
+        self.state.lock().await.prs.clear();
+    }
     pub(crate) async fn seed_pool_pr(&self, login: &str, pr: Value) {
         let repo = Repository {
             host: "github.com".into(),
