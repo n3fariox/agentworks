@@ -96,55 +96,52 @@ export function directoryRow(picker,{value='',label,removeLabel='Remove '+label.
   return row;
 }
 
-// Project directory field: optional, explicit, and only sent when changed,
-// so saving other project settings never moves an existing project.
+// Explicit ordered project folders. The first entry is the project default.
 export function setupProjectDirectory({$,picker,hosts}) {
-  // Saved and edited directories, keyed by host id. The field shows the
-  // selected host's directory; switching hosts keeps edits to the others.
-  let original={},edits={},shown='local';
-  const hostName=id=>id==='local'?'Local':hosts().find(h=>h.id===id)?.name||id;
-  const current=id=>id===shown?$('project-directory').value.trim():(edits[id]??original[id]??'');
-  function fill(selected){
-    const select=$('project-directory-host');select.replaceChildren(new Option('Local','local'));
-    for(const host of hosts().filter(h=>h.kind==='remote'))select.append(new Option(host.name+(host.status==='connected'?'':' · offline'),host.id));
-    select.value=[...select.options].some(o=>o.value===selected)?selected:'local';
-    shown=select.value;
+  let original=[],rows=[];
+  const value=()=>rows.map(row=>({hostId:row.host.value,path:row.input.value.trim()}));
+  function render(){
+    const list=$('project-directories');list.replaceChildren();
+    rows.forEach((row,index)=>{
+      const item=document.createElement('li');item.className='project-directory-item';
+      const title=document.createElement('span');title.className='field-note';
+      title.textContent=index===0?'Default for new sessions':`Folder ${index+1}`;
+      const fields=document.createElement('div');fields.className='project-directory-fields';
+      const button=(label,text,action,disabled=false)=>{
+        const b=document.createElement('button');b.type='button';b.className='text-button';b.textContent=text;
+        b.setAttribute('aria-label',label);b.disabled=disabled;b.onclick=action;return b;
+      };
+      const move=delta=>{[rows[index],rows[index+delta]]=[rows[index+delta],rows[index]];render();};
+      const browse=button(`Browse for folder ${index+1}`,'Browse…',async()=>{
+        const hostId=row.host.value,host=hosts().find(h=>h.id===hostId);
+        const path=await picker.pick({hostId,hostName:host?.name||'Local',start:row.input.value.trim()});
+        if(path)row.input.value=path;
+      });
+      fields.append(row.host,row.input,browse);
+      const actions=document.createElement('div');actions.className='project-directory-actions';
+      actions.append(button(`Move folder ${index+1} up`,'↑',()=>move(-1),index===0),
+        button(`Move folder ${index+1} down`,'↓',()=>move(1),index===rows.length-1),
+        button(`Remove folder ${index+1}`,'Remove',()=>{rows.splice(index,1);render();}));
+      row.host.setAttribute('aria-label',`Node for folder ${index+1}`);
+      row.input.setAttribute('aria-label',`Path for folder ${index+1}`);
+      item.append(title,fields,actions);list.append(item);
+    });
+    $('project-directory-note').textContent=rows.length?'':'No project folders. New sessions require an explicit folder choice.';
   }
-  function note(){
-    const path=current(shown),saved=original[shown]||'',changed=path!==saved;
-    const text=path?(changed?'New sessions in this project on this host will start here. Existing sessions keep their directories.':'New sessions in this project on this host start here unless you choose another directory.'):(saved&&changed?'This host\'s project directory will be cleared. Sessions keep their directories.':'Optional. Choose an existing folder or create one beneath an allowed root.');
-    const others=[...new Set([...Object.keys(original),...Object.keys(edits)])].filter(id=>id!==shown&&current(id)).map(hostName);
-    $('project-directory-note').textContent=text+(others.length?' Also set on: '+others.join(', ')+'.':'');
+  function add({hostId='local',path=''}={}){
+    const host=document.createElement('select');host.append(new Option('Local','local'));
+    for(const h of hosts().filter(h=>h.kind==='remote'))host.append(new Option(h.name+(h.status==='connected'?'':' · offline'),h.id));
+    if(![...host.options].some(o=>o.value===hostId))host.append(new Option(hostId+' · unavailable',hostId));
+    host.value=hostId;
+    const input=document.createElement('input');input.value=path;input.required=true;
+    input.placeholder='Choose a folder';input.autocomplete='off';input.spellcheck=false;
+    host.onchange=()=>{input.value='';};rows.push({host,input});render();
   }
-  // `paths` maps host ids to saved directories; `hostId` is the host to show first.
-  function open({paths={},hostId}={}){
-    original={...paths};edits={};
-    fill(hostId||(original.local||!Object.keys(original).length?'local':Object.keys(original)[0]));
-    $('project-directory').value=original[shown]||'';note();
-  }
-  // `undefined` leaves every saved directory unchanged. Otherwise a map of
-  // the hosts that changed: a path sets that host's directory, `null` clears it.
-  function value(){
-    const changes={};
-    for(const id of new Set([...Object.keys(original),...Object.keys(edits),shown])){
-      const path=current(id);if(path!==(original[id]||''))changes[id]=path||null;
-    }
-    return Object.keys(changes).length?changes:undefined;
-  }
-  $('project-directory').addEventListener('input',note);
-  $('project-directory-host').onchange=()=>{
-    edits[shown]=$('project-directory').value.trim();shown=$('project-directory-host').value;
-    $('project-directory').value=edits[shown]??original[shown]??'';note();
+  $('project-directory-add').onclick=()=>{add();rows.at(-1).input.focus();};
+  return {
+    open({directories=[]}={}){original=structuredClone(directories);rows=[];for(const directory of directories)add(directory);render();},
+    value(){const current=value();return JSON.stringify(current)===JSON.stringify(original)?undefined:current;},
+    commit(){original=value();},
+    setDisabled(disabled){if(!disabled){render();return;}for(const control of $('project-directories').querySelectorAll('input,select,button'))control.disabled=disabled;},
   };
-  $('project-directory-clear').onclick=()=>{$('project-directory').value='';note();};
-  $('project-directory-browse').onclick=async()=>{
-    const hostId=$('project-directory-host').value,host=hosts().find(h=>h.id===hostId);
-    const path=await picker.pick({hostId,hostName:host?.name||'Local',start:$('project-directory').value.trim()});
-    if(path){$('project-directory').value=path;note();}
-  };
-  return {open,value,commit:()=>{
-    const saved={};
-    for(const id of new Set([...Object.keys(original),...Object.keys(edits),shown])){const path=current(id);if(path)saved[id]=path;}
-    original=saved;edits={};note();
-  }};
 }

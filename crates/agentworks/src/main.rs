@@ -2605,6 +2605,45 @@ struct ProjectName {
     /// `null` clears that host's directory.
     #[serde(default, rename = "defaultLocations")]
     default_locations: BTreeMap<String, Option<String>>,
+    /// Complete ordered folder list. An empty list explicitly clears it.
+    directories: Option<Vec<ProjectDirectory>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectDirectory {
+    host_id: String,
+    path: String,
+}
+async fn requested_project_locations(
+    app: &App,
+    req: &ProjectName,
+) -> Result<Vec<(String, Option<PathBuf>)>, (StatusCode, String)> {
+    let Some(directories) = &req.directories else {
+        return project_locations(app, &req.default_locations).await;
+    };
+    if !req.default_locations.is_empty() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Use directories or defaultLocations, not both",
+        ));
+    }
+    let mut checked = Vec::new();
+    for directory in directories {
+        if directory.path.trim().is_empty() {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Choose a folder for every project directory",
+            ));
+        }
+        checked.extend(
+            project_locations(
+                app,
+                &BTreeMap::from([(directory.host_id.clone(), Some(directory.path.clone()))]),
+            )
+            .await?,
+        );
+    }
+    Ok(checked)
 }
 /// Validates each requested project directory on its host before anything is
 /// saved. `None` clears that host's directory.
@@ -2661,6 +2700,7 @@ fn save_project(
             .set_project_session_routing(&project.id, sr)
             .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
+    let mut directory_ids = Vec::new();
     for (host, path) in locations {
         let location = match path {
             Some(path) => Some(catalog.location_on(&host, &path).map_err(|_| {
@@ -2671,14 +2711,25 @@ fn save_project(
             })?),
             None => None,
         };
+        if req.directories.is_some() {
+            if let Some(location) = location {
+                directory_ids.push(location.id);
+            }
+        } else {
+            project = catalog
+                .set_default_location(&project.id, &host, location.as_ref().map(|l| l.id.as_str()))
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        }
+    }
+    if req.directories.is_some() {
         project = catalog
-            .set_default_location(&project.id, &host, location.as_ref().map(|l| l.id.as_str()))
+            .set_directories(&project.id, directory_ids)
             .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
     Ok(Json(json!(project)))
 }
 async fn create_project(State(app): State<App>, Json(req): Json<ProjectName>) -> ApiResult {
-    let locations = project_locations(&app, &req.default_locations).await?;
+    let locations = requested_project_locations(&app, &req).await?;
     let _gate = app.communication_lock.lock().await;
     save_project(&app, None, req, locations)
 }
@@ -2687,7 +2738,7 @@ async fn rename_project(
     Path(id): Path<String>,
     Json(req): Json<ProjectName>,
 ) -> ApiResult {
-    let locations = project_locations(&app, &req.default_locations).await?;
+    let locations = requested_project_locations(&app, &req).await?;
     let _gate = app.communication_lock.lock().await;
     save_project(&app, Some(&id), req, locations)
 }
@@ -3248,6 +3299,17 @@ fn initial_agent_access(
 #[tracing::instrument(name = "create", skip_all, fields(host = %hosts::name(app, req.host_id.as_deref().unwrap_or("local")), provider = %req.provider))]
 async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&str>) -> ApiResult {
     let started = std::time::Instant::now();
+    if req.cwd.trim().is_empty()
+        && req.host_id.is_none()
+        && let Some(location) = app
+            .catalog
+            .lock()
+            .unwrap()
+            .first_directory(req.project_id.as_deref())
+    {
+        req.host_id = Some(location.host_id);
+        req.cwd = location.path.to_string_lossy().into_owned();
+    }
     // A request without a directory starts in the project's directory on that host.
     if req.cwd.trim().is_empty() {
         let host = req.host_id.as_deref().unwrap_or("local");

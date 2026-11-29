@@ -30,6 +30,10 @@ pub struct Project {
     pub session_routing: Option<crate::routing::ProjectSettings>,
     #[serde(default, rename = "locationIds")]
     pub location_ids: Vec<String>,
+    /// Explicit project folders in preference order. The first is the default
+    /// for new sessions; location_ids also includes historical session folders.
+    #[serde(default, rename = "directoryIds")]
+    pub directory_ids: Vec<String>,
     /// Where new sessions in this project start on each host, keyed by host
     /// id, unless the request names a directory. Set only explicitly; grouping
     /// never depends on it.
@@ -266,6 +270,7 @@ impl Catalog {
                 name: name.into(),
                 slug: unique_slug(&data, name),
                 location_ids: Vec::new(),
+                directory_ids: Vec::new(),
                 default_locations: BTreeMap::new(),
                 legacy_default_location_id: None,
                 workspace_policy: Default::default(),
@@ -377,12 +382,30 @@ impl Catalog {
             .ok_or("Project not found")?;
         match location_id {
             Some(id) => {
+                let old = project.default_locations.get(host_id);
+                let position = project
+                    .directory_ids
+                    .iter()
+                    .position(|value| Some(value) == old)
+                    .unwrap_or(project.directory_ids.len());
+                project
+                    .directory_ids
+                    .retain(|value| Some(value) != old && value != id);
+                project
+                    .directory_ids
+                    .insert(position.min(project.directory_ids.len()), id.into());
                 project.default_locations.insert(host_id.into(), id.into());
                 if !project.location_ids.iter().any(|l| l == id) {
                     project.location_ids.push(id.into());
                 }
             }
             None => {
+                project.directory_ids.retain(|id| {
+                    !data
+                        .locations
+                        .iter()
+                        .any(|l| &l.id == id && l.host_id == host_id)
+                });
                 project.default_locations.remove(host_id);
             }
         }
@@ -390,6 +413,53 @@ impl Catalog {
         self.save(data)
             .map_err(|_| "Could not save project directory")?;
         Ok(project)
+    }
+    pub fn set_directories(
+        &mut self,
+        project_id: &str,
+        ids: Vec<String>,
+    ) -> Result<Project, String> {
+        let mut data = self.data.clone();
+        if ids
+            .iter()
+            .any(|id| !data.locations.iter().any(|l| &l.id == id))
+        {
+            return Err("Directory not found".into());
+        }
+        let project = data
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .ok_or("Project not found")?;
+        project.directory_ids.clear();
+        project.default_locations.clear();
+        for id in ids {
+            if project.directory_ids.contains(&id) {
+                continue;
+            }
+            let location = data.locations.iter().find(|l| l.id == id).unwrap();
+            project
+                .default_locations
+                .entry(location.host_id.clone())
+                .or_insert(id.clone());
+            if !project.location_ids.contains(&id) {
+                project.location_ids.push(id.clone());
+            }
+            project.directory_ids.push(id);
+        }
+        let project = project.clone();
+        self.save(data)
+            .map_err(|_| "Could not save project directories")?;
+        Ok(project)
+    }
+    pub fn first_directory(&self, project_id: Option<&str>) -> Option<Location> {
+        let project = self
+            .data
+            .projects
+            .iter()
+            .find(|p| Some(p.id.as_str()) == project_id)?;
+        let id = project.directory_ids.first()?;
+        self.data.locations.iter().find(|l| &l.id == id).cloned()
     }
     /// The project's default location on a host, if one is set.
     pub fn default_location(&self, project_id: Option<&str>, host_id: &str) -> Option<Location> {
@@ -621,6 +691,7 @@ impl Catalog {
         data.locations.retain(|l| l.host_id != id);
         for project in &mut data.projects {
             project.location_ids.retain(|l| !gone.contains(l));
+            project.directory_ids.retain(|l| !gone.contains(l));
             project.default_locations.remove(id);
         }
         data.hosts.retain(|h| h.id != id);
@@ -632,14 +703,27 @@ impl Catalog {
 /// A dangling legacy id is dropped, as the old lookup would have ignored it.
 fn migrate_default_locations(data: &mut CatalogData) {
     for project in &mut data.projects {
-        let Some(id) = project.legacy_default_location_id.take() else {
-            continue;
-        };
-        if let Some(location) = data.locations.iter().find(|l| l.id == id) {
+        if let Some(id) = project.legacy_default_location_id.take()
+            && let Some(location) = data.locations.iter().find(|l| l.id == id)
+        {
             project
                 .default_locations
                 .entry(location.host_id.clone())
                 .or_insert(id);
+        }
+        if project.directory_ids.is_empty() {
+            for id in project
+                .location_ids
+                .iter()
+                .chain(project.default_locations.values())
+            {
+                if project.default_locations.values().any(|value| value == id)
+                    && data.locations.iter().any(|l| &l.id == id)
+                    && !project.directory_ids.contains(id)
+                {
+                    project.directory_ids.push(id.clone());
+                }
+            }
         }
     }
 }
@@ -647,6 +731,83 @@ fn migrate_default_locations(data: &mut CatalogData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_directories_persist_and_clear_without_using_history() {
+        let path =
+            std::env::temp_dir().join(format!("agentworks-directories-{}.json", Uuid::new_v4()));
+        let mut catalog = Catalog::open(path.clone()).unwrap();
+        let project = catalog.project(None, "Folders", None).unwrap();
+        let local = catalog.location(Path::new("/repo/local")).unwrap();
+        let remote = catalog
+            .location_on("rock", Path::new("/repo/remote"))
+            .unwrap();
+        let second = catalog
+            .location_on("rock", Path::new("/repo/second"))
+            .unwrap();
+        assert!(catalog.first_directory(Some(&project.id)).is_none());
+        catalog
+            .set_directories(
+                &project.id,
+                vec![remote.id.clone(), local.id.clone(), second.id.clone()],
+            )
+            .unwrap();
+        let mut catalog = Catalog::open(path.clone()).unwrap();
+        assert_eq!(
+            catalog.first_directory(Some(&project.id)).unwrap().id,
+            remote.id
+        );
+        assert_eq!(
+            catalog
+                .default_location(Some(&project.id), "rock")
+                .unwrap()
+                .id,
+            remote.id
+        );
+        let reordered = catalog
+            .set_directories(
+                &project.id,
+                vec![second.id.clone(), remote.id.clone(), local.id.clone()],
+            )
+            .unwrap();
+        assert_eq!(
+            reordered.directory_ids,
+            [second.id.clone(), remote.id.clone(), local.id.clone()]
+        );
+        assert_eq!(
+            catalog
+                .default_location(Some(&project.id), "rock")
+                .unwrap()
+                .id,
+            second.id
+        );
+        // A legacy client saving the same host default cannot change ordering.
+        catalog
+            .set_default_location(&project.id, "rock", Some(&second.id))
+            .unwrap();
+        assert_eq!(
+            catalog.first_directory(Some(&project.id)).unwrap().id,
+            second.id
+        );
+        assert!(
+            catalog
+                .set_directories(&project.id, vec!["missing".into()])
+                .is_err()
+        );
+        assert_eq!(
+            catalog.first_directory(Some(&project.id)).unwrap().id,
+            second.id
+        );
+        catalog.set_directories(&project.id, vec![]).unwrap();
+        let catalog = Catalog::open(path.clone()).unwrap();
+        assert!(catalog.first_directory(Some(&project.id)).is_none());
+        assert!(
+            catalog
+                .default_location(Some(&project.id), "rock")
+                .is_none()
+        );
+        assert_eq!(catalog.data.projects[0].location_ids.len(), 3);
+        let _ = std::fs::remove_file(path);
+    }
     #[test]
     fn default_location_is_explicit_and_survives_reload_and_rename() {
         let path = std::env::temp_dir().join(format!("agentworks-default-{}.json", Uuid::new_v4()));
@@ -772,6 +933,8 @@ mod tests {
             Path::new("/srv/a")
         );
         assert!(catalog.default_location(Some("a"), "local").is_none());
+        assert_eq!(catalog.data.projects[0].directory_ids, ["l1"]);
+        assert_eq!(catalog.first_directory(Some("a")).unwrap().host_id, "box");
         assert!(catalog.data.projects[1].default_locations.is_empty());
         catalog.save(catalog.data.clone()).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();

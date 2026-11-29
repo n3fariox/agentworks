@@ -134,6 +134,8 @@ test('an ordinary new session is unaffected by the fork affordance',async({page}
   await expect(page.locator('#workspace-mode')).toHaveValue('directory');
   await expect(page.locator('#session-title')).toHaveValue('');
   await expect(page.locator('#create-model')).toHaveValue('saved-model');
+  await expect(page.locator('#directory')).toHaveValue('');
+  await page.locator('#directory').fill('/repo');
   await page.locator('#create-submit').click();await expect.poll(()=>state.creates.length).toBe(1);
   expect(state.forks).toHaveLength(0);
   expect(state.creates[0]).toMatchObject({workspace:{mode:'directory'}});

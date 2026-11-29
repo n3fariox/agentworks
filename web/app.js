@@ -190,6 +190,7 @@ function effectiveSessionRouting(projectId=$('create-project')?.value||null){
 }
 function providerNote() {
   const value=$('provider').value,remote=createHost(),effective=effectiveSessionRouting();
+  if($('create-host').value&&$('create-host').value!=='local'&&!remote){$('provider-note').textContent='This node is unavailable. Choose another folder.';$('create-submit').disabled=true;createChanged();return;}
   if(value==='auto'){
     const modeNote=effective.mode==='always'
       ?'Always routed is enabled: the session router chooses the agent and model automatically.'
@@ -216,7 +217,7 @@ function providerNote() {
   createChanged();
 }
 // Keeps the folded section summaries and the place field in step with the form.
-function createChanged(){createSections.summarize();createPlace.sync();}
+function createChanged(){createSections.summarize();createPlace.sync();syncCreateDirectories();}
 // Roles add instructions to the agent's system prompt; they never change Agentworks access.
 function renderRoles(){
   const select=$('create-role'),previous=pendingRole||select.value;pendingRole=null;select.replaceChildren(new Option('No role',''));
@@ -271,24 +272,25 @@ function openCreate(context={}) {
   forkSource=context.fork||null;slotIntent=!!context.orchestrator;pendingRole=context.role||null;const generation=++forkGeneration;modelPicked=false;
   const workspaceContext=workspace?.context();
   const projectId=Object.hasOwn(context,'projectId')?context.projectId:workspaceContext?.projectId??active?.projectId??null;
+  const defaultDirectory=projectDirectories(projects.find(p=>p.id===projectId))[0];
+  const hostId=context.hostId||defaultDirectory?.hostId||'local';
   $('create-project').value=projectId||'';
   renderProviderPicker(context.provider,projectId);
   updateProjectControls();
-  const remembered=readStorage(localStorage,'agentworks-project-locations',{});
   $('create-resume-policy').checked=false;
   $('create-initial-prompt').value='';$('create-send-initial-prompt').checked=true;$('create-initial-prompt-field').hidden=!!forkSource;
   $('create-role').value='';api('/api/roles').then(list=>{roleLibrary=Array.isArray(list)?list:[];renderRoles();}).catch(()=>{});
-  $('create-agent-access').value='';updateCommunicationDefault();$('create-error').textContent='';$('directory').value=context.cwd||(projectId?projectRoot('local',projectId):workspaceContext?.cwd||remembered.ungrouped||(active?.hostId==='local'?active.cwd:null))||config.roots[0];$('session-title').value=context.title||'';
+  $('create-agent-access').value='';updateCommunicationDefault();$('create-error').textContent='';$('directory').value=context.cwd||projectDirectoryOn(hostId,projectId)||'';$('session-title').value=context.title||'';
   if(slotIntent&&!forkSource)$('create-agent-access').value='coordinator';
   const effective=effectiveSessionRouting(projectId);
   if(effective.mode==='always')$('provider').value='auto';
   else if(context.provider&&$('provider').querySelector(`option[value="${context.provider}"]`))$('provider').value=context.provider;
   else if(effective.mode==='default'&&!forkSource)$('provider').value='auto';
   $('fork-boundary').replaceChildren(new Option('Latest completed turn at submission',''));$('fork-context').value='auto';$('fork-summary').value='';
-  renderForkHeader();fillCreateHosts(context.hostId||'local',context.cwd);providerNote();updateRoleNote();
+  renderForkHeader();fillCreateHosts(hostId,context.cwd??$('directory').value);providerNote();updateRoleNote();
   // The slot owns the orchestrator's place, workspace and access; only harness, model and title are asked.
-  $('create-description').dataset.default??=$('create-description').textContent;$('create-description').textContent=$('create-description').dataset.default;
-  if(slotIntent){$('create-dialog').dataset.slot='';$('create-eyebrow').textContent='ORCHESTRATOR';$('create-heading').textContent=forkSource?'Fork orchestrator':'New orchestrator';$('create-submit').textContent=forkSource?'Fork orchestrator ↗':'Start orchestrator ↗';$('create-initial-prompt-field').hidden=true;$('create-description').textContent='Pick the agent that routes and manages work across every project. It runs in its own empty directory, with coordinator access, and does not write code.';if(!$('directory').value)$('directory').value=config.roots[0]||'/';}
+  $('create-description').dataset.default??=$('create-description').firstChild.textContent;$('create-description').firstChild.textContent=$('create-description').dataset.default;
+  if(slotIntent){$('create-dialog').dataset.slot='';$('create-eyebrow').textContent='ORCHESTRATOR';$('create-heading').textContent=forkSource?'Fork orchestrator':'New orchestrator';$('create-submit').textContent=forkSource?'Fork orchestrator ↗':'Start orchestrator ↗';$('create-initial-prompt-field').hidden=true;$('create-description').firstChild.textContent='Pick the agent that routes and manages work across every project. It runs in its own empty directory, with coordinator access, and does not write code.';if(!$('directory').value)$('directory').value=config.roots[0]||'/';}
   else delete $('create-dialog').dataset.slot;
   // Forking suggests its own worktree so the new session starts from this one's
   // position; the base revision is filled in from Git once the policy has loaded.
@@ -306,38 +308,48 @@ function fillCreateHosts(selected,cwd){
     const option=new Option(host.name+(host.status==='connected'?'':` · ${hostState(host).toLowerCase()}`),host.id);
     option.disabled=host.status!=='connected';select.append(option);
   }
-  select.value=[...select.options].some(o=>o.value===selected&&!o.disabled)?selected:'local';
+  if(![...select.options].some(o=>o.value===selected)){const option=new Option(selected+' · unavailable',selected);option.disabled=true;select.append(option);}
+  select.value=selected;
   select.disabled=false;
-  createHostChanged(select.value===selected?(cwd||(select.value==='local'?$('directory').value:undefined)):undefined);
+  createHostChanged(cwd);
 }
 function createHost(){return hosts.find(h=>h.id===$('create-host').value&&h.kind==='remote')||null;}
 // A project's saved directory on this host. Sessions start there unless the
 // person chooses another directory.
 function projectDirectoryOn(hostId,projectId){
-  const id=projects.find(p=>p.id===projectId)?.defaultLocations?.[hostId];
-  const location=id&&locations.find(l=>l.id===id);
-  return location&&location.hostId===hostId?location.path:null;
+  return projectDirectories(projects.find(p=>p.id===projectId)).find(l=>l.hostId===hostId)?.path||null;
 }
-// A project's saved directories, keyed by host id.
+// Explicit folders only: session history never supplies project defaults.
 function projectDirectories(project){
-  const paths={};
-  for(const [hostId,id] of Object.entries(project?.defaultLocations||{})){const location=locations.find(l=>l.id===id&&l.hostId===hostId);if(location)paths[hostId]=location.path;}
-  return paths;
+  const ids=project?.directoryIds??Object.values(project?.defaultLocations||{});
+  return ids.map(id=>locations.find(l=>l.id===id)).filter(Boolean).map(({hostId,path})=>({hostId,path}));
 }
+function syncCreateDirectories(){
+  const select=$('create-directory');if(!select)return;
+  const directories=projectDirectories(projects.find(p=>p.id===$('create-project').value));
+  select.replaceChildren(new Option($('directory').value?'Custom folder':'Choose a folder…',''));
+  directories.forEach((directory,index)=>{
+    const host=hosts.find(h=>h.id===directory.hostId),name=host?.name||directory.hostId;
+    select.append(new Option(`${name} · ${directory.path}${index===0?' · Default':''}`,String(index)));
+  });
+  const selected=directories.findIndex(d=>d.hostId===($('create-host').value||'local')&&d.path===$('directory').value);
+  select.value=selected<0?'':String(selected);
+  const first=directories[0],host=first&&hosts.find(h=>h.id===first.hostId);
+  $('create-directory-note').textContent=first?`Default: ${host?.name||first.hostId} · ${first.path}${first.hostId!=='local'&&host?.status!=='connected'?' · unavailable; choose another folder or reconnect this node.':''}`:'No default folder. Choose a working directory explicitly.';
+}
+$('create-directory').onchange=()=>{
+  const directory=projectDirectories(projects.find(p=>p.id===$('create-project').value))[$('create-directory').value];
+  if(directory)fillCreateHosts(directory.hostId,directory.path);
+  else{$('directory').value='';$('directory').dispatchEvent(new Event('input'));$('directory').focus();}
+};
 // The last source directory chosen in this browser for a project on a host.
 function rememberedDirectory(host=$('create-host').value||'local',projectId=$('create-project').value||null){
   const project=projectId||'ungrouped';
   return readStorage(localStorage,'agentworks-project-locations',{})[host==='local'?project:host+':'+project];
 }
-// Where a project's sessions start on a host: its saved directory, the last
-// source chosen here, else its newest session's source checkout (never a worktree).
-function projectRoot(hostId,projectId){
-  const newest=projectId&&sessions.find(s=>s.projectId===projectId&&(s.hostId||'local')===hostId);
-  return projectDirectoryOn(hostId,projectId)||rememberedDirectory(hostId,projectId)||newest?.worktree?.mainTop||newest?.cwd||null;
-}
 function createHostChanged(cwd){
   const host=createHost(),roots=host?host.roots||[]:config.roots;
-  $('directory').value=cwd||projectRoot($('create-host').value||'local',$('create-project').value||null)||roots[0]||'';
+  $('directory').value=cwd||projectDirectoryOn($('create-host').value||'local',$('create-project').value||null)||'';
   $('create-resume-policy').disabled=false;
   worktrees.setHost(host?.id);
   $('project-roots').replaceChildren(...roots.map(root=>{const option=el('option');option.value=root;return option;}));
@@ -625,7 +637,7 @@ function treeGroup(key,label,items,{host=null,projectId=null,level=0,archived=fa
     }
   }else{
     const add=el('button','group-action add-session','＋');add.type='button';add.setAttribute('aria-label','New session in '+label);
-    add.onclick=event=>{event.preventDefault();event.stopPropagation();openCreate({projectId});};heading.append(add);
+    add.onclick=event=>{event.preventDefault();event.stopPropagation();openCreate({projectId,hostId:host?.id});};heading.append(add);
   }
   const children=el('div','tree-children');group.append(heading,children);
   group.ontoggle=()=>{if(group.open)collapsedGroups.delete(stateKey);else collapsedGroups.add(stateKey);localStorage.setItem('agentworks-tree-collapsed',JSON.stringify([...collapsedGroups]));};
@@ -758,7 +770,7 @@ function openProjectDialog(project=null){
   updateProjectRoutingNote();
   $('project-error').textContent='';$('delete-project').hidden=!project;$('archive-project').hidden=!project;$('open-controllers').hidden=!project;
   $('archive-project').textContent=project?.archived?'Unarchive project':'Archive project';
-  projectDirectory.open({paths:projectDirectories(project),hostId:$('create-dialog').open?$('create-host').value||'local':undefined});
+  projectDirectory.open({directories:projectDirectories(project)});
   policyEditor.open(editingProject);$('project-dialog').showModal();$('project-name').focus();
 }
 function resetTranscript(){eventSeq=null;backgroundJobs.reset();subagents.reset();transcript=[];tools=new Map();compactions=new Map();approvals=new Map();assistant=null;nodes.clear();turnEnds=new Map();workLogs?.reset();$('messages').replaceChildren();$('approval-area').replaceChildren();}
@@ -1616,13 +1628,15 @@ function syncCreateRoutingForProject(projectId){
   if(effective.mode==='always')$('provider').value='auto';
   else if(effective.mode==='default'&&!forkSource&&(prev==='auto'||!$('provider').querySelector(`option[value="${prev}"]`)))$('provider').value='auto';
   else if($('provider').querySelector(`option[value="${prev}"]`))$('provider').value=prev;
-  resetCreateModels();providerNote();modelProviders.loadCreate();updateRoleNote();
+  if($('provider').value!==prev){resetCreateModels();modelProviders.loadCreate();}
+  providerNote();updateRoleNote();
 }
 // Switching projects always moves the directory to the new project's root.
-$('create-project').onchange=()=>{const host=createHost(),projectId=$('create-project').value||null;$('directory').value=projectRoot(host?.id||'local',projectId)||(host?host.roots||[]:config.roots)[0]||'';$('directory').dispatchEvent(new Event('input'));worktrees.projectChanged();updateCommunicationDefault();syncCreateRoutingForProject(projectId);};
+$('create-project').onchange=()=>{const host=createHost(),projectId=$('create-project').value||null;$('directory').value=projectDirectoryOn(host?.id||'local',projectId)||'';$('directory').dispatchEvent(new Event('input'));worktrees.projectChanged();updateCommunicationDefault();syncCreateRoutingForProject(projectId);};
 $('project-form').onsubmit=async event=>{
   event.preventDefault();if(savingProject)return;savingProject=true;
-  for(const id of ['save-project','project-name','project-tasks-enabled','project-slug','project-directory','project-directory-host','project-directory-browse','project-directory-clear','project-default-mode','project-require-worktree','project-communication-role','project-routing-mode','project-routing-approach','archive-project','delete-project','dismiss-project'])$(id).disabled=true;
+  for(const id of ['save-project','project-name','project-tasks-enabled','project-slug','project-directory-add','project-default-mode','project-require-worktree','project-communication-role','project-routing-mode','project-routing-approach','archive-project','delete-project','dismiss-project'])$(id).disabled=true;
+  projectDirectory.setDisabled(true);
   $('project-error').textContent='';
   try{
     const policy=policyEditor.value(),directory=projectDirectory.value();
@@ -1631,12 +1645,12 @@ $('project-form').onsubmit=async event=>{
     const nextRouting=(!rMode&&!rApproach&&!existingRouting?.candidates&&!existingRouting?.decisionModel)
       ?null
       :{...(existingRouting||{}),mode:rMode,approach:rApproach};
-    const project=await api(editingProject?`/api/projects/${editingProject}`:'/api/projects',{method:editingProject?'PATCH':'POST',body:JSON.stringify({name:$('project-name').value,tasksEnabled:$('project-tasks-enabled').checked,...($('project-tasks-enabled').checked&&$('project-slug').value?{slug:$('project-slug').value}:{}),defaultCommunicationRole:$('project-communication-role').value||null,sessionRouting:nextRouting,...(directory!==undefined?{defaultLocations:directory}:{})})});
+    const project=await api(editingProject?`/api/projects/${editingProject}`:'/api/projects',{method:editingProject?'PATCH':'POST',body:JSON.stringify({name:$('project-name').value,tasksEnabled:$('project-tasks-enabled').checked,...($('project-tasks-enabled').checked&&$('project-slug').value?{slug:$('project-slug').value}:{}),defaultCommunicationRole:$('project-communication-role').value||null,sessionRouting:nextRouting,...(directory!==undefined?{directories:directory}:{})})});
     editingProject=project.id;projects=projects.filter(p=>p.id!==project.id).concat(project);updateProjectControls();taskMentions.refresh();$('project-tasks').hidden=!project.tasksEnabled;projectDirectory.commit();$('delete-project').hidden=false;$('archive-project').hidden=false;
     try{await api(`/api/projects/${project.id}/workspace-policy`,{method:'PUT',body:JSON.stringify(policy)});}
     catch(error){throw new Error(`Project name saved. Workspace policy was not saved: ${error.message}. Retry Save project.`);}
-    await refreshSessions();if($('create-dialog').open){$('create-project').value=project.id;const start=projectDirectoryOn($('create-host').value||'local',project.id);if(start){$('directory').value=start;$('directory').dispatchEvent(new Event('input'));$('directory').dispatchEvent(new Event('change'));}worktrees.projectChanged();updateCommunicationDefault();syncCreateRoutingForProject(project.id);}$('project-dialog').close();
-  }catch(error){$('project-error').textContent=error.message;}finally{savingProject=false;for(const id of ['save-project','project-name','project-tasks-enabled','project-slug','project-directory','project-directory-host','project-directory-browse','project-directory-clear','project-default-mode','project-require-worktree','project-communication-role','project-routing-mode','project-routing-approach','archive-project','delete-project','dismiss-project'])$(id).disabled=false;updateProjectTicketFields();}
+    await refreshSessions();if($('create-dialog').open){$('create-project').value=project.id;const first=projectDirectories(project)[0];fillCreateHosts(first?.hostId||'local',first?.path||'');$('directory').dispatchEvent(new Event('input'));worktrees.projectChanged();updateCommunicationDefault();syncCreateRoutingForProject(project.id);}$('project-dialog').close();
+  }catch(error){$('project-error').textContent=error.message;}finally{savingProject=false;projectDirectory.setDisabled(false);for(const id of ['save-project','project-name','project-tasks-enabled','project-slug','project-directory-add','project-default-mode','project-require-worktree','project-communication-role','project-routing-mode','project-routing-approach','archive-project','delete-project','dismiss-project'])$(id).disabled=false;updateProjectTicketFields();}
 };
 // Archive and delete apply to the project's sessions too unless the user keeps them in Ungrouped.
 let removingProject=null;

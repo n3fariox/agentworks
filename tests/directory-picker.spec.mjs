@@ -17,7 +17,7 @@ test.beforeAll(async()=>{
   await new Promise((ok,fail)=>{server.once('error',fail);server.listen(port,'127.0.0.1',ok);});
 });
 test.afterAll(async()=>{await new Promise(ok=>server.close(ok));});
-async function fixture(page,{remembered,sessions=[]}={}){
+async function fixture(page,{remembered,sessions=[],projectDirectories,remoteStatus='connected'}={}){
   const state={
     tree:{'/repo':['existing','other'],'/repo/existing':[],'/repo/other':[]},
     projects:[{id:'a',name:'Alpha',locationIds:['loc-a'],defaultLocations:{local:'loc-a'}},{id:'b',name:'Beta',locationIds:[]}],
@@ -25,6 +25,14 @@ async function fixture(page,{remembered,sessions=[]}={}){
     hosts:[{id:'local',name:'Local',status:'connected',kind:'local'},{id:'box',name:'Box',status:'connected',kind:'remote',roots:['~/work'],worker:{providers:['demo']}}],
     creates:[],projectWrites:[],folders:[],browses:[],
   };
+  state.hosts[1].status=remoteStatus;
+  if(projectDirectories){
+    const project=state.projects[0];project.defaultLocations={};project.locationIds=[];
+    for(const [hostId,path] of Object.entries(projectDirectories)){
+      const location={id:'default-'+hostId,hostId,path};state.locations.push(location);
+      project.defaultLocations[hostId]=location.id;project.locationIds.push(location.id);
+    }
+  }
   if(remembered)await page.addInitScript(value=>localStorage.setItem('agentworks-project-locations',JSON.stringify(value)),remembered);
   await page.routeWebSocket('**/api/sessions/*/events',()=>{});
   await page.route('**/api/**',async route=>{
@@ -48,16 +56,18 @@ async function fixture(page,{remembered,sessions=[]}={}){
       if(state.tree[created])return route.fulfill({status:409,body:'A file or folder with that name already exists'});
       state.tree[body.parent].push(body.name);state.tree[created]=[];return json({path:created});
     }
-    if(path==='/api/projects'&&method==='POST'){
+    if((path==='/api/projects'&&method==='POST')||(path.startsWith('/api/projects/')&&method==='PATCH')){
       state.projectWrites.push({method,body});
-      const project={id:'new',name:body.name,locationIds:[]};
-      for(const [hostId,path] of Object.entries(body.defaultLocations||{})){const loc={id:'loc-new-'+hostId,hostId,path};state.locations.push(loc);(project.defaultLocations??={})[hostId]=loc.id;project.locationIds.push(loc.id);}
-      state.projects.push(project);return json(project);
-    }
-    if(path.startsWith('/api/projects/')&&method==='PATCH'){
-      state.projectWrites.push({method,body});const project=state.projects.find(p=>p.id===path.split('/').at(-1));project.name=body.name;
-      for(const [hostId,path] of Object.entries(body.defaultLocations||{})){if(path===null){delete project.defaultLocations?.[hostId];continue;}const loc={id:'loc-'+hostId+'-'+state.locations.length,hostId,path};state.locations.push(loc);(project.defaultLocations??={})[hostId]=loc.id;project.locationIds.push(loc.id);}
-      return json(project);
+      const project=method==='POST'?{id:'new',name:body.name,locationIds:[],directoryIds:[]}:state.projects.find(p=>p.id===path.split('/').at(-1));
+      project.name=body.name;
+      if(body.directories){
+        project.directoryIds=[];project.defaultLocations={};
+        for(const {hostId,path} of body.directories){
+          const loc={id:'loc-'+state.locations.length,hostId,path};state.locations.push(loc);
+          project.directoryIds.push(loc.id);project.locationIds.push(loc.id);project.defaultLocations[hostId]??=loc.id;
+        }
+      }
+      if(method==='POST')state.projects.push(project);return json(project);
     }
     if(path==='/api/sessions'&&method==='POST'){
       state.creates.push(body);
@@ -74,9 +84,10 @@ for(const mobile of [false,true]){
     if(mobile)await page.setViewportSize({width:390,height:844});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));const s=await fixture(page);
     await page.locator('#welcome-new').click();await page.locator('#create-project-new').click();
-    await expect(page.locator('#project-directory')).toHaveValue('');
+    await expect(page.locator('#project-directories li')).toHaveCount(0);
+    await page.locator('#project-directory-add').click();
     await page.locator('#project-name').fill('Thing');
-    await page.locator('#project-directory-browse').click();
+    await page.getByRole('button',{name:'Browse for folder 1',exact:true}).click();
     await expect(page.locator('#directory-picker-dialog')).toBeVisible();
     await expect(page.locator('#directory-picker-select')).toBeDisabled();
     await page.locator('#directory-picker-list button',{hasText:'/repo'}).click();
@@ -95,9 +106,9 @@ for(const mobile of [false,true]){
     if(!mobile)expect(await page.locator('#directory-picker-dialog').evaluate(n=>{const r=n.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth;})).toBe(true);
     await page.locator('#directory-picker-select').click();
     await expect(page.locator('#directory-picker-dialog')).toBeHidden();
-    await expect(page.locator('#project-directory')).toHaveValue('/repo/existing/thing');
+    await expect(page.getByRole('textbox',{name:'Path for folder 1',exact:true})).toHaveValue('/repo/existing/thing');
     await page.locator('#save-project').click();await expect(page.locator('#project-dialog')).toBeHidden();
-    expect(s.projectWrites[0].body).toMatchObject({name:'Thing',defaultLocations:{local:'/repo/existing/thing'}});
+    expect(s.projectWrites[0].body).toMatchObject({name:'Thing',directories:[{hostId:'local',path:'/repo/existing/thing'}]});
     await expect(page.locator('#create-project')).toHaveValue('new');
     await expect(page.locator('#directory')).toHaveValue('/repo/existing/thing');
     await page.locator('#create-submit').click();
@@ -105,26 +116,14 @@ for(const mobile of [false,true]){
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(errors).toEqual([]);
   });
 }
-test('project directory beats the browser-remembered path; remembered path is the source, not the worktree',async({page})=>{
-  const s=await fixture(page,{remembered:{a:'/repo/remembered',b:'/repo/existing'}});
+test('project defaults are explicit and never inferred from browser history or old sessions',async({page})=>{
+  await fixture(page,{remembered:{a:'/repo/remembered',b:'/repo/remembered-beta'},sessions:[{id:'s1',provider:'demo',title:'Old',status:'idle',created:1,cwd:'/repo/old/.worktrees/old',projectId:'b',hostId:'local',worktree:{mainTop:'/repo/old'}}]});
   await page.locator('#welcome-new').click();
   await choosePlace(page,{project:'a'});await expect(page.locator('#directory')).toHaveValue('/repo/other');
-  await choosePlace(page,{project:'b'});await expect(page.locator('#directory')).toHaveValue('/repo/existing');
-  await page.locator('#workspace-mode').selectOption('newWorktree');await page.locator('#create-submit').click();
-  await expect(page.locator('#create-dialog')).toBeHidden();
-  expect(s.creates[0]).toMatchObject({cwd:'/repo/existing',projectId:'b',workspace:{mode:'newWorktree'}});
-  const stored=await page.evaluate(()=>JSON.parse(localStorage.getItem('agentworks-project-locations')));
-  expect(stored.b).toBe('/repo/existing');
-});
-test('switching projects moves the directory to each project root, never a worktree',async({page})=>{
-  // Beta has no saved directory or remembered path; its newest session ran in a worktree.
-  const worktree='/repo/existing/.worktrees/old';
-  await fixture(page,{sessions:[{id:'s1',provider:'demo',title:'Old',status:'idle',created:1,cwd:worktree,projectId:'b',hostId:'local',worktree:{owned:true,path:worktree,branch:'old',mainTop:'/repo/existing',removed:false}}]});
-  await page.locator('#welcome-new').click();
-  await choosePlace(page,{project:'a'});await expect(page.locator('#directory')).toHaveValue('/repo/other');
-  await page.locator('#directory').fill('/repo/other/deep/subfolder');
-  await choosePlace(page,{project:'b'});await expect(page.locator('#directory')).toHaveValue('/repo/existing');
-  await choosePlace(page,{project:''});await expect(page.locator('#directory')).toHaveValue('/repo');
+  await expect(page.locator('#create-directory-note')).toHaveText('Default: Local · /repo/other');
+  await choosePlace(page,{project:'b'});await expect(page.locator('#directory')).toHaveValue('');
+  await expect(page.locator('#create-directory-note')).toContainText('No default folder');
+  await page.locator('#create-submit').click();await expect(page.locator('#create-dialog')).toBeVisible();
   await choosePlace(page,{project:'a'});await expect(page.locator('#directory')).toHaveValue('/repo/other');
 });
 test('one field picks project and host: used places first, letters-in-order search, Escape keeps the dialog',async({page})=>{
@@ -141,28 +140,47 @@ test('one field picks project and host: used places first, letters-in-order sear
   await page.keyboard.press('Enter');
   await expect(page.locator('#create-place')).toHaveValue('Beta · Box');
   await expect(page.locator('#create-project')).toHaveValue('b');await expect(page.locator('#create-host')).toHaveValue('box');
-  await expect(page.locator('#directory')).toHaveValue('~/work');
+  await expect(page.locator('#directory')).toHaveValue('');
   await page.locator('#create-place').click();await page.keyboard.press('Escape');
   await expect(page.locator('#create-place-list')).toBeHidden();await expect(page.locator('#create-dialog')).toBeVisible();
   await expect(page.locator('#create-place')).toHaveValue('Beta · Box');
 });
 test('sidebar + prefills the place field from the project, or the project and host',async({page})=>{
   await fixture(page,{sessions:[{id:'s1',provider:'demo',title:'Remote',status:'idle',created:1,cwd:'~/work/beta',projectId:'b',hostId:'box'}]});
-  const add=page.locator('button[aria-label^="New session in"]');
   // A project's own + keeps the default host.
   await page.getByRole('button',{name:'New session in Alpha',exact:true}).click();
   await expect(page.locator('#create-place')).toHaveValue('Alpha · Local');await expect(page.locator('#directory')).toHaveValue('/repo/other');
   await page.locator('#dismiss-create').click();
   // A host row under a project carries both; the directory is that project's root there.
-  await add.nth(4).click();
+  await page.getByRole('button',{name:'New session in Box',exact:true}).click();
   await expect(page.locator('#create-place')).toHaveValue('Beta · Box');
   await expect(page.locator('#create-project')).toHaveValue('b');await expect(page.locator('#create-host')).toHaveValue('box');
-  await expect(page.locator('#directory')).toHaveValue('~/work/beta');
+  await expect(page.locator('#directory')).toHaveValue('');
   await page.locator('#dismiss-create').click();
   // Typing in the field and leaving the dialog does not leak into the next prefill.
-  await add.nth(2).click();await page.locator('#create-place').fill('zzz');await page.locator('#dismiss-create').click();
+  await page.getByRole('button',{name:'New session in Beta',exact:true}).click();await page.locator('#create-place').fill('zzz');await page.locator('#dismiss-create').click();
   await page.getByRole('button',{name:'New session in Alpha',exact:true}).click();
   await expect(page.locator('#create-place')).toHaveValue('Alpha · Local');
+});
+for(const scenario of [
+  {name:'sole remote directory',projectDirectories:{box:'~/work/alpha'},host:'box',cwd:'~/work/alpha'},
+  {name:'multiple default directories',projectDirectories:{local:'/repo/other',box:'~/work/alpha'},host:'local',cwd:'/repo/other'},
+  {name:'offline sole directory',projectDirectories:{box:'~/work/alpha'},remoteStatus:'offline',host:'box',cwd:'~/work/alpha',blocked:true},
+])test(`project + chooses its node with ${scenario.name}`,async({page})=>{
+  const s=await fixture(page,scenario);
+  await page.getByRole('button',{name:'New session in Alpha',exact:true}).click();
+  await expect(page.locator('#create-host')).toHaveValue(scenario.host);
+  await expect(page.locator('#directory')).toHaveValue(scenario.cwd);
+  if(scenario.blocked){await expect(page.locator('#create-submit')).toBeDisabled();await expect(page.locator('#create-directory-note')).toContainText('unavailable');return;}
+  await page.locator('#create-submit').click();
+  await expect(page.locator('#create-dialog')).toBeHidden();
+  expect(s.creates[0]).toMatchObject({projectId:'a',hostId:scenario.host,cwd:scenario.cwd});
+});
+test('an explicit local node overrides the sole remote project directory',async({page})=>{
+  await fixture(page,{projectDirectories:{box:'~/work/alpha'}});
+  await page.locator('[data-group="project:a:host:local"]').getByRole('button',{name:'New session in Local',exact:true}).click();
+  await expect(page.locator('#create-host')).toHaveValue('local');
+  await expect(page.locator('#directory')).toHaveValue('');
 });
 test('secondary new-session fields start collapsed with their current choice and remember being opened',async({page})=>{
   // Start this tab with nothing remembered instead of the shared all-open state.
@@ -181,52 +199,53 @@ test('secondary new-session fields start collapsed with their current choice and
   await expect(page.locator('#create-section-workspace')).toHaveAttribute('open','');
   await expect(page.locator('#create-section-model')).not.toHaveAttribute('open','');
 });
-test('editing a project leaves its directory alone unless changed, and Clear sends null',async({page})=>{
+for(const mobile of [false,true])test(`ordered project folders: add, reorder, remove and persist ${mobile?'mobile':'desktop'}`,async({page})=>{
+  if(mobile)await page.setViewportSize({width:390,height:844});
   const s=await fixture(page);
+  if(mobile)await page.locator('#menu').click();
   await page.getByRole('button',{name:'Edit project Alpha',exact:true}).click();
-  await expect(page.locator('#project-directory')).toHaveValue('/repo/other');
-  await expect(page.locator('#project-directory-host')).toHaveValue('local');
-  await page.locator('#project-name').fill('Alpha renamed');await page.locator('#save-project').click();
-  await expect(page.locator('#project-dialog')).toBeHidden();
-  expect(s.projectWrites[0]).toMatchObject({method:'PATCH'});expect(s.projectWrites[0].body).not.toHaveProperty('defaultLocations');
-  // A project without a directory stays without one.
-  await page.getByRole('button',{name:'Edit project Beta',exact:true}).click();
-  await expect(page.locator('#project-directory')).toHaveValue('');
+  const folders=page.locator('#project-directories li');
+  await expect(folders).toHaveCount(1);await expect(folders.first()).toContainText('Default for new sessions');
+  await page.locator('#project-directory-add').click();
+  await page.getByRole('combobox',{name:'Node for folder 2',exact:true}).selectOption('box');
+  await page.getByRole('textbox',{name:'Path for folder 2',exact:true}).fill('~/work/alpha');
+  await page.getByRole('button',{name:'Move folder 2 up',exact:true}).click();
+  await expect(folders.first()).toContainText('Default for new sessions');
+  await expect(page.getByRole('textbox',{name:'Path for folder 1',exact:true})).toHaveValue('~/work/alpha');
+  await page.locator('#project-directory-add').click();
+  await page.getByRole('combobox',{name:'Node for folder 3',exact:true}).selectOption('box');
+  await page.getByRole('textbox',{name:'Path for folder 3',exact:true}).fill('~/work/another');
   await page.locator('#save-project').click();await expect(page.locator('#project-dialog')).toBeHidden();
-  expect(s.projectWrites[1].body).not.toHaveProperty('defaultLocations');
-  await page.getByRole('button',{name:'Edit project Alpha renamed',exact:true}).click();
-  await page.locator('#project-directory-clear').click();
-  await expect(page.locator('#project-directory-note')).toContainText('will be cleared');
-  await page.locator('#save-project').click();await expect(page.locator('#project-dialog')).toBeHidden();
-  expect(s.projectWrites[2].body.defaultLocations).toEqual({local:null});
-});
-test('each host keeps its own project directory',async({page})=>{
-  const s=await fixture(page);
-  await page.getByRole('button',{name:'Edit project Alpha',exact:true}).click();
-  await expect(page.locator('#project-directory')).toHaveValue('/repo/other');
-  // Switching hosts shows that host's directory and keeps the others.
-  await page.locator('#project-directory-host').selectOption('box');
-  await expect(page.locator('#project-directory')).toHaveValue('');
-  await expect(page.locator('#project-directory-note')).toContainText('Also set on: Local');
-  await page.locator('#project-directory').fill('~/work/alpha');
-  await page.locator('#project-directory-host').selectOption('local');
-  await expect(page.locator('#project-directory')).toHaveValue('/repo/other');
-  await expect(page.locator('#project-directory-note')).toContainText('Also set on: Box');
-  await page.locator('#save-project').click();await expect(page.locator('#project-dialog')).toBeHidden();
-  expect(s.projectWrites[0].body.defaultLocations).toEqual({box:'~/work/alpha'});
-  // New sessions on each host start in that host's directory.
-  await page.locator('#welcome-new').click();
-  await choosePlace(page,{project:'a'});await expect(page.locator('#directory')).toHaveValue('/repo/other');
-  await choosePlace(page,{project:'a',host:'box'});await expect(page.locator('#directory')).toHaveValue('~/work/alpha');
+  expect(s.projectWrites[0].body.directories).toEqual([{hostId:'box',path:'~/work/alpha'},{hostId:'local',path:'/repo/other'},{hostId:'box',path:'~/work/another'}]);
+  await page.getByRole('button',{name:'New session in Alpha',exact:true}).click();
+  await expect(page.locator('#create-host')).toHaveValue('box');await expect(page.locator('#directory')).toHaveValue('~/work/alpha');
+  await expect(page.locator('#create-directory option:checked')).toHaveText('Box · ~/work/alpha · Default');
+  await page.locator('#create-directory').selectOption('2');
+  await expect(page.locator('#directory')).toHaveValue('~/work/another');
+  await expect(page.locator('#create-host')).toHaveValue('box');
   await page.locator('#dismiss-create').click();
-  // Clearing one host sends only that host.
   await page.getByRole('button',{name:'Edit project Alpha',exact:true}).click();
-  await page.locator('#project-directory-host').selectOption('box');
-  await expect(page.locator('#project-directory')).toHaveValue('~/work/alpha');
-  await page.locator('#project-directory-clear').click();
-  await expect(page.locator('#project-directory-note')).toContainText('will be cleared');
+  await expect(folders).toHaveCount(3);
+  await page.locator('#project-name').fill('Renamed');await page.locator('#save-project').click();
+  await expect(page.locator('#project-dialog')).toBeHidden();expect(s.projectWrites[1].body).not.toHaveProperty('directories');
+  await page.getByRole('button',{name:'Edit project Renamed',exact:true}).click();
+  for(let i=0;i<3;i++)await page.getByRole('button',{name:'Remove folder 1',exact:true}).click();
   await page.locator('#save-project').click();await expect(page.locator('#project-dialog')).toBeHidden();
-  expect(s.projectWrites[1].body.defaultLocations).toEqual({box:null});
+  expect(s.projectWrites[2].body.directories).toEqual([]);
+  await page.getByRole('button',{name:'New session in Renamed',exact:true}).click();
+  await expect(page.locator('#directory')).toHaveValue('');
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+});
+test('a new project without folders never inherits the local server folder',async({page})=>{
+  const s=await fixture(page,{remembered:{ungrouped:'/repo/server'}});
+  await page.locator('#welcome-new').click();await page.locator('#create-project-new').click();
+  await page.locator('#project-name').fill('Empty project');await page.locator('#save-project').click();
+  await expect(page.locator('#project-dialog')).toBeHidden();
+  await expect(page.locator('#directory')).toHaveValue('');
+  await expect(page.locator('#create-directory-note')).toContainText('No default folder');
+  await page.locator('#create-submit').click();expect(s.creates).toEqual([]);
+  await page.locator('#directory').fill('/repo/existing');await page.locator('#create-submit').click();
+  await expect(page.locator('#create-dialog')).toBeHidden();expect(s.creates[0]).toMatchObject({cwd:'/repo/existing',projectId:'new'});
 });
 test('session Browse uses the selected host and shows its limits',async({page})=>{
   const s=await fixture(page);

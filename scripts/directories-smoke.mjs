@@ -11,7 +11,7 @@ await mkdir('.cache',{recursive:true});
 const dir=await realpath(await mkdtemp(resolve('.cache/directories-')));
 const outside=await realpath(await mkdtemp(join(tmpdir(),'agentworks-outside-')));
 const port=process.env.AGENTWORKS_DIRECTORIES_PORT||'4353',base=`http://127.0.0.1:${port}`;
-const binary=resolve('target/debug/agentworks');
+const binary=resolve(process.env.AGENTWORKS_BINARY||'target/debug/agentworks');
 const root=join(dir,'root'),remoteRoot=join(dir,'remote-root');
 await mkdir(join(root,'existing'),{recursive:true});await mkdir(remoteRoot);
 await symlink(outside,join(root,'escape'));
@@ -85,6 +85,23 @@ try{
   assert.equal(local.cwd,created.path);
   const remoteOnly=await api('/api/projects/'+remoteProject.id,{name:'Remote thing',defaultLocations:{local:null}},'PATCH');
   assert.deepEqual(Object.keys(remoteOnly.defaultLocations),[box.id]);
+  // Ordered folders allow several paths on one host; the first sets both host
+  // and directory for requests that leave those choices to the project.
+  const directories=[{hostId:box.id,path:remoteCreated.path},{hostId:'local',path:created.path},{hostId:'local',path:join(root,'existing')}];
+  const ordered=await api('/api/projects',{name:'Ordered',directories});
+  let listed=await api('/api/catalog');
+  assert.deepEqual(ordered.directoryIds.map(id=>{const l=listed.locations.find(l=>l.id===id);return {hostId:l.hostId,path:l.path};}),directories);
+  const remoteDefault=await api('/api/sessions',{provider:'demo',cwd:'',projectId:ordered.id});sessions.push(remoteDefault.id);
+  assert.equal(remoteDefault.hostId,box.id);assert.equal(remoteDefault.cwd,remoteCreated.path);
+  const reordered=await api('/api/projects/'+ordered.id,{name:'Ordered',directories:[directories[2],directories[0],directories[1]]},'PATCH');
+  const first=await api('/api/sessions',{provider:'demo',cwd:'',projectId:ordered.id});sessions.push(first.id);
+  assert.equal(first.hostId,'local');assert.equal(first.cwd,join(root,'existing'));
+  // Validation is all-or-nothing: a bad later entry cannot change the default.
+  assert.notEqual((await call('/api/projects/'+ordered.id,{name:'Ordered',directories:[directories[1],{hostId:'local',path:outside}]},'PATCH')).status,200);
+  assert.deepEqual((await api('/api/catalog')).projects.find(p=>p.id===ordered.id).directoryIds,reordered.directoryIds);
+  const empty=await api('/api/projects/'+ordered.id,{name:'Ordered',directories:[]},'PATCH');
+  assert.deepEqual(empty.directoryIds,[]);assert.equal(empty.defaultLocations,undefined);
+  assert.equal((await call('/api/sessions',{provider:'demo',cwd:'',projectId:ordered.id})).status,400);
   console.log('PASS: local and remote folder browsing/creation stay inside roots; project directories are explicit and seed new sessions');
 }finally{
   for(const id of sessions)await call('/api/sessions/'+id,undefined,'DELETE');

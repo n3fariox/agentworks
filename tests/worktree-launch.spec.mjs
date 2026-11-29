@@ -20,14 +20,14 @@ test.afterAll(async()=>{await new Promise(ok=>server.close(ok));});
 const ordinary={defaultMode:'directory',requireWorktree:false};
 const isolated={defaultMode:'newWorktree',requireWorktree:true};
 async function fixture(page,options={}){
-  const state={projects:[{id:'a',name:'Alpha',locationIds:[]},{id:'b',name:'Beta',locationIds:[]}],creates:[],mutations:[],lists:[],policies:{a:ordinary,b:isolated},policyFailure:false};
+  const state={projects:[{id:'a',name:'Alpha',locationIds:['repo'],directoryIds:['repo']},{id:'b',name:'Beta',locationIds:['repo'],directoryIds:['repo']}],creates:[],mutations:[],lists:[],policies:{a:ordinary,b:isolated},policyFailure:false};
   await page.routeWebSocket('**/api/sessions/*/events',()=>{});
   await page.route('**/api/**',async route=>{
     const request=route.request(),path=new URL(request.url()).pathname,method=request.method();
     const body=request.postData()?request.postDataJSON():null;
     const json=data=>route.fulfill({json:data});
     if(path==='/api/status')return json({roots:['/repo'],defaultModels:{demo:'saved-model'},providers:[{id:'demo',name:'Demo agent',installed:true}]});
-    if(path==='/api/catalog')return json({projects:state.projects,hosts:[{id:'local',name:'Local',status:'connected'}],locations:[]});
+    if(path==='/api/catalog')return json({projects:state.projects,hosts:[{id:'local',name:'Local',status:'connected'}],locations:[{id:'repo',hostId:'local',path:'/repo'}]});
     if(path==='/api/sessions'&&method==='GET')return json([]);
     if(path==='/api/automations')return json([]);
     const policy=path.match(/^\/api\/projects\/([^/]+)\/workspace-policy$/);
@@ -65,7 +65,7 @@ async function fixture(page,options={}){
     return json({});
   });
   await page.goto(base);await expect(page.locator('#provider option')).toHaveCount(1);
-  await page.locator('#welcome-new').click();return state;
+  await page.locator('#welcome-new').click();await page.locator('#directory').fill('/repo');return state;
 }
 for(const mobile of [false,true]){
   test(`workspace controls and discovery ${mobile?'mobile':'desktop'}`,async({page})=>{
@@ -162,7 +162,7 @@ test('existing policy load is guarded across close/reopen and failed reads canno
 });
 test('failed launch retry retains its request ID after reload in this tab',async({page})=>{
   const s=await fixture(page);await page.locator('#workspace-mode').selectOption('newWorktree');await page.locator('#create-submit').click();await expect(page.locator('#create-error')).toContainText('retry');
-  const first=s.creates[0];await page.reload();await page.locator('#welcome-new').click();await page.locator('#workspace-mode').selectOption('newWorktree');await page.locator('#create-submit').click();
+  const first=s.creates[0];await page.reload();await page.locator('#welcome-new').click();await page.locator('#directory').fill('/repo');await page.locator('#workspace-mode').selectOption('newWorktree');await page.locator('#create-submit').click();
   await expect.poll(()=>s.creates.length).toBe(2);expect(s.creates[1]).toEqual(first);
 });
 test('discovery error stays visible and retry is read-only',async({page})=>{
