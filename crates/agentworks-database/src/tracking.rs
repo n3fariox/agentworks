@@ -124,6 +124,27 @@ impl Store {
             params![due, host, login],
         )
     }
+    /// Every session's PR baseline for one repository: session, `{number:
+    /// material}` snapshot, tracking status and when it was observed. A
+    /// baseline that is not `ready` keeps its last good snapshot.
+    pub fn tracked_prs_in_repo(
+        &self,
+        host: &str,
+        owner: &str,
+        repo: &str,
+    ) -> rusqlite::Result<Vec<(String, String, String, i64)>> {
+        self.connection
+            .prepare(
+                "SELECT session_id,snapshot,status,COALESCE(observed_at,0) FROM github_pr_tracking
+                 WHERE lower(json_extract(scope,'$[0]'))=lower(?1)
+                   AND lower(json_extract(scope,'$[1]'))=lower(?2)
+                   AND lower(json_extract(scope,'$[2]'))=lower(?3)",
+            )?
+            .query_map(params![host, owner, repo], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect()
+    }
     pub fn tracked_sessions_for_pr(
         &self,
         host: &str,

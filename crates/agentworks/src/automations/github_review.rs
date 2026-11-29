@@ -15,6 +15,9 @@ pub struct GithubReview {
     pub assigned: bool,
     #[serde(default = "enabled")]
     pub review_requested: bool,
+    /// Head changes on open PRs linked to sessions in the automation's project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pushed: bool,
     #[serde(default)]
     pub include_existing: bool,
 }
@@ -35,10 +38,10 @@ impl GithubReview {
                 .login
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-            || !(self.assigned || self.review_requested)
+            || !(self.assigned || self.review_requested || self.pushed)
         {
             return Err(
-                "Choose a GitHub host, owner, repository, account and at least one review trigger",
+                "Choose a GitHub host, owner, repository, account and at least one GitHub trigger",
             );
         }
         Ok(())
@@ -67,10 +70,23 @@ fn observe(
         .filter(|(s, _)| *s == scope)
         .map(|(_, s)| serde_json::from_str(&s))
         .transpose()?;
-    if previous.as_ref() == Some(snapshot) {
+    let mut snapshot = snapshot.clone();
+    // A linked PR whose sessions cannot read GitHub right now keeps its last
+    // observed head, so recovery is not mistaken for a push.
+    for (number, row) in snapshot
+        .as_object_mut()
+        .ok_or("Invalid review snapshot")?
+        .iter_mut()
+    {
+        if row["linked"] == true && row["linkedSha"].is_null() {
+            let before = previous.as_ref().map(|v| &v[number]["linkedSha"]);
+            row["linkedSha"] = before.cloned().unwrap_or(Value::Null);
+        }
+    }
+    if previous.as_ref() == Some(&snapshot) {
         return Ok(());
     }
-    for (number, row) in snapshot.as_object().ok_or("Invalid review snapshot")? {
+    for (number, row) in snapshot.as_object().unwrap() {
         let old = previous.as_ref().map(|v| &v[number]);
         let initial = previous.is_none();
         let assigned = recipe.scope.assigned
@@ -79,7 +95,28 @@ fn observe(
         let requested = recipe.scope.review_requested
             && row["requested"] == true
             && old.is_none_or(|r| r["requested"] != true);
-        if (assigned || requested) && (!initial || recipe.scope.include_existing) {
+        // Only a head change seen while the PR stayed linked: linking a session,
+        // a first poll or a new baseline never counts as a push.
+        let before = old
+            .filter(|r| r["linked"] == true)
+            .map(|r| &r["linkedSha"])
+            .filter(|sha| sha.is_string());
+        let pushed = recipe.scope.pushed
+            && row["linked"] == true
+            && row["linkedSha"].is_string()
+            && before.is_some_and(|sha| *sha != row["linkedSha"]);
+        let fires = if (assigned || requested) && (!initial || recipe.scope.include_existing) {
+            Some(if requested {
+                "pr.review_requested"
+            } else {
+                "pr.assigned_to_me"
+            })
+        } else if pushed {
+            Some("pr.pushed")
+        } else {
+            None
+        };
+        if let Some(kind) = fires {
             let mut pr = row["pr"].clone();
             pr["host"] = json!(recipe.scope.host);
             pr["owner"] = json!(recipe.scope.owner);
@@ -88,7 +125,12 @@ fn observe(
                 "https://{}/{}/{}/pull/{number}",
                 recipe.scope.host, recipe.scope.owner, recipe.scope.repo
             ));
-            let payload = json!({"number":number.parse::<u64>()?,"pr":pr,"assigned":assigned,"reviewRequested":requested,"initial":initial,
+            if kind == "pr.pushed" {
+                pr["headSha"] = row["linkedSha"].clone();
+            }
+            let payload = json!({"kind":kind,"number":number.parse::<u64>()?,"pr":pr,"assigned":assigned,"reviewRequested":requested,"initial":initial,
+                "pushed":kind=="pr.pushed","before":if kind=="pr.pushed" {before.cloned().unwrap_or(Value::Null)} else {Value::Null},
+                "checkedOut":row["checkedOut"],
                 "subscription":recipe.scope,"recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name}});
             tx.reviews().append_event(
                 &Uuid::new_v4().to_string(),
@@ -102,6 +144,128 @@ fn observe(
     tx.reviews()
         .save_baseline(&def.id, trigger_name, &scope, &snapshot.to_string())?;
     tx.commit()?;
+    Ok(())
+}
+/// Marks open PRs in the subscription's repository that a live session of this
+/// automation's project tracks, with the head SHA its tracking last observed.
+/// Reads only local tracking baselines and the PR pool: background tracking,
+/// and octobot hints when a stream is connected, keep them current.
+async fn linked_heads(
+    app: &App,
+    def: &Definition,
+    scope: &GithubReview,
+    rows: &mut Value,
+) -> std::result::Result<(), String> {
+    let tracked = app
+        .store
+        .lock()
+        .unwrap()
+        .tracked_prs_in_repo(&scope.host, &scope.owner, &scope.repo)
+        .map_err(|_| "Could not read PR tracking")?;
+    // The store is released before session metadata is read.
+    let live: std::collections::HashSet<String> = {
+        let sessions = app.sessions.lock().unwrap();
+        tracked
+            .iter()
+            .filter(|(id, ..)| {
+                sessions.get(id).is_some_and(|s| {
+                    let d = s.data.lock().unwrap();
+                    !d.lifecycle.archived && d.project_id == def.project_id
+                })
+            })
+            .map(|(id, ..)| id.clone())
+            .collect()
+    };
+    struct Linked {
+        material: Value,
+        head: Option<(i64, String)>,
+        checked_out: std::collections::BTreeSet<String>,
+    }
+    let valid_sha = |v: &Value| {
+        v.as_str()
+            .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_owned)
+    };
+    let mut linked: std::collections::BTreeMap<u64, Linked> = Default::default();
+    for (id, snapshot, status, observed) in &tracked {
+        if !live.contains(id) {
+            continue;
+        }
+        let Ok(Value::Object(prs)) = serde_json::from_str::<Value>(snapshot) else {
+            continue;
+        };
+        for (number, material) in prs {
+            let Some(number) = number.parse::<u64>().ok().filter(|n| *n > 0) else {
+                continue;
+            };
+            if material["state"] != "OPEN" {
+                continue;
+            }
+            let entry = linked.entry(number).or_insert_with(|| Linked {
+                material: material.clone(),
+                head: None,
+                checked_out: Default::default(),
+            });
+            // Only a ready baseline is current; the freshest one decides.
+            if status != "ready" {
+                continue;
+            }
+            let Some(sha) = valid_sha(&material["headSha"]) else {
+                continue;
+            };
+            if entry.head.as_ref().is_none_or(|(at, _)| observed > at) {
+                entry.material = material.clone();
+                entry.head = Some((*observed, sha));
+            }
+        }
+    }
+    // A checkout already at the new head is where the push came from, or has it.
+    for (id, snapshot, status, _) in &tracked {
+        if !live.contains(id) || status != "ready" {
+            continue;
+        }
+        let Ok(Value::Object(prs)) = serde_json::from_str::<Value>(snapshot) else {
+            continue;
+        };
+        for (number, material) in prs {
+            let Some(entry) = number.parse::<u64>().ok().and_then(|n| linked.get_mut(&n)) else {
+                continue;
+            };
+            if material["headMatches"] == true
+                && entry
+                    .head
+                    .as_ref()
+                    .is_some_and(|(_, sha)| material["headSha"] == sha.as_str())
+            {
+                entry.checked_out.insert(id.clone());
+            }
+        }
+    }
+    let repo = crate::github::Repository {
+        host: scope.host.clone(),
+        owner: scope.owner.clone(),
+        name: scope.repo.clone(),
+    };
+    let rows = rows.as_object_mut().ok_or("Invalid review snapshot")?;
+    for (number, entry) in linked {
+        let sha = entry.head.map(|(_, sha)| sha);
+        let row = match rows.entry(number.to_string()) {
+            serde_json::map::Entry::Occupied(row) => row.into_mut(),
+            serde_json::map::Entry::Vacant(slot) => {
+                // Stable fields only, so an unchanged PR leaves the baseline alone.
+                let pooled = crate::github::pooled_pr(app, &repo, number).await;
+                let m = &entry.material;
+                let pooled = pooled.as_ref();
+                let field = |k: &str| pooled.map_or(Value::Null, |p| p[k].clone());
+                slot.insert(json!({"pr":{"kind":"pullRequest","number":number,"url":m["url"],"state":m["state"],"draft":m["draft"],
+                    "headSha":sha,"title":field("title"),"author":field("author"),"headBranch":field("headBranch"),"baseBranch":field("baseBranch")},
+                    "assigned":false,"requested":false,"headSha":sha}))
+            }
+        };
+        row["linked"] = json!(true);
+        row["linkedSha"] = json!(sha);
+        row["checkedOut"] = json!(entry.checked_out);
+    }
     Ok(())
 }
 pub async fn scheduler(app: App) {
@@ -141,7 +305,19 @@ async fn tick(app: &App) -> Result<()> {
             Err(e) => errors.push(e),
             Ok(recipes) => {
                 for recipe in recipes {
-                    let fetched = crate::github::review_requests(app, &recipe.scope).await;
+                    let fetched = if recipe.scope.assigned || recipe.scope.review_requested {
+                        crate::github::review_requests(app, &recipe.scope).await
+                    } else {
+                        Ok(json!({}))
+                    };
+                    let fetched = match fetched {
+                        Ok(mut rows) if recipe.scope.pushed => {
+                            linked_heads(app, &def, &recipe.scope, &mut rows)
+                                .await
+                                .map(|()| rows)
+                        }
+                        other => other,
+                    };
                     let _communication = app.communication_lock.lock().await;
                     let _run = app.run_lock.lock().await;
                     if crate::service_restart::allow_start(app).is_err() {
@@ -247,7 +423,20 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
     if let Some(instructions) = descriptor["instructions"].as_str() {
         ctx["instructions"] = json!(instructions);
     }
-    let event = json!({"id":id,"kind":if payload["reviewRequested"]==true {"pr.review_requested"}else{"pr.assigned_to_me"},"data":{"pr":payload["pr"],"assigned":payload["assigned"],"reviewRequested":payload["reviewRequested"],"initial":payload["initial"],"subscription":payload["subscription"]}});
+    // Occurrences recorded before pushes existed carry no kind.
+    let kind = payload["kind"]
+        .as_str()
+        .unwrap_or(if payload["reviewRequested"] == true {
+            "pr.review_requested"
+        } else {
+            "pr.assigned_to_me"
+        });
+    let mut data = json!({"pr":payload["pr"],"assigned":payload["assigned"],"reviewRequested":payload["reviewRequested"],"initial":payload["initial"],"subscription":payload["subscription"]});
+    if kind == "pr.pushed" {
+        data["before"] = payload["before"].clone();
+        data["checkedOut"] = payload["checkedOut"].clone();
+    }
+    let event = json!({"id":id,"kind":kind,"data":data});
     let engine = app.scripts.engine();
     let script = recipe.script.clone();
     let (value, _) = tokio::task::spawn_blocking(move || engine.call(&script, &ctx, &event))
@@ -575,6 +764,10 @@ mod tests {
         );
     }
     fn configure(f: &crate::github_tracking::tests::Fixture) -> Definition {
+        configure_with(f, json!({}))
+    }
+    /// `extra` overrides fields of the generator form, e.g. `{"pushed":true}`.
+    fn configure_with(f: &crate::github_tracking::tests::Fixture, extra: Value) -> Definition {
         let mut def = definition();
         def.cwd = f.s.cwd().to_string_lossy().into_owned();
         f.app
@@ -586,7 +779,7 @@ mod tests {
             .push(serde_json::from_value(json!({"id":"p","name":"Reviews"})).unwrap());
         f.s.data.lock().unwrap().project_id = Some("p".into());
         crate::input_queue::initialize(&f.app).unwrap();
-        let recipe = recipe(&def);
+        let recipe = recipe_with(&def, &extra);
         def.script_hash = Some(recipe.script.hash.clone());
         f.app
             .store
@@ -603,7 +796,14 @@ mod tests {
         super::observe(&mut store, def, &recipe, value, at).unwrap();
     }
     fn recipe(def: &Definition) -> scripts::Resolved {
-        let form=serde_json::from_value(json!({"host":"github.com","repo":"team/repo","account":"fixture","settings":{"provider":def.provider,"cwd":def.cwd,"projectId":"p","hostId":"local","title":def.name},"steps":[{"kind":"agent","text":def.prompt}]})).unwrap();
+        recipe_with(def, &json!({}))
+    }
+    fn recipe_with(def: &Definition, extra: &Value) -> scripts::Resolved {
+        let mut form = json!({"host":"github.com","repo":"team/repo","account":"fixture","settings":{"provider":def.provider,"cwd":def.cwd,"projectId":"p","hostId":"local","title":def.name},"steps":[{"kind":"agent","text":def.prompt}]});
+        for (k, v) in extra.as_object().unwrap() {
+            form[k] = v.clone();
+        }
+        let form = serde_json::from_value(form).unwrap();
         let source = super::super::generator::generate(&form).unwrap();
         scripts::resolve_source(
             &agentworks_starlark::engine::Engine::new().unwrap(),
@@ -1329,5 +1529,131 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
             .unwrap();
         assert_eq!(page.as_array().unwrap().len(), 1);
         assert_eq!(page[0]["registrations"].as_array().unwrap().len(), 2);
+    }
+
+    /// One session's PR tracking baseline: PR `number` at `sha`, as tracking stores it.
+    fn track(
+        f: &crate::github_tracking::tests::Fixture,
+        number: u64,
+        sha: &str,
+        status: &str,
+        at: i64,
+        head_matches: bool,
+    ) {
+        let snapshot = json!({number.to_string():{"number":number,"url":format!("https://github.com/team/repo/pull/{number}"),"state":"OPEN","draft":false,"headSha":sha,"headMatches":head_matches}});
+        let mut store = f.app.store.lock().unwrap();
+        let tx = store.transaction().unwrap();
+        tx.tracking()
+            .save_baseline(&agentworks_database::tracking::BaselineWrite {
+                session: &f.s.id,
+                scope: Some(&json!(["github.com", "team", "repo", "fixture", "topic"]).to_string()),
+                snapshot: &snapshot.to_string(),
+                status,
+                observed_at: at,
+                next_poll: i64::MAX,
+                hooks: "",
+            })
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    /// What the scheduler observes for a push-only subscription in one tick.
+    async fn observe_pushes(f: &crate::github_tracking::tests::Fixture, def: &Definition, at: u64) {
+        let recipe = {
+            let store = f.app.store.lock().unwrap();
+            scripts::resolve(&store, &f.app.scripts.engine(), trigger(def).unwrap()).unwrap()
+        };
+        assert!(recipe.scope.pushed && !recipe.scope.assigned);
+        let mut rows = json!({});
+        linked_heads(&f.app, def, &recipe.scope, &mut rows)
+            .await
+            .unwrap();
+        super::observe(&mut f.app.store.lock().unwrap(), def, &recipe, &rows, at).unwrap();
+    }
+    #[tokio::test]
+    async fn pushes_to_a_linked_pr_queue_a_re_review_in_its_session() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let def = configure_with(
+            &f,
+            json!({"assigned":false,"reviewRequested":false,"pushed":true}),
+        );
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        f.app
+            .github
+            .seed_pool_pr("fixture", json!({"kind":"pullRequest","number":17,"title":"Fix it","author":"octocat","headSha":&b,"fetchedAt":1}))
+            .await;
+        let pending = || events(&f.app.store.lock().unwrap().test_connection());
+        // Linking the PR and repeated observations are a baseline, not a push.
+        track(&f, 17, &a, "ready", 1, false);
+        observe_pushes(&f, &def, 1).await;
+        observe_pushes(&f, &def, 2).await;
+        assert!(pending().is_empty());
+        // Tracking that cannot read GitHub keeps the last head; recovery is no push.
+        track(&f, 17, &a, "unavailable", 3, false);
+        observe_pushes(&f, &def, 3).await;
+        track(&f, 17, &a, "ready", 4, false);
+        observe_pushes(&f, &def, 4).await;
+        assert!(pending().is_empty());
+
+        track(&f, 17, &b, "ready", 5, false);
+        observe_pushes(&f, &def, 5).await;
+        let (id, payload) = pending().remove(0);
+        assert_eq!(payload["kind"], "pr.pushed");
+        assert_eq!(payload["before"], json!(a));
+        assert_eq!(payload["pr"]["headSha"], json!(b));
+        assert_eq!(payload["pr"]["author"], "octocat");
+        f.s.data.lock().unwrap().status = "idle".into();
+        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        let prompt = f.s.data.lock().unwrap().input_queue.items[0].text.clone();
+        assert!(prompt.starts_with("GitHub PR push: https://github.com/team/repo/pull/17"));
+        assert!(prompt.contains(&a) && prompt.contains(&b));
+
+        // A session whose checkout already has the new head pushed it: no prompt.
+        track(&f, 17, &c, "ready", 6, true);
+        observe_pushes(&f, &def, 6).await;
+        let (id, payload) = pending().remove(1);
+        assert_eq!(payload["checkedOut"], json!([f.s.id]));
+        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
+        let runs = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_runs(&def.id)
+            .unwrap();
+        assert!(runs.iter().any(|r| r["status"] == "skipped"));
+    }
+    #[tokio::test]
+    async fn pushes_to_the_watched_accounts_own_pr_are_skipped() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let def = configure_with(
+            &f,
+            json!({"assigned":false,"reviewRequested":false,"pushed":true}),
+        );
+        f.app
+            .github
+            .seed_pool_pr("fixture", json!({"kind":"pullRequest","number":17,"author":"Fixture","headSha":"b".repeat(40),"fetchedAt":1}))
+            .await;
+        track(&f, 17, &"a".repeat(40), "ready", 1, false);
+        observe_pushes(&f, &def, 1).await;
+        track(&f, 17, &"b".repeat(40), "ready", 2, false);
+        observe_pushes(&f, &def, 2).await;
+        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        f.s.data.lock().unwrap().status = "idle".into();
+        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        assert!(f.s.data.lock().unwrap().input_queue.items.is_empty());
+        let runs = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_runs(&def.id)
+            .unwrap();
+        assert_eq!(runs[0]["status"], "skipped");
+    }
+    #[test]
+    fn existing_subscriptions_keep_their_baseline_scope() {
+        let scope: GithubReview = serde_json::from_value(json!({"host":"github.com","owner":"team","repo":"repo","login":"fixture","assigned":true,"reviewRequested":true,"includeExisting":false})).unwrap();
+        assert!(!serde_json::to_string(&scope).unwrap().contains("pushed"));
     }
 }

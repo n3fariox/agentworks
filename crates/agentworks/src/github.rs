@@ -168,6 +168,23 @@ fn remember_prs(hub: &mut HubState, repo: &Repository, login: &str, snapshot: &V
         hub.prs.insert(key, (Instant::now(), pr.clone()));
     }
 }
+/// The most recently fetched pooled copy of one PR, under any account. Session
+/// tracking fills the pool with each PR it observes, so a PR whose tracked head
+/// just changed is normally present.
+pub(crate) async fn pooled_pr(app: &App, repo: &Repository, number: u64) -> Option<Value> {
+    let hub = app.github.state.lock().await;
+    let repo_key = repo.key();
+    hub.prs
+        .iter()
+        .filter(|(key, _)| {
+            serde_json::from_str::<Value>(key).is_ok_and(|parts| {
+                parts[0].as_str() == Some(&repo_key) && parts[2].as_u64() == Some(number)
+            })
+        })
+        .map(|(_, (_, pr))| pr)
+        .max_by_key(|pr| pr["fetchedAt"].as_u64().unwrap_or_default())
+        .cloned()
+}
 fn overlay_prs(hub: &HubState, repo: &Repository, login: &str, snapshot: &mut Value, ttl: u64) {
     if let Some(resources) = snapshot["resources"].as_array_mut() {
         for pr in resources.iter_mut().filter(|p| p["kind"] == "pullRequest") {
@@ -1319,6 +1336,19 @@ mod tests {
 
 #[cfg(test)]
 impl Hub {
+    pub(crate) async fn seed_pool_pr(&self, login: &str, pr: Value) {
+        let repo = Repository {
+            host: "github.com".into(),
+            owner: "team".into(),
+            name: "repo".into(),
+        };
+        remember_prs(
+            &mut *self.state.lock().await,
+            &repo,
+            login,
+            &json!({"resources":[pr]}),
+        );
+    }
     pub(crate) async fn seed_pr_snapshot(&self, branch: &str, snapshot: Value) {
         let key = json!(["github.com/team/repo", "fixture", branch, []]).to_string();
         self.state

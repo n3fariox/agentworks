@@ -19,7 +19,7 @@ Use **Import .star** for a handwritten file. Import validates its automation-onl
 The form uses the bundled `github_review.star` template as source generation code. That template is no longer installed as a global script in Settings. Generated or imported files contain the callback and concrete registration, such as:
 
 ```python
-load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "sessions_for_pr", "queue_input", "start_session", "pr_worktree", "review_prompt", "skip", "instruction_steps")
+load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "sessions_for_pr", "queue_input", "start_session", "pr_worktree", "review_prompt", "push_prompt", "skip", "instruction_steps")
 
 SETTINGS = {"provider": "goose", "cwd": "/projects/service", "projectId": "project-id", "hostId": "local", "title": "Review incoming PRs"}
 STEPS = ["Review correctness and tests; leave draft comments."]
@@ -27,6 +27,15 @@ STEPS = ["Review correctness and tests; leave draft comments."]
 def review_requested(ctx: WorkflowContext, event: Event) -> list[Action]:
     pr = event.data["pr"]
     matches = sessions_for_pr(ctx.sessions, pr, archived = False)
+    if event.kind == "pr.pushed":
+        author = (pr.get("author") or "").lower()
+        if not author or author == event.data["subscription"]["login"]:
+            return [skip("Push to the watched account's own PR, or its author is unknown")]
+        checked_out = event.data.get("checkedOut") or []
+        targets = [s for s in matches if s["id"] not in checked_out]
+        if len(targets) != 1:
+            return [skip("No single session to re-review this push")]
+        return [queue_input(targets[0], push_prompt(pr, event.data["before"], ctx.instructions))]
     if len(matches) > 1:
         return [skip("Multiple matching sessions")]
     prompt = review_prompt(pr, ctx.instructions)
@@ -39,7 +48,7 @@ agent.register_github_trigger(
     host = "ghe.example.com",
     repo = "team/service",
     account = "reviewer",
-    events = ["pr.assigned_to_me", "pr.review_requested"],
+    events = ["pr.assigned_to_me", "pr.review_requested", "pr.pushed"],
     settings = SETTINGS,
     instructions = instruction_steps(STEPS),
     steps = STEPS,
@@ -50,7 +59,7 @@ agent.register_github_trigger(
 
 ## Form → .star file
 
-In Automations choose **A PR needs my review**. Fill in host, `owner/repo`, token account, assignment/review-request event choices, initial-backlog choice, instructions and session settings. **Preview .star** generates a complete ordinary script, and Save stores that file as an automation script under a unique `automation_<id>.star` name. **Download .star** exports the exact source. No script-name field or JSON parameters are needed.
+In Automations choose **A PR needs my review**. Fill in host, `owner/repo`, token account, assignment/review-request/push event choices, initial-backlog choice, instructions and session settings. **Preview .star** generates a complete ordinary script, and Save stores that file as an automation script under a unique `automation_<id>.star` name. **Download .star** exports the exact source. No script-name field or JSON parameters are needed.
 
 The file contains literal subscription arguments, `SETTINGS`, ordered `STEPS`, the callback's routing policy, and the registration:
 
@@ -93,9 +102,16 @@ GitHub API requests and `gh` credential lookup stay on the main host. The accoun
 | `start_session(settings=..., workspace=..., prompt=..., key="start")` | Propose session creation through the normal validated creation path. `workspace` is optional. |
 | `pr_worktree(pr)` | Build workspace data pinned to the observed SHA. The host supplies a stable unique branch if absent. Origin identity and PR-head fetch use the existing worktree machinery. |
 | `review_prompt(pr, instructions)` | Build a review prompt containing the canonical PR URL and exact SHA, preserving local changes and reporting blockers without interactive questions. Optional helper, not a host-injected prompt. |
+| `push_prompt(pr, before, instructions)` | Build a re-review prompt for a push: the PR URL, previous and new head SHAs, and the same unattended-review rules as `review_prompt`. |
 | `skip(reason)` | Finish the occurrence as skipped, with a visible reason. Must be the only action. |
 
 Callbacks receive the existing typed `WorkflowContext` and `Event`. `event.kind` is a selected observed transition. `event.data` contains `pr`, `assigned`, `reviewRequested`, `initial`, and `subscription`. If both selected transitions happen together they coalesce into one occurrence (`event.kind` is `pr.review_requested`, with both flags true). `pr` includes host/owner/repo/number, normalized PR status, URL and head SHA.
+
+## Push events
+
+`pr.pushed` fires when the head SHA changes on an open PR in the subscription's repository that a non-archived session of the automation's project tracks, by explicit attachment or by its checkout's branch. It needs no extra GitHub request: the scheduler reads the sessions' own PR tracking baselines, so it detects pushes at the polling interval, and within seconds when an octobot stream is connected (a hint refreshes that PR and wakes the sessions showing it). The freshest `ready` baseline decides the head. A baseline that cannot currently read GitHub keeps the last observed head, so recovery is not mistaken for a push. Attaching a session, the first poll and a changed subscription only record a baseline; `include_existing` does not apply.
+
+`event.data` additionally contains `before`, the previously observed head, and `checkedOut`, the IDs of tracking sessions whose checkout is already at the new head (usually where the push came from). `pr.headSha` is the new head and `pr.author` the PR author's login, or `None` when the shared PR pool has no copy. When a review request or assignment fires in the same poll, only that occurrence is recorded. The bundled template skips pushes to PRs authored by the subscription account (or with an unknown author) and sessions in `checkedOut`, then queues `push_prompt` into the single remaining matching session; with none or several, it skips. A PR linked only through a session whose checkout belongs to another repository is not watched.
 
 `ctx.sessions` is a read-only input snapshot of known sessions associated with this event's PR in the bound project, including archived sessions. Associations come from explicit PR attachments and last-observed tracking snapshots, with the same freshness limitations as the GitHub panel's session chooser. Deleted sessions are absent. Effect targets are rechecked against live project/archive state before dispatch. The lookup primitive does not perform synchronous database or network I/O in the interpreter.
 

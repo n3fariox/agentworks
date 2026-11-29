@@ -259,7 +259,7 @@ export function createWorkspace(hooks){
   const triggerOf=def=>def?.workflow?.trigger||{kind:'manual'};
   const localZone=()=>{try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';}catch{return 'UTC';}};
   function describeTrigger(trigger,registrations=[]){
-    if(trigger.kind==='script')return registrations.length?registrations.map(r=>`${r.host}/${r.repo} · ${r.events.map(event=>event==='pr.review_requested'?'review requested':'assigned to me').join(' or ')}`).join('; '):trigger.script;
+    if(trigger.kind==='script')return registrations.length?registrations.map(r=>`${r.host}/${r.repo} · ${r.events.map(event=>event==='pr.review_requested'?'review requested':event==='pr.pushed'?'pushed':'assigned to me').join(' or ')}`).join('; '):trigger.script;
     if(trigger.kind==='once')return `Once on ${trigger.at.replace('T',' at ')} (${trigger.timeZone})${trigger.afterRun==='delete'?', then delete it':''}`;
     if(trigger.kind!=='schedule')return 'I click Run now';
     const days=trigger.days.length===7?'Every day':trigger.days.join()==='1,2,3,4,5'?'Weekdays':trigger.days.map(d=>DAYS[d-1]).join(', ');
@@ -269,7 +269,7 @@ export function createWorkspace(hooks){
   function scheduleFields(trigger){
     const scheduled=trigger.kind==='schedule',once=trigger.kind==='once',timed=scheduled||once;$('automation-trigger').value=trigger.kind;
     if(trigger.kind==='script')$('automation-trigger').value='githubReview';
-    $('automation-review-host').value='github.com';$('automation-review-repo').value='';$('automation-review-account').value='';$('automation-review-assigned').checked=$('automation-review-requested').checked=true;$('automation-review-existing').checked=false;
+    $('automation-review-host').value='github.com';$('automation-review-repo').value='';$('automation-review-account').value='';$('automation-review-assigned').checked=$('automation-review-requested').checked=true;$('automation-review-pushed').checked=$('automation-review-existing').checked=false;
     const tomorrow=new Date(Date.now()+86400000),pad=n=>String(n).padStart(2,'0');
     $('automation-date').value=once?trigger.at.slice(0,10):`${tomorrow.getFullYear()}-${pad(tomorrow.getMonth()+1)}-${pad(tomorrow.getDate())}`;$('automation-after-run').value=once?trigger.afterRun||'complete':'complete';
     $('automation-at').value=scheduled?trigger.at:once?trigger.at.slice(11):'09:00';$('automation-time-zone').value=timed?trigger.timeZone:localZone();$('automation-missed').value=timed?trigger.missed||'skip':'skip';triggerKindChanged();
@@ -290,13 +290,13 @@ export function createWorkspace(hooks){
     box.append(when,then,list);return box;
   }
   let scriptCustomized=false,scriptFilename=null,scriptLoading=false,scriptEditorToken=0,scriptSettings=null,scriptFormName='',importFilename=null;
-  function reviewForm(){return {host:$('automation-review-host').value.trim(),repo:$('automation-review-repo').value.trim(),account:$('automation-review-account').value.trim(),assigned:$('automation-review-assigned').checked,reviewRequested:$('automation-review-requested').checked,includeExisting:$('automation-review-existing').checked,settings:{...(scriptSettings||{}),provider:$('automation-provider').value,model:$('automation-model').value||null,modelProvider:automationProfile()||null,projectId:$('automation-project').value,hostId:$('automation-host').value,cwd:$('automation-directory').value,title:scriptSettings&&$('automation-name').value===scriptFormName?scriptSettings.title:$('automation-name').value},steps:steps.map(text=>({kind:'agent',text}))};}
+  function reviewForm(){return {host:$('automation-review-host').value.trim(),repo:$('automation-review-repo').value.trim(),account:$('automation-review-account').value.trim(),assigned:$('automation-review-assigned').checked,reviewRequested:$('automation-review-requested').checked,pushed:$('automation-review-pushed').checked,includeExisting:$('automation-review-existing').checked,settings:{...(scriptSettings||{}),provider:$('automation-provider').value,model:$('automation-model').value||null,modelProvider:automationProfile()||null,projectId:$('automation-project').value,hostId:$('automation-host').value,cwd:$('automation-directory').value,title:scriptSettings&&$('automation-name').value===scriptFormName?scriptSettings.title:$('automation-name').value},steps:steps.map(text=>({kind:'agent',text}))};}
   function scriptNote(){ $('automation-source-name').textContent=scriptFilename||'A new automation .star file will be created on save.';$('automation-source-note').textContent=scriptCustomized?'Custom script: saved as written. Form changes will not replace it.':'Generated from this form. Saving regenerates this preview from the current values.';$('automation-regenerate-script').hidden=!scriptCustomized; }
   async function generateScript(){const form=JSON.stringify(reviewForm()),token=scriptEditorToken,before=$('automation-source-code').value;const result=await api('/api/automations/preview-script',{method:'POST',body:form});if(token!==scriptEditorToken||form!==JSON.stringify(reviewForm())||before!==$('automation-source-code').value)throw new Error('The form or script changed while generating; preview again.');$('automation-source-code').value=result.source;scriptCustomized=false;scriptNote();return result.source;}
   function applyScriptFile(result,def,showSource){
     scriptFilename=result.name;scriptCustomized=!result.generated;$('automation-source-code').value=result.source;
     if(result.form){const form=result.form,settings=form.settings;scriptSettings=settings;scriptFormName=$('automation-name').value;
-      $('automation-review-host').value=form.host;$('automation-review-repo').value=form.repo;$('automation-review-account').value=form.account;$('automation-review-assigned').checked=form.assigned;$('automation-review-requested').checked=form.reviewRequested;$('automation-review-existing').checked=form.includeExisting;
+      $('automation-review-host').value=form.host;$('automation-review-repo').value=form.repo;$('automation-review-account').value=form.account;$('automation-review-assigned').checked=form.assigned;$('automation-review-requested').checked=form.reviewRequested;$('automation-review-pushed').checked=!!form.pushed;$('automation-review-existing').checked=form.includeExisting;
       steps=form.steps.map(step=>step.text);renderSteps();automationOptions(settings.provider);automationHosts(settings.hostId);$('automation-project').value=settings.projectId;$('automation-directory').value=settings.cwd;$('automation-model').value=settings.model||'';automationProfiles(settings.modelProvider||'');
     }
     scriptNote();$('automation-source-panel').hidden=!(showSource||scriptCustomized);

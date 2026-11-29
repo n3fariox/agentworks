@@ -155,14 +155,14 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
             "invalid trigger name"
         );
+        let mut seen = std::collections::HashSet::new();
         anyhow::ensure!(
             !events.items.is_empty()
-                && events.items.len() <= 2
-                && events
-                    .items
-                    .iter()
-                    .all(|s| matches!(s.as_str(), "pr.assigned_to_me" | "pr.review_requested")),
-            "events must select pr.assigned_to_me and/or pr.review_requested"
+                && events.items.iter().all(|s| {
+                    seen.insert(s.as_str())
+                        && matches!(s.as_str(), "pr.assigned_to_me" | "pr.review_requested" | "pr.pushed")
+                }),
+            "events must select one or more of pr.assigned_to_me, pr.review_requested and pr.pushed"
         );
         anyhow::ensure!(
             [host, repo, account].iter().all(|s| !s.is_empty() && s.len() <= 256),

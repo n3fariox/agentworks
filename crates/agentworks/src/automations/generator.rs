@@ -16,6 +16,8 @@ pub struct Form {
     #[serde(default = "enabled")]
     review_requested: bool,
     #[serde(default)]
+    pushed: bool,
+    #[serde(default)]
     include_existing: bool,
     settings: Settings,
     steps: Vec<Step>,
@@ -63,6 +65,7 @@ pub(super) fn generate(form: &Form) -> Result<String, String> {
         login: form.account.clone(),
         assigned: form.assigned,
         review_requested: form.review_requested,
+        pushed: form.pushed,
         include_existing: form.include_existing,
     };
     scope.validate().map_err(str::to_owned)?;
@@ -82,6 +85,7 @@ pub(super) fn generate(form: &Form) -> Result<String, String> {
     let events: Vec<_> = [
         (form.assigned, "pr.assigned_to_me"),
         (form.review_requested, "pr.review_requested"),
+        (form.pushed, "pr.pushed"),
     ]
     .into_iter()
     .filter_map(|(selected, event)| selected.then_some(event))
@@ -177,10 +181,10 @@ pub(super) fn steps(d: &Value) -> Vec<Step> {
 }
 fn from_descriptor(d: &Value) -> Result<Form, (StatusCode, String)> {
     let steps = steps(d);
-    serde_json::from_value(json!({"host":d["host"],"repo":d["repo"],"account":d["account"],"assigned":d["events"].as_array().is_some_and(|e|e.contains(&json!("pr.assigned_to_me"))),"reviewRequested":d["events"].as_array().is_some_and(|e|e.contains(&json!("pr.review_requested"))),"includeExisting":d["includeExisting"],"settings":d["settings"],"steps":steps})).map_err(|e|fail(StatusCode::BAD_REQUEST,format!("Invalid script configuration: {e}")))
+    serde_json::from_value(json!({"host":d["host"],"repo":d["repo"],"account":d["account"],"assigned":d["events"].as_array().is_some_and(|e|e.contains(&json!("pr.assigned_to_me"))),"reviewRequested":d["events"].as_array().is_some_and(|e|e.contains(&json!("pr.review_requested"))),"pushed":d["events"].as_array().is_some_and(|e|e.contains(&json!("pr.pushed"))),"includeExisting":d["includeExisting"],"settings":d["settings"],"steps":steps})).map_err(|e|fail(StatusCode::BAD_REQUEST,format!("Invalid script configuration: {e}")))
 }
 fn form_view(form: &Form) -> Value {
-    json!({"host":form.host,"repo":form.repo,"account":form.account,"assigned":form.assigned,"reviewRequested":form.review_requested,"includeExisting":form.include_existing,"settings":form.settings,"steps":form.steps})
+    json!({"host":form.host,"repo":form.repo,"account":form.account,"assigned":form.assigned,"reviewRequested":form.review_requested,"pushed":form.pushed,"includeExisting":form.include_existing,"settings":form.settings,"steps":form.steps})
 }
 
 pub(super) fn apply(

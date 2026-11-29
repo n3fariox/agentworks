@@ -99,6 +99,7 @@ pub(super) fn resolve_source(
         login: field("account")?,
         assigned: events.contains(&json!("pr.assigned_to_me")),
         review_requested: events.contains(&json!("pr.review_requested")),
+        pushed: events.contains(&json!("pr.pushed")),
         include_existing: descriptor["includeExisting"] == true,
     };
     scope.validate().map_err(str::to_owned)?;

@@ -216,6 +216,7 @@ mod tests {
                 login: "fixture".into(),
                 assigned: true,
                 review_requested: true,
+                pushed: false,
                 include_existing: false,
             };
             mode.store(0, Ordering::SeqCst);
