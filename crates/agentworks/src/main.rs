@@ -29,6 +29,7 @@ mod lifecycle;
 mod limit_resume;
 mod login_env;
 mod mcp;
+mod model_catalog;
 mod model_providers;
 #[cfg(feature = "model-viewer")]
 mod model_viewer;
@@ -643,7 +644,17 @@ impl Session {
         self.emit("commands", commands);
     }
     fn set_models(&self, models: Value) {
-        self.data.lock().unwrap().models = models.clone();
+        let model_provider = {
+            let mut data = self.data.lock().unwrap();
+            data.models = models.clone();
+            data.model_provider.clone()
+        };
+        model_catalog::record(
+            &self.host_id,
+            &self.provider,
+            model_provider.as_deref(),
+            &models,
+        );
         self.emit("models", models);
     }
     fn set_permission_modes(&self, modes: Value) {
@@ -846,6 +857,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         &restored.iter().map(|(m, _)| m.id.clone()).collect(),
     );
     attachments::init(attachment_root);
+    model_catalog::init(db_path.with_extension("models.json"));
     // Kept beside the database but outside recovery snapshots, which copy only named files.
     secrets::init(
         std::env::var_os("AGENTWORKS_SECRETS_KEY_PATH")
@@ -1146,6 +1158,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     include_str!("../../../web/image-viewer.js"),
+                )
+            }),
+        )
+        .route(
+            "/model-catalog.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/model-catalog.js"),
                 )
             }),
         )
@@ -1537,7 +1558,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/sessions/{id}/timeouts",
             axum::routing::put(save_session_timeouts),
         )
-        .route("/api/models", post(discover_models))
+        .route("/api/models", get(cached_models).post(discover_models))
         .route(
             "/api/model-providers",
             get(model_providers::list).post(model_providers::update),
@@ -2423,6 +2444,7 @@ async fn discover_models(State(app): State<App>, Json(req): Json<ModelDiscovery>
             model_providers::endpoint_models(id, remote.unwrap_or("local"), link.as_deref())
                 .await
                 .map_err(|error| fail(StatusCode::BAD_GATEWAY, error))?;
+        model_catalog::record(remote.unwrap_or("local"), &req.provider, Some(id), &models);
         return Ok(Json(models));
     }
     let models = session_runtime::discover_on(
@@ -2444,7 +2466,17 @@ async fn discover_models(State(app): State<App>, Json(req): Json<ModelDiscovery>
             ),
         )
     })?;
+    model_catalog::record(
+        remote.unwrap_or("local"),
+        &req.provider,
+        req.model_provider.as_deref(),
+        &models,
+    );
     Ok(Json(models))
+}
+/// Last known model list per host, harness and model provider; never starts a harness.
+async fn cached_models() -> Json<Value> {
+    Json(json!({"entries": model_catalog::entries()}))
 }
 #[derive(Deserialize)]
 struct ExternalList {

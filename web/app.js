@@ -62,6 +62,7 @@ import {setupTaskMentions} from './task-mentions.js';
 import {setupTasks} from './tasks.js';
 import {setupAttachments} from './attachments.js';
 import {setupModelProviders} from './model-providers.js';
+import {setupModelCatalog} from './model-catalog.js';
 import {setupDirectoryPicker,setupProjectDirectory,directoryRow} from './directory-picker.js';
 import {setupAdditionalDirectories} from './additional-directories.js';
 import {setupCreateSections} from './create-sections.js';
@@ -147,6 +148,7 @@ const nodes=new Map();
 let pendingCreate=readStorage(sessionStorage,'agentworks-pending-create',null);
 // L-08: set only while the new-session dialog is pre-filled from an existing session.
 let forkSource=null,forkGeneration=0,modelPicked=false,roleLibrary=[],slotIntent=false,pendingRole=null;
+const modelCatalog=setupModelCatalog(api);
 const worktrees=setupWorktreeControls({$,api,onChange:()=>{if(config)providerNote();}});
 const createSections=setupCreateSections({$,storage:localStorage});
 // A place counts as used when it has a saved or remembered directory or a session.
@@ -296,6 +298,7 @@ function openCreate(context={}) {
   // position; the base revision is filled in from Git once the policy has loaded.
   worktrees.projectChanged(context.workspaceMode);
   $('create-dialog').showModal();
+  modelCatalog.refresh().then(()=>{if(generation===forkGeneration&&!modelPicked&&$('create-dialog').open)resetCreateModels();});
   // Typing a name and pressing Enter creates a session with the defaults.
   $('session-title').focus();
   return generation;
@@ -417,8 +420,14 @@ function resetCreateModels(){
   const carried=forkSource?.model&&forkSource.provider===$('provider').value&&(forkSource.modelProvider||null)===modelProviders.selection()?forkSource.model:null;
   const defaultId=carried||modelProviders.defaultModel()||config.defaultModels?.[$('provider').value];
   const option=el('option','',carried?`From “${forkSource.title}” · ${carried}`:defaultId?`Saved default · ${defaultId}`:'Harness default');option.value=defaultId||'';select.append(option);
-  const remote=createHost();$('load-models').disabled=false;
-  $('model-note').textContent=remote?`Load available models from ${remote.name} without sending a prompt.`:'Load available models from the agent without sending a prompt.';
+  const remote=createHost(),hostId=$('create-host').value||'local';$('load-models').disabled=false;
+  // The last known list is offered at once; Load models asks the harness again.
+  const cached=modelCatalog.lookup($('provider').value,{hostId,modelProvider:modelProviders.selection()});
+  for(const model of cached?.options||[]){if(model.value===defaultId)continue;const item=el('option','',`${model.name||model.value} · ${model.value}`);item.value=model.value;select.append(item);}
+  const where=remote?` from ${remote.name}`:'';
+  $('model-note').textContent=cached?.options.length
+    ?`${cached.exact?'Models':`Models from ${hosts.find(h=>h.id===cached.hostId)?.name||'another host'}`} listed ${modelCatalog.age(cached.updatedAt)}. Load models to refresh${where}.`
+    :`Load available models${where||' from the agent'} without sending a prompt.`;
   createChanged();
 }
 async function loadCreateModels(){
@@ -426,7 +435,7 @@ async function loadCreateModels(){
   modelPicked=true;
   $('load-models').disabled=true;$('model-note').textContent='Asking the harness for models…';
   try{
-    const result=await api('/api/models',{method:'POST',body:JSON.stringify({provider,cwd,modelProvider:modelProviders.selection(),...(hostId!=='local'?{hostId}:{})})});
+    const result=await modelCatalog.discover({provider,cwd,modelProvider:modelProviders.selection(),...(hostId!=='local'?{hostId}:{})});
     if(gen!==discoveryGeneration)return;
     const select=$('create-model'),previous=select.value;select.replaceChildren();
     const def=el('option','','Harness default');def.value='';select.append(def);
@@ -1875,6 +1884,17 @@ const gitSettings=setupGitSettings({$,api,picker:directoryPicker,getHosts:()=>ho
 $('project-git-settings').onclick=async()=>{const cwd=$('project-directory').value.trim(),host=$('project-directory-host').value||'local';await openSettings();selectSettingsCategory('git');await gitSettings.repository(cwd,host);};
 $('add-root').onclick=()=>addRoot().focus();
 let routingModelProfiles=[];
+// Model pickers in settings that re-render from the model cache.
+const knownModelViews=[];
+// One shared datalist per harness/profile pair, so rows don't each carry a copy.
+const routingDatalists=new Map();
+function routingDatalist(provider,modelProvider){
+  const key=provider+'\u0000'+(modelProvider||'');
+  let list=routingDatalists.get(key);
+  if(!list){list=el('datalist');list.id='routing-models-'+routingDatalists.size;routingDatalists.set(key,list);$('routing-model-lists').append(list);}
+  modelCatalog.fillDatalist(list,modelCatalog.lookup(provider,{modelProvider})?.options);
+  return list;
+}
 function updateRoutingDecisionVisibility(){
   $('routing-decision-settings').hidden=$('routing-approach').value!=='decision_model';
   $('routing-decision-url-field').hidden=!!$('routing-decision-provider').value;
@@ -1895,35 +1915,62 @@ function inferRoutingTier(provider,model){
   if(provider==='claude-rust'||provider==='claude'||provider==='codex-rust'||provider==='codex'||provider==='antigravity')return 'balanced';
   return '';
 }
+// Harnesses switched off under Harnesses, including unsaved switches while settings are open.
+function hiddenHarnesses(){
+  const switches=[...$('default-model-fields').querySelectorAll('[data-visible]')];
+  return new Set(switches.length?switches.filter(s=>s.getAttribute('aria-checked')!=='true').map(s=>s.dataset.visible):config.providers.filter(p=>p.hidden).map(p=>p.id));
+}
+// Hidden harnesses are never routed to, so they are not offered; a row that already
+// names one keeps it, marked, rather than silently changing the saved candidate.
+function fillRoutingProviders(select,selected){
+  const hidden=hiddenHarnesses();
+  select.replaceChildren();
+  for(const p of config.providers){
+    if(hidden.has(p.id)&&p.id!==selected)continue;
+    select.append(new Option(hidden.has(p.id)?`${p.name} · hidden, skipped`:p.name,p.id));
+  }
+  select.value=selected&&[...select.options].some(o=>o.value===selected)?selected:(select.options[0]?.value||'');
+}
+function syncRoutingProviders(){
+  for(const select of $('routing-candidates').querySelectorAll('.routing-provider')){
+    const before=select.value;fillRoutingProviders(select,before);
+    if(select.value!==before)select.dispatchEvent(new Event('change'));
+  }
+}
 function addRoutingCandidateRow(candidate={}){
   const row=el('div','routing-candidate-row');
-  const provider=el('select');
-  for(const p of config.providers){const o=el('option','',p.name);o.value=p.id;provider.append(o);}
-  provider.value=candidate.provider&&config.providers.some(p=>p.id===candidate.provider)?candidate.provider:(config.providers[0]?.id||'demo');
-  const mp=el('select');mp.append(new Option('Host env',''));
+  const provider=el('select');provider.className='routing-provider';provider.setAttribute('aria-label','Agent');
+  fillRoutingProviders(provider,candidate.provider&&config.providers.some(p=>p.id===candidate.provider)?candidate.provider:null);
+  const mp=el('select');mp.className='routing-model-provider';mp.setAttribute('aria-label','Model provider');mp.append(new Option('Host env',''));
   for(const profile of routingModelProfiles)mp.append(new Option(profile.name,profile.id));
   mp.value=candidate.modelProvider||'';
-  const model=el('input');model.placeholder='Default model';model.maxLength=256;model.value=candidate.model||'';
-  const tier=el('select');tier.setAttribute('aria-label','Model tier');
+  const model=el('input');model.className='routing-model';model.placeholder='Default model';model.maxLength=256;model.value=candidate.model||'';model.setAttribute('aria-label','Model');model.autocomplete='off';model.spellcheck=false;
+  const tier=el('select');tier.className='routing-tier';tier.setAttribute('aria-label','Model tier');
   const autoTier=new Option('Auto','');
   tier.append(autoTier,new Option('Fast (low cost)','fast'),new Option('Balanced','balanced'),new Option('Deep (high cost)','deep'));
   tier.value=candidate.tier||'';
-  const notes=el('input');notes.placeholder='Optional routing hint (e.g. fast edits)';notes.maxLength=500;notes.value=candidate.notes||'';
-  const enabledLabel=el('label','workspace-check');const enabled=el('input');enabled.type='checkbox';enabled.checked=candidate.enabled!==false;enabledLabel.append(enabled,document.createTextNode('Enabled'));
-  const remove=el('button','text-button','Remove');remove.type='button';remove.onclick=()=>row.remove();
+  const notes=el('input');notes.className='routing-notes';notes.placeholder='Optional routing hint (e.g. fast edits)';notes.maxLength=500;notes.value=candidate.notes||'';notes.setAttribute('aria-label','Routing hint');
+  const enabledLabel=el('label','workspace-check routing-enabled');const enabled=el('input');enabled.type='checkbox';enabled.checked=candidate.enabled!==false;enabledLabel.append(enabled,document.createTextNode('Enabled'));
+  const remove=el('button','text-button routing-remove','Remove');remove.type='button';remove.onclick=()=>row.remove();
   const syncRow=()=>{
-    mp.hidden=provider.value!=='goose';
+    const goose=provider.value==='goose';
+    mp.hidden=!goose;row.classList.toggle('has-model-provider',goose);
+    const profile=goose&&mp.value||null;
+    model.setAttribute('list',routingDatalist(provider.value,profile).id);
+    const unknown=modelCatalog.unknownModel(model.value.trim(),provider.value,{modelProvider:profile});
+    model.classList.toggle('is-unknown',unknown);
+    model.title=unknown?'Not in the models this harness last listed. Load models under Harnesses to refresh.':'';
     const inferred=inferRoutingTier(provider.value,model.value);
     autoTier.textContent=inferred?`Auto (${inferred})`:'Auto';
   };
-  provider.onchange=syncRow;model.oninput=syncRow;syncRow();
+  provider.onchange=syncRow;mp.onchange=syncRow;model.oninput=syncRow;syncRow();knownModelViews.push(syncRow);
   row.append(provider,mp,model,tier,notes,enabledLabel,remove);
   $('routing-candidates').append(row);
 }
 $('add-routing-candidate').onclick=()=>addRoutingCandidateRow();
 function readRoutingSettings(){
   const candidates=[...$('routing-candidates').querySelectorAll('.routing-candidate-row')].map(row=>{
-    const [provider,mp,model,tier,notes]=row.querySelectorAll('select,input');
+    const [provider,mp,model,tier,notes]=['.routing-provider','.routing-model-provider','.routing-model','.routing-tier','.routing-notes'].map(c=>row.querySelector(c));
     const enabled=row.querySelector('input[type="checkbox"]').checked;
     return {
       provider:provider.value,
@@ -1987,8 +2034,11 @@ async function openSettings(){
     $('routing-decision-model').value=sr.decisionModel?.model||'';
     $('routing-decision-timeout').value=sr.decisionModel?.timeoutMs||5000;
     $('routing-decision-instructions').value=sr.decisionModel?.instructions||'';
-    $('routing-candidates').replaceChildren();
+    $('routing-candidates').replaceChildren();$('routing-model-lists').replaceChildren();routingDatalists.clear();knownModelViews.length=0;
     for(const c of sr.candidates||[])addRoutingCandidateRow(c);
+    // Rows and default-model fields render at once; their suggestions fill in
+    // when the cached lists arrive.
+    modelCatalog.refresh().then(()=>{for(const view of knownModelViews)view();});
     updateRoutingDecisionVisibility();
     const fields=$('default-model-fields');fields.replaceChildren();
     const hidden=new Set(settings.hiddenProviders||[]);
@@ -2000,23 +2050,33 @@ async function openSettings(){
       power.setAttribute('aria-label',`Show ${provider.name} in the new session picker`);power.append(el('span','harness-power-knob','⏻'));
       const body=el('div','harness-body');
       const setShown=on=>{power.setAttribute('aria-checked',String(on));section.classList.toggle('is-off',!on);body.hidden=!on;state.textContent=on?'':'Hidden from new sessions';};
-      power.onclick=()=>setShown(power.getAttribute('aria-checked')!=='true');
+      power.onclick=()=>{setShown(power.getAttribute('aria-checked')!=='true');syncRoutingProviders();};
       heading.append(title,state,power);section.append(heading,body);setShown(!hidden.has(provider.id));
       if(provider.id!=='demo'){
         const id='default-model-'+provider.id,label=el('label','','Default model');label.htmlFor=id;
         const input=el('input');input.id=id;input.dataset.provider=provider.id;input.value=settings.defaultModels[provider.id]||'';input.placeholder='Harness default';input.maxLength=256;
         const list=el('datalist');list.id=id+'-options';input.setAttribute('list',list.id);
+        const note=el('div','field-note');note.id=id+'-note';input.setAttribute('aria-describedby',note.id);
+        const showKnown=()=>{
+          const known=modelCatalog.lookup(provider.id);
+          modelCatalog.fillDatalist(list,known?.options);
+          note.textContent=modelCatalog.unknownModel(input.value.trim(),provider.id)
+            ?`“${input.value.trim()}” is not in the ${known.options.length} models this harness listed ${modelCatalog.age(known.updatedAt)}.`
+            :known?.options.length?`${known.options.length} models listed ${modelCatalog.age(known.updatedAt)}.`:'Load models to choose from the models this harness lists.';
+          note.classList.toggle('warning-text',modelCatalog.unknownModel(input.value.trim(),provider.id));
+        };
+        input.addEventListener('input',showKnown);knownModelViews.push(showKnown);showKnown();
         const load=el('button','text-button','Load models');load.type='button';
         load.onclick=async()=>{
           load.disabled=true;load.textContent='Loading…';$('settings-error').textContent='';
           try{
             const cwd=rootValues().find(Boolean)||config.roots[0];
-            const result=await api('/api/models',{method:'POST',body:JSON.stringify({provider:provider.id,cwd})});
-            list.replaceChildren();for(const model of result.options||[]){const option=el('option');option.value=model.value;option.label=model.name||model.value;list.append(option);}
+            const result=await modelCatalog.discover({provider:provider.id,cwd});
             if(!result.options?.length)$('settings-error').textContent='This harness did not advertise selectable models.';
+            for(const view of knownModelViews)view();
           }catch(e){$('settings-error').textContent=e.message;}finally{load.disabled=false;load.textContent='Load models';}
         };
-        const row=el('div','model-field');row.append(input,load);body.append(label,row,list);
+        const row=el('div','model-field');row.append(input,load);body.append(label,row,note,list);
       }
       if(provider.id==='codex-rust'){
         const modeLabel=el('label','','Default sandbox / permission mode');modeLabel.htmlFor='codex-default-permission-mode';
@@ -2050,6 +2110,7 @@ async function openSettings(){
       }
       fields.append(section);
     }
+    syncRoutingProviders();
     await timeoutsReady;
     $('settings-dialog').showModal();
     $('settings-dialog').querySelector('.settings-content').scrollTop=0;
@@ -2077,7 +2138,7 @@ parserScripts=setupParserScripts({$,api,el});
 secretsLock=setupSecretsLock({$,api,toast,onChange:()=>{if($('settings-dialog').open)secrets.refresh();}});
 secrets=setupSecrets({$,api,el,toast,lock:secretsLock});
 $('settings-dialog').addEventListener('close',()=>secrets.close());
-workspace=createWorkspace({api,toast,labels,uuid,imageViewer,
+workspace=createWorkspace({api,toast,labels,uuid,imageViewer,modelCatalog,
   viewChanged(view){
     if(view==='host-terminal'){
       terminalHost=hosts.find(host=>host.id===(terminalHost?.id||localStorage.getItem('agentworks-terminal-host')));

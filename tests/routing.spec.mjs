@@ -92,3 +92,65 @@ test('global and project session router settings drive new session dialog',async
 
   expect(errors).toEqual([]);
 });
+
+test('router candidates fit a phone and suggest the cached model list',async({page})=>{
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  // Discovery fills the per-harness cache that every model picker reads.
+  const discovered=await api('/api/models',{provider:'demo',cwd:fixture});
+  const ids=discovered.options.map(o=>o.value);
+  expect(ids).toContain('demo/quick');
+  const cached=(await api('/api/models')).entries.find(e=>e.provider==='demo'&&e.hostId==='local');
+  expect(cached.options.map(o=>o.value)).toEqual(ids);
+
+  await page.setViewportSize({width:390,height:844});
+  await page.goto('/');
+  await page.locator('#nav-settings').click();
+  await page.locator('#settings-tab-routing').click();
+  await page.locator('#add-routing-candidate').click();
+  const row=page.locator('.routing-candidate-row').last();
+  await row.locator('.routing-provider').selectOption('demo');
+  const model=row.locator('.routing-model');
+  const list=await model.getAttribute('list');
+  await expect(page.locator(`#${list} option`)).toHaveCount(ids.length);
+  await model.fill('demo/typo');
+  await expect(model).toHaveClass(/is-unknown/);
+  await model.fill('demo/quick');
+  await expect(model).not.toHaveClass(/is-unknown/);
+  // Every control stays inside the settings pane at phone width.
+  const pane=await page.locator('#settings-panel-routing').boundingBox();
+  for(const control of await row.locator('select:visible,input:visible,button:visible').all()){
+    const box=await control.boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(pane.x-1);
+    expect(box.x+box.width).toBeLessThanOrEqual(pane.x+pane.width+1);
+  }
+  expect(await page.locator('#settings-panel-routing').evaluate(e=>e.scrollWidth<=e.clientWidth)).toBe(true);
+  await page.locator('#dismiss-settings').click();
+
+  // The new-session picker offers the cached list without loading models.
+  await page.setViewportSize({width:1280,height:900});
+  await page.locator('#welcome-new').click();
+  await page.locator('#provider').selectOption('demo');
+  await expect(page.locator('#create-model option[value="demo/quick"]')).toHaveCount(1);
+  await expect(page.locator('#model-note')).toContainText('Load models to refresh');
+  await page.locator('#dismiss-create').click();
+  expect(errors).toEqual([]);
+});
+
+test('router candidates offer only harnesses shown in new sessions',async({page})=>{
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.goto('/');
+  await page.locator('#nav-settings').click();
+  await page.locator('#settings-tab-models').click();
+  await page.locator('[data-visible="demo"]').click();
+  await page.locator('#settings-tab-routing').click();
+  await page.locator('#add-routing-candidate').click();
+  const added=page.locator('.routing-candidate-row').last().locator('.routing-provider');
+  await expect(added.locator('option[value="demo"]')).toHaveCount(0);
+  // Switching it back on offers it again without reopening settings.
+  await page.locator('#settings-tab-models').click();
+  await page.locator('[data-visible="demo"]').click();
+  await page.locator('#settings-tab-routing').click();
+  await expect(added.locator('option[value="demo"]')).toHaveCount(1);
+  await page.locator('#dismiss-settings').click();
+  expect(errors).toEqual([]);
+});

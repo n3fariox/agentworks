@@ -210,13 +210,18 @@ export function createWorkspace(hooks){
   function automationHostChanged(){
     editorGeneration++;const id=$('automation-host').value,active=hooks.getActive();
     $('automation-directory').value=active?.hostId===id?active.cwd:id==='local'?directory():(catalog.hosts.find(h=>h.id===id)?.roots?.[0]||'');
-    $('automation-model').value='';$('automation-models').replaceChildren();automationProfiles($('automation-model-provider').value,false);
+    $('automation-model').value='';cachedAutomationModels();automationProfiles($('automation-model-provider').value,false);
   }
   // Goose provider profiles enabled on the chosen host. A saved profile that is gone or not enabled
   // there stays selected and marked, so saving reports it instead of silently using the host environment.
   let profileGeneration=0,automationProfileList=[];
   const automationProfile=()=>$('automation-provider').value==='goose'?$('automation-model-provider').value||null:null;
-  function automationProfileChanged(){const p=automationProfileList.find(p=>p.id===automationProfile());$('automation-model').placeholder=p?'Profile default · '+p.defaultModel:'Host default';}
+  function automationProfileChanged(){const p=automationProfileList.find(p=>p.id===automationProfile());$('automation-model').placeholder=p?'Profile default · '+p.defaultModel:'Host default';cachedAutomationModels();}
+  // Last known list for this harness; Load models asks the harness again.
+  function cachedAutomationModels(){
+    const known=hooks.modelCatalog.lookup($('automation-provider').value,{hostId:$('automation-host').value||'local',modelProvider:automationProfile()});
+    hooks.modelCatalog.fillDatalist($('automation-models'),known?.options);
+  }
   async function automationProfiles(selected,keepMissing=true){
     const gen=++profileGeneration,goose=$('automation-provider').value==='goose',select=$('automation-model-provider'),note=$('automation-model-provider-note');
     $('automation-model-provider-field').hidden=!goose;automationProfileList=[];
@@ -315,7 +320,7 @@ export function createWorkspace(hooks){
     editorGeneration++;const generation=++scriptEditorToken;scriptLoading=false;scriptCustomized=false;scriptSettings=null;scriptFormName='';importFilename=null;scriptFilename=null;$('automation-source-code').value='';$('automation-source-panel').hidden=true;editing=def?.id||null;automationOptions(def?.provider);automationHosts(def?.hostId||hooks.getActive()?.hostId||'local');$('automation-dialog-title').textContent=def?'Edit automation':'New automation';
     $('automation-name').value=def?.name||'';$('automation-model').value=def?.model||'';
     $('automation-project').value=def?.projectId||state.projectId||'';$('automation-directory').value=def?.cwd||(hooks.getActive()?.hostId===$('automation-host').value?hooks.getActive().cwd:$('automation-host').value==='local'?directory():catalog.hosts.find(h=>h.id===$('automation-host').value)?.roots?.[0]||'');steps=stepsOf(def);renderSteps();scheduleFields(triggerOf(def));$('automation-enabled').checked=def?.enabled??true;automationProfiles(def?.modelProvider||'');
-    $('delete-automation').hidden=!def;$('automation-error').textContent='';$('automation-models').replaceChildren();$('automation-load-models').disabled=false;$('automation-dialog').showModal();
+    $('delete-automation').hidden=!def;$('automation-error').textContent='';cachedAutomationModels();hooks.modelCatalog.refresh().then(()=>{if($('automation-dialog').open)cachedAutomationModels();});$('automation-load-models').disabled=false;$('automation-dialog').showModal();
     if(triggerOf(def).kind==='script')loadAutomationScript(def,generation,showSource);
   }
   async function loadAutomations(){
@@ -391,10 +396,10 @@ export function createWorkspace(hooks){
   $('add-automation-step').onclick=()=>{if(steps.length>=MAX_STEPS)return;steps.push('');renderSteps(steps.length-1);};
   $('automation-host').onchange=automationHostChanged;
   $('automation-trigger').onchange=triggerKindChanged;
-  $('automation-provider').onchange=()=>{editorGeneration++;$('automation-model').value='';$('automation-models').replaceChildren();automationProfiles('');};
-  $('automation-model-provider').onchange=()=>{editorGeneration++;$('automation-models').replaceChildren();automationProfileChanged();};$('automation-directory').oninput=()=>{editorGeneration++;};
+  $('automation-provider').onchange=()=>{editorGeneration++;$('automation-model').value='';cachedAutomationModels();automationProfiles('');};
+  $('automation-model-provider').onchange=()=>{editorGeneration++;cachedAutomationModels();automationProfileChanged();};$('automation-directory').oninput=()=>{editorGeneration++;};
   $('automation-load-models').onclick=async()=>{const token=editorGeneration;const button=$('automation-load-models');button.disabled=true;$('automation-error').textContent='';
-    try{const result=await api('/api/models',{method:'POST',body:JSON.stringify({provider:$('automation-provider').value,modelProvider:automationProfile(),cwd:$('automation-directory').value,...($('automation-host').value!=='local'?{hostId:$('automation-host').value}:{})})});if(token!==editorGeneration)return;$('automation-models').replaceChildren();for(const model of result.options||[]){const node=el('option');node.value=model.value;node.label=model.name||model.value;$('automation-models').append(node);}}
+    try{const result=await hooks.modelCatalog.discover({provider:$('automation-provider').value,modelProvider:automationProfile(),cwd:$('automation-directory').value,...($('automation-host').value!=='local'?{hostId:$('automation-host').value}:{})});if(token!==editorGeneration)return;hooks.modelCatalog.fillDatalist($('automation-models'),result.options);}
     catch(error){if(token===editorGeneration)$('automation-error').textContent=error.message;}finally{button.disabled=false;}
   };
   $('automation-form').onsubmit=async event=>{event.preventDefault();$('save-automation').disabled=true;$('automation-error').textContent='';
