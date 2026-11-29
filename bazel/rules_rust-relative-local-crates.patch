@@ -1,0 +1,35 @@
+diff --git a/crate_universe/extensions.bzl b/crate_universe/extensions.bzl
+--- a/crate_universe/extensions.bzl
++++ b/crate_universe/extensions.bzl
+@@ -727,1 +727,5 @@
++    # Do not serialize this checkout's absolute root into MODULE.bazel.lock.
++    # local_crate_mirror resolves relative source paths against the current root.
++    workspace_prefix = str(nonhermetic_root_bazel_workspace_dir) + "/"
++    hub_contents = {k: v.replace(workspace_prefix, "") for k, v in hub_contents.items()}
+     crates_vendor_remote_repository(
+@@ -798,4 +802,4 @@
+                 name = crate_repo_name,
+-                options_json = json.encode(options),
+-                path = repo["Path"]["path"],
++                options_json = json.encode(options).replace(workspace_prefix, ""),
++                path = repo["Path"]["path"].removeprefix(workspace_prefix),
+                 **kwargs
+diff --git a/crate_universe/private/local_crate_mirror.bzl b/crate_universe/private/local_crate_mirror.bzl
+--- a/crate_universe/private/local_crate_mirror.bzl
++++ b/crate_universe/private/local_crate_mirror.bzl
+@@ -8,2 +8,8 @@
+ def _local_crate_mirror_impl(repository_ctx):
+-    path = repository_ctx.path(repository_ctx.attr.path)
++    source_path = repository_ctx.attr.path
++    if not source_path.startswith("/"):
++        # Workspace-local paths are kept relative in the module extension lock.
++        # Resolve here, rather than during extension evaluation, so another
++        # checkout can reuse the same lock without reading the original tree.
++        source_path = repository_ctx.path(Label("@@//:MODULE.bazel")).dirname.get_child(source_path)
++    path = repository_ctx.path(source_path)
+@@ -58,4 +64,3 @@
+         "path": attr.string(
+-            # TODO: Verify what happens if this is not an absolute path.
+-            doc = "Absolute path to the crate source directory whose contents will be copied into the mirror repository.",
++            doc = "Crate source directory, absolute or relative to the root module.",
+         ),

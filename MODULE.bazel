@@ -13,6 +13,7 @@ single_version_override(
     patches = [
         "//bazel:rules_rust-proc-macro-root.patch",
         "//bazel:rules_rust-use-bootstrap.patch",
+        "//bazel:rules_rust-relative-local-crates.patch",
     ],
 )
 bazel_dep(name = "rules_zig", version = "0.17.0")
