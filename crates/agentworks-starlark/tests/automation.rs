@@ -66,6 +66,15 @@ fn template_routes_pushes_away_from_own_prs_and_the_pushing_checkout() {
     assert_eq!(call(json!(null), json!(["author"]))["kind"], "skip");
     // Two sessions could each be the reviewer: no guess.
     assert_eq!(call(json!("octocat"), json!([]))["kind"], "skip");
+    // A review request for a head a push prompt already covered is skipped.
+    let pr = json!({"host":"github.com","owner":"team","repo":"repo","number":17,"headSha":"b".repeat(40),"url":"https://github.com/team/repo/pull/17"});
+    let mut request = json!({"id":"event","kind":"pr.review_requested","data":{"pr":pr,"pushReviewed":true}});
+    let one = json!({"workflow":"run","owner":"human","state":{},"settings":{},"sessions":[sessions[1]],"instructions":"Check it"});
+    let result =
+        |event: &serde_json::Value| engine.call(&recipe.handlers[0], &one, event).unwrap().0["result"][0].clone();
+    assert_eq!(result(&request)["kind"], "skip");
+    request["data"]["pushReviewed"] = json!(false);
+    assert_eq!(result(&request)["kind"], "queue_input");
 }
 
 #[test]

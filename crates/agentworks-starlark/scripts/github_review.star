@@ -12,6 +12,8 @@ def review_requested(ctx: WorkflowContext, event: Event) -> list[Action]:
         if len(targets) != 1:
             return [skip("No single session to re-review this push")]
         return [queue_input(targets[0], push_prompt(pr, event.data["before"], ctx.instructions))]
+    if event.data.get("pushReviewed"):
+        return [skip("This head was already sent for re-review after its push")]
     if len(matches) > 1:
         return [skip("Multiple matching sessions")]
     prompt = review_prompt(pr, ctx.instructions)

@@ -168,10 +168,14 @@ fn remember_prs(hub: &mut HubState, repo: &Repository, login: &str, snapshot: &V
         hub.prs.insert(key, (Instant::now(), pr.clone()));
     }
 }
-/// The most recently fetched pooled copy of one PR, under any configured
-/// account for its host. Session tracking pools each PR it observes, so a PR
-/// whose tracked head just changed is normally present.
-pub(crate) async fn pooled_pr(app: &App, repo: &Repository, number: u64) -> Option<Value> {
+/// The most recently fetched pooled copy of each PR, under any configured
+/// account for its host, read under one lock. Session tracking pools each PR it
+/// observes, so a PR whose tracked head just changed is normally present.
+pub(crate) async fn pooled_prs(
+    app: &App,
+    repo: &Repository,
+    numbers: &[u64],
+) -> HashMap<u64, Value> {
     let logins: Vec<String> = app
         .catalog
         .lock()
@@ -184,12 +188,17 @@ pub(crate) async fn pooled_pr(app: &App, repo: &Repository, number: u64) -> Opti
         .map(|c| c.login.clone())
         .collect();
     let hub = app.github.state.lock().await;
-    logins
+    numbers
         .iter()
-        .filter_map(|login| hub.prs.get(&pr_key(repo, login, &json!(number))))
-        .map(|(_, pr)| pr)
-        .max_by_key(|pr| pr["fetchedAt"].as_u64().unwrap_or_default())
-        .cloned()
+        .filter_map(|number| {
+            logins
+                .iter()
+                .filter_map(|login| hub.prs.get(&pr_key(repo, login, &json!(number))))
+                .map(|(_, pr)| pr)
+                .max_by_key(|pr| pr["fetchedAt"].as_u64().unwrap_or_default())
+                .map(|pr| (*number, pr.clone()))
+        })
+        .collect()
 }
 fn overlay_prs(hub: &HubState, repo: &Repository, login: &str, snapshot: &mut Value, ttl: u64) {
     if let Some(resources) = snapshot["resources"].as_array_mut() {
