@@ -10,7 +10,7 @@
 - **Cargo is the official release build path:**
   - Production, release, and bundle builds use Cargo via `scripts/mise-cargo.sh` (or `mise exec -- cargo ...`), including:
     - Release bundles (`scripts/build-bundle.sh`),
-    - Windows worker cross-builds (`scripts/build-windows-worker.sh`, `x86_64-pc-windows-gnu`),
+    - Windows worker cross-builds (`scripts/build-windows-worker.sh`, `x86_64-pc-windows-msvc`),
     - `--features model-viewer` builds.
   - Keep Cargo manifests (`Cargo.toml`, `Cargo.lock`) working cleanly alongside `crates/*/BUILD.bazel`. If you add or rename workspace crates or dependencies, update the corresponding `BUILD.bazel` (`all_crate_deps()` / `aliases()`) and re-run `bazel test //crates/...` so `MODULE.bazel.lock` stays current.
   - When running Cargo across concurrent worktrees on machines with a shared `build.build-dir`, override both build and target directories (see [docs/TESTING.md](docs/TESTING.md#rust-library-loops)):

@@ -16,4 +16,4 @@ Bazel uses isolated per-worktree output bases and a shared disk cache configured
 ## Known differences from Cargo
 
 - **`model-viewer` feature is not supported under Bazel:** `crates/agentworks/build.rs` reads `web/model-viewer-assets` produced by `npm run build:model-viewer` and writes canonicalized absolute paths into `$OUT_DIR/model_viewer_assets.rs`. Build with Cargo (`--features model-viewer`) when bundling 3D model viewer assets.
-- **Windows cross-build:** Not wired in `.bazelrc` yet (needs `rules_rust` `x86_64-pc-windows-gnu` toolchain/crate resolution and MinGW-compatible linking rather than `zig c++` `-Bdynamic`); use `scripts/build-windows-worker.sh` for Windows worker bundles.
+- **Windows cross-build:** Use `scripts/build-windows-worker.sh` (`cargo xwin`, `x86_64-pc-windows-msvc`). Bazel does not wire the MSVC Rust/C++ toolchains or the Windows SDK handoff to Zig; its Ghostty rule rejects Windows targets. Linux/macOS incremental tests remain supported.

@@ -10,10 +10,10 @@ def _target_spec(ctx):
     arch = "aarch64" if is_arm64 else "x86_64"
 
     if is_windows:
-        return "{}-windows-gnu".format(arch), "ghostty-vt-static.lib", True
+        fail("Windows MSVC SDK handoff is not wired in Bazel; use scripts/build-xwin.sh or scripts/build-windows-worker.sh")
     if is_macos:
-        return "{}-macos-none".format(arch), "libghostty-vt.a", False
-    return "{}-linux-gnu.2.28".format(arch), "libghostty-vt.a", False
+        return "{}-macos-none".format(arch), "libghostty-vt.a"
+    return "{}-linux-gnu.2.28".format(arch), "libghostty-vt.a"
 
 def _ghostty_vt_lib_impl(ctx):
     toolchain = ctx.toolchains["@rules_zig//zig:toolchain_type"]
@@ -28,7 +28,7 @@ def _ghostty_vt_lib_impl(ctx):
     if zig_lib != None:
         zig_inputs.append(zig_lib)
 
-    zig_target, lib_filename, strip_compiler_rt = _target_spec(ctx)
+    zig_target, lib_filename = _target_spec(ctx)
     out_lib = ctx.actions.declare_file(ctx.label.name + "/" + lib_filename)
     out_include_dir = ctx.actions.declare_directory(ctx.label.name + "/include")
 
@@ -54,14 +54,6 @@ def _ghostty_vt_lib_impl(ctx):
         fail("Missing .marker in zig_system_srcs")
 
     optimize = "Debug" if ctx.var.get("COMPILATION_MODE", "fastbuild") == "dbg" else "ReleaseFast"
-
-    strip_step = ""
-    if strip_compiler_rt:
-        strip_step = """
-for member in $("$ZIG_BIN" ar t "$PREFIX/lib/{lib_filename}" | grep 'compiler_rt\\.obj$' || true); do
-  "$ZIG_BIN" ar d "$PREFIX/lib/{lib_filename}" "$member"
-done
-""".format(lib_filename = lib_filename)
 
     script = """
 set -euo pipefail
@@ -94,7 +86,6 @@ HOME="$WORK/home" "$ZIG_BIN" build \\
   --cache-dir "$CACHE" \\
   --global-cache-dir "$GCACHE" \\
   --system "$WORK/sys"
-{strip_step}
 mkdir -p "$(dirname "$OUT_LIB")" "$OUT_INC"
 cp "$PREFIX/lib/{lib_filename}" "$OUT_LIB"
 cp -R "$PREFIX/include/." "$OUT_INC/"
@@ -108,7 +99,6 @@ cp -R "$PREFIX/include/." "$OUT_INC/"
         zig_target = zig_target,
         optimize = optimize,
         lib_filename = lib_filename,
-        strip_step = strip_step,
     )
 
     ctx.actions.run_shell(

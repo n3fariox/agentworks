@@ -121,3 +121,30 @@ AGENTWORKS_URL=http://127.0.0.1:4318 npm run test:import-capabilities
 ## Embedded Goose
 
 After building, `npm run test:goose` runs the linked Goose harness against a loopback OpenAI-compatible fixture with temporary stores. It covers shared profiles, host assignments/revocation, ephemeral remote credentials, private keys, discovery, streaming, shell approvals, native resume after restart, cancellation, and a manual `/compact` reported as ACP compaction updates, without a paid model call. `npx playwright test tests/model-providers.spec.mjs` checks the Settings editor and session picker on desktop and mobile. See [Goose setup](RUST-GOOSE-ACP.md).
+
+## Windows worker cross-builds
+
+On Linux/macOS, install cargo-xwin plus LLVM, CMake and Ninja as described in
+[README](../README.md), then run:
+
+```sh
+python3 scripts/windows-build-test.py # SDK handoff and staging smoke tests
+XWIN_SUBCOMMAND=check scripts/build-xwin.sh -p agentworks-worker
+scripts/build-windows-worker.sh --release
+scripts/build-bundle.sh --target x86_64-pc-windows-msvc
+```
+
+The supported Windows target is `x86_64-pc-windows-msvc`. These commands use the
+pinned mise toolchain and isolate `build.build-dir` under `.cache/rust-build`;
+worker and bundle staging uses `target/`. The xwin helper discovers the CRT/SDK
+from `cargo xwin env` (including `XWIN_CACHE_DIR`) and supplies a Zig libc paths
+file for Ghostty. Use the clang-cl backend and cache paths without spaces.
+Ghostty retains upstream's pinned source fetch, CPU baseline, and source/system
+cache environment overrides. Bazel does not provide the Windows SDK handoff.
+
+CI should run the same commands, cache the cargo-xwin SDK separately from Cargo
+artifacts, and inspect `target/bundle/agentworks-<native-platform>.tar.gz` for
+`workers/windows-x86_64/agentworks-worker.exe`. No CI workflow is checked in.
+Cross-linking and archive inspection do not exercise Windows runtime behavior;
+run enrollment and terminal smoke checks on a Windows host separately. Service
+installation uses platform folder names and `.exe` names, independent of ABI.

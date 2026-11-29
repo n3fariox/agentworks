@@ -142,5 +142,5 @@ mise exec -- cargo test --locked -p agentworks-runtime
 mise exec -- cargo test --locked -p agentworks host_usage
 mise exec -- cargo test --locked -p agentworks hosting::tests
 node --test web/dashboard-checks/*.test.mjs
-mise exec -- cargo check --locked -p agentworks-runtime --target x86_64-pc-windows-gnu
+XWIN_SUBCOMMAND=check scripts/build-xwin.sh -p agentworks-runtime
 ```

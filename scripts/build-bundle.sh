@@ -13,28 +13,39 @@
 #
 # Usage: scripts/build-bundle.sh [--debug] [--target TRIPLE]...
 #   Builds release binaries by default. Each --target cross-builds one more worker,
-#   e.g. x86_64-pc-windows-gnu (needs MinGW-w64), aarch64-unknown-linux-gnu
+#   e.g. x86_64-pc-windows-msvc (needs cargo-xwin + LLVM), aarch64-unknown-linux-gnu
 #   (needs an aarch64 linker configured for Cargo). Without --target, the Windows
-#   worker is added when x86_64-w64-mingw32-gcc is installed.
+#   worker is added when cargo-xwin is installed.
 #
 # The same workers also land in target/<profile>/workers/, so the
 # freshly built server finds them when run straight from target/.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$ROOT/.cache/rust-build}"
+export CARGO_TARGET_DIR="$ROOT/target"
 cargo="$ROOT/scripts/mise-cargo.sh"
 profile=release
 targets=
 while [ $# -gt 0 ]; do
   case "$1" in
     --debug) profile=debug ;;
-    --target) targets="$targets $2"; shift ;;
+    --target)
+      if [ $# -lt 2 ]; then
+        echo 'build-bundle: --target requires a triple' >&2; exit 2
+      fi
+      case "$2" in
+        x86_64-pc-windows-msvc) ;;
+        *-windows-*) echo 'build-bundle: supported Windows target is x86_64-pc-windows-msvc' >&2; exit 2 ;;
+      esac
+      targets="$targets $2"; shift ;;
     *) echo "build-bundle: unknown argument $1" >&2; exit 2 ;;
   esac
   shift
 done
-if [ -z "$targets" ] && command -v x86_64-w64-mingw32-gcc >/dev/null; then
-  targets=x86_64-pc-windows-gnu
+if [ -z "$targets" ] && command -v cargo-xwin >/dev/null; then
+  targets=x86_64-pc-windows-msvc
 fi
 flag=; [ "$profile" = release ] && flag=--release
 
@@ -64,7 +75,11 @@ for target in $targets; do
   [ "$target" = "$native" ] && continue
   p=$(platform "$target")
   exe=agentworks-worker; [ "${p%%-*}" = windows ] && exe=agentworks-worker.exe
-  "$cargo" build --locked $flag --target "$target" -p agentworks-worker
+  case "$target" in
+    x86_64-pc-windows-msvc) XWIN_SUBCOMMAND=build "$ROOT/scripts/build-xwin.sh" $flag -p agentworks-worker ;;
+    *-windows-*) echo "build-bundle: supported Windows target is x86_64-pc-windows-msvc" >&2; exit 2 ;;
+    *) "$cargo" build --locked $flag --target "$target" -p agentworks-worker ;;
+  esac
   mkdir -p "$workers/$p"
   cp "$ROOT/target/$target/$profile/$exe" "$workers/$p/$exe"
 done
