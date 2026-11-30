@@ -264,6 +264,7 @@ dependencies = [
  "agent-client-protocol 3.4.0",
  "agentworks-terminal",
  "agentworks-workspace",
+ "base64 0.22.1",
  "futures",
  "http",
  "libc",

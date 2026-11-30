@@ -5,6 +5,7 @@ pub mod config;
 mod cow;
 pub mod diff;
 pub mod directories;
+pub mod files;
 pub mod git;
 pub mod hooks;
 pub mod paths;

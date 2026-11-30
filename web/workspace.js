@@ -20,24 +20,52 @@ export function createWorkspace(hooks){
   function projectOptions(select,value){options(select,[['','Ungrouped'],...catalog.projects.filter(p=>!p.archived||p.id===value).map(p=>[p.id,p.name])],value||'');}
   const shortPath=path=>path.replaceAll('\\','/').split('/').filter(Boolean).slice(-2).join('/')||'/';
   const currentLocation=()=>catalog.locations.find(l=>l.id===state.locationKey);
-  function directory(){return currentLocation()?.path||(state.locationKey.startsWith('root:')?state.locationKey.slice(5):hooks.getConfig()?.roots[0])||'';}
+  function parsedRootKey(){
+    if(state.locationKey.startsWith('root:'))return {hostId:'local',path:state.locationKey.slice(5)};
+    if(state.locationKey.startsWith('remote-root:')){const rest=state.locationKey.slice(12),sep=rest.indexOf(':');if(sep>0)return {hostId:rest.slice(0,sep),path:rest.slice(sep+1)};}
+    return null;
+  }
+  const locationHost=()=>currentLocation()?.hostId||parsedRootKey()?.hostId||'local';
+  function directory(){return currentLocation()?.path||parsedRootKey()?.path||hooks.getConfig()?.roots[0]||'';}
+  const normalizedPath=path=>path.replaceAll('\\','/').replace(/\/$/,'');
+  const expandHome=(host,path)=>{const home=host?.worker?.home;if(!home)return path;if(path==='~')return home;if(path.startsWith('~/'))return home.replace(/\/$/,'')+path.slice(1);return path;};
+  const insideRoot=(path,root)=>{const p=normalizedPath(path),r=normalizedPath(root);return p===r||p.startsWith(r+'/');};
+  function allowedLocation(l){
+    if(l.hostId==='local')return (hooks.getConfig()?.roots||[]).some(root=>insideRoot(l.path,root));
+    const host=(catalog.hosts||[]).find(h=>h.id===l.hostId);
+    if(!host||!(host.roots||[]).length)return false;
+    return host.roots.some(root=>{const exp=expandHome(host,root);return exp.startsWith('~')&&!host.worker?.home?true:insideRoot(l.path,exp);});
+  }
+  function hostOptions(select,selected='local'){
+    const items=[['local','Local'],...(catalog.hosts||[]).filter(h=>h.kind==='remote').map(h=>[h.id,h.name+(h.status!=='connected'?' · Offline':'')])];
+    options(select,items,selected);
+  }
   function contextControls(){
     if(state.projectId&&!catalog.projects.some(p=>p.id===state.projectId))state.projectId=null;
     projectOptions($('workspace-project'),state.projectId);
-    const normalized=path=>path.replaceAll('\\','/').replace(/\/$/,'');
-    const allowed=l=>(hooks.getConfig()?.roots||[]).some(root=>normalized(l.path)===normalized(root)||normalized(l.path).startsWith(normalized(root)+'/'));
-    const locations=catalog.locations.filter(l=>l.hostId==='local'&&allowed(l));
-    const items=locations.map(l=>[l.id,'Local · '+shortPath(l.path)]);
-    for(const root of hooks.getConfig()?.roots||[])if(!locations.some(l=>l.path===root))items.push(['root:'+root,'Local · '+shortPath(root)]);
+    const localLocations=catalog.locations.filter(l=>l.hostId==='local'&&allowedLocation(l));
+    const items=localLocations.map(l=>[l.id,'Local · '+shortPath(l.path)]);
+    for(const root of hooks.getConfig()?.roots||[])if(!localLocations.some(l=>l.path===root))items.push(['root:'+root,'Local · '+shortPath(root)]);
+    for(const host of (catalog.hosts||[]).filter(h=>h.kind==='remote')){
+      const suffix=host.status!=='connected'?' · Offline':'';
+      const locs=catalog.locations.filter(l=>l.hostId===host.id&&allowedLocation(l));
+      for(const l of locs)items.push([l.id,`${host.name} · ${shortPath(l.path)}${suffix}`]);
+      for(const root of host.roots||[]){
+        const exp=expandHome(host,root);
+        if(!locs.some(l=>normalizedPath(l.path)===normalizedPath(exp)||normalizedPath(l.path)===normalizedPath(root)))
+          items.push([`remote-root:${host.id}:${root}`,`${host.name} · ${shortPath(root)}${suffix}`]);
+      }
+    }
     if(!items.some(([id])=>id===state.locationKey))state.locationKey=items[0]?.[0]||'';
     options($('workspace-location'),items,state.locationKey);$('workspace-location').title=directory();
   }
   function resetFiles(){filesGeneration++;state.path='';state.file=null;$('workspace-file-detail').replaceChildren(el('div','workspace-empty','Choose a file to preview.'));}
   async function ensureLocation(){
     const existing=currentLocation();if(existing)return existing;
-    const cwd=directory();if(!cwd)throw new Error('Add an allowed root in Settings first.');
+    const cwd=directory(),hostId=locationHost();
+    if(!cwd)throw new Error(hostId==='local'?'Add an allowed root in Settings first.':'Add working directories for this host first.');
     const generation=contextGeneration,projectId=state.projectId;
-    const location=await api('/api/locations',{method:'POST',body:JSON.stringify({cwd,projectId})});
+    const location=await api('/api/locations',{method:'POST',body:JSON.stringify({cwd,projectId,...(hostId!=='local'?{hostId}:{})})});
     if(generation!==contextGeneration)throw new Error('Directory selection changed.');
     catalog.locations=catalog.locations.filter(l=>l.id!==location.id).concat(location);
     const project=catalog.projects.find(p=>p.id===projectId);if(project&&!project.locationIds?.includes(location.id))(project.locationIds??=[]).push(location.id);
@@ -191,7 +219,7 @@ export function createWorkspace(hooks){
     }catch(error){file.error=error.message;}finally{file.loading=false;if((side?state.sideFile:state.file)===file)renderPreview(file,side);}
   }
   function askAbout(file){
-    const active=hooks.getActive(),text=`Please read the local file ${file.path} and help me understand it.`;
+    const active=hooks.getActive(),text=`Please read the ${file.location.hostId&&file.location.hostId!=='local'?'':'local '}file ${file.path} and help me understand it.`;
     if(active?.cwd===file.location.path&&(active.hostId||'local')===(file.location.hostId||'local')){hooks.selectSession(active);hooks.appendDraft(text);state.sideFile=file;if(!narrow())hooks.openPanel('files');}
     else{pendingFile={hostId:file.location.hostId||'local',cwd:file.location.path,text,file};hooks.openCreate({projectId:state.projectId,hostId:file.location.hostId||'local',cwd:file.location.path});}
   }
@@ -381,9 +409,22 @@ export function createWorkspace(hooks){
   $('workspace-location').onchange=()=>{contextGeneration++;state.locationKey=$('workspace-location').value;resetFiles();save();
     if(state.view==='sessions'){const session=sessions.find(s=>s.cwd===directory()&&(s.projectId||null)===state.projectId);if(session)hooks.selectSession(session);else hooks.overview();}else if(state.view==='files')loadFiles();
   };
-  $('add-location').onclick=()=>{$('location-path').value=directory();$('location-error').textContent='';$('location-dialog').showModal();};
+  function locationHostChanged(useDefault=false){
+    const hostId=$('location-host').value||'local';
+    const host=hostId==='local'?null:(catalog.hosts||[]).find(h=>h.id===hostId);
+    const roots=hostId==='local'?(hooks.getConfig()?.roots||[]):(host?.roots||[]);
+    $('location-roots').replaceChildren(...roots.map(r=>{const o=el('option');o.value=r;return o;}));
+    $('location-roots-note').textContent=hostId==='local'
+      ?'Must be inside an allowed root. Add roots in Settings if needed.'
+      :roots.length?`Must be inside a working directory on ${host.name}: ${roots.join(', ')}`
+        :`Add working directories for ${host?.name||'this host'} in Hosts settings first.`;
+    if(useDefault)$('location-path').value=hostId===locationHost()?directory():(roots[0]||'');
+  }
+  $('location-host').onchange=()=>locationHostChanged(true);
+  $('add-location').onclick=()=>{hostOptions($('location-host'),locationHost());locationHostChanged(false);$('location-path').value=directory();$('location-error').textContent='';$('location-dialog').showModal();};
   $('dismiss-location').onclick=()=>$('location-dialog').close();$('location-form').onsubmit=async event=>{event.preventDefault();$('save-location').disabled=true;
-    try{const location=await api('/api/locations',{method:'POST',body:JSON.stringify({cwd:$('location-path').value,projectId:state.projectId})});await hooks.refreshSessions();state.locationKey=location.id;contextControls();resetFiles();$('location-dialog').close();showView('files');}
+    const hostId=$('location-host').value||'local';
+    try{const location=await api('/api/locations',{method:'POST',body:JSON.stringify({cwd:$('location-path').value,projectId:state.projectId,...(hostId!=='local'?{hostId}:{})})});await hooks.refreshSessions();state.locationKey=location.id;contextControls();resetFiles();$('location-dialog').close();showView('files');}
     catch(error){$('location-error').textContent=error.message;}finally{$('save-location').disabled=false;}
   };
   $('refresh-files').onclick=loadFiles;

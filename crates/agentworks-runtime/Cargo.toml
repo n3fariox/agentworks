@@ -14,6 +14,7 @@ sysinfo = { version = "=0.38.4", default-features = false, features = ["system",
 agent-client-protocol.workspace = true
 agentworks-terminal = { path = "../agentworks-terminal" }
 agentworks-workspace = { path = "../agentworks-workspace" }
+base64 = "0.22"
 futures = "0.3"
 http.workspace = true
 libc.workspace = true

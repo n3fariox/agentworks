@@ -80,6 +80,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "sharedModelProviders": cfg!(feature = "goose"),
         "worktreeCleanup": true,
         "directories": true,
+        "files": true,
         "terminal": true,
         "hostMetrics": if crate::metrics::supported() { 1 } else { 0 },
         "providerAuthTerminal": true,
@@ -346,6 +347,19 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                                 Ok(path) => reply["path"] = json!(path),
                                 Err(error) => reply["error"] = json!(error),
                             }
+                            let _ = out.send(Message::text(reply.to_string())).await;
+                        });
+                    }
+                    Some("files") => {
+                        let out = out.clone();
+                        tokio::spawn(async move {
+                            let mut reply = json!({"type":"reply","request":request["request"]});
+                            reply["result"] = match files_request(&request).await {
+                                Ok(value) => value,
+                                Err((status, error)) => {
+                                    json!({"error": error, "status": status.as_u16()})
+                                }
+                            };
                             let _ = out.send(Message::text(reply.to_string())).await;
                         });
                     }
@@ -878,6 +892,49 @@ async fn workspace_request(request: &Value) -> Result<Value, String> {
     }
 }
 
+async fn files_request(request: &Value) -> Result<Value, (http::StatusCode, String)> {
+    let roots: Vec<PathBuf> = request["roots"]
+        .as_array()
+        .ok_or_else(|| (http::StatusCode::BAD_REQUEST, "Missing host roots".into()))?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|r| check_dir(r).ok())
+        .map(PathBuf::from)
+        .collect();
+    let cwd = check_dir(request["cwd"].as_str().unwrap_or(""))
+        .map_err(|e| (http::StatusCode::BAD_REQUEST, e))?;
+    let operation = request["operation"].as_str().unwrap_or("").to_owned();
+    let path = request["path"].as_str().unwrap_or("").to_owned();
+    let hidden = request["hidden"].as_bool().unwrap_or(false);
+    let scope = request["scope"].as_str().unwrap_or("location").to_owned();
+    tokio::task::spawn_blocking(move || match operation.as_str() {
+        "list" => agentworks_workspace::files::list(&roots, &cwd, &path, hidden),
+        "read" => {
+            use base64::Engine as _;
+            let data = if scope == "session" {
+                agentworks_workspace::files::read_in_session(&roots, &cwd, &path)?
+            } else {
+                agentworks_workspace::files::read_in_location(&roots, &cwd, &path)?
+            };
+            Ok(json!({
+                "mime": data.mime,
+                "bytes": base64::engine::general_purpose::STANDARD.encode(&data.bytes),
+            }))
+        }
+        _ => Err((
+            http::StatusCode::BAD_REQUEST,
+            "Unsupported file operation".into(),
+        )),
+    })
+    .await
+    .map_err(|_| {
+        (
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            "File operation failed".into(),
+        )
+    })?
+}
+
 /// Which providers can actually start here, using the mise environment.
 fn available_providers(env: &HashMap<String, String>) -> Vec<&'static str> {
     PROVIDERS
@@ -1161,6 +1218,67 @@ mod tests {
         let replacement = ownership_at(&dir, &id).await.unwrap();
         assert!(ownership_at(&dir, "../../outside").await.is_err());
         drop((other, replacement));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn file_operations_stay_inside_host_roots() {
+        let dir =
+            std::env::temp_dir().join(format!("agentworks-worker-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("root/app")).unwrap();
+        std::fs::create_dir_all(dir.join("root/sibling")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let root = dir.join("root");
+        let app = root.join("app");
+        std::fs::write(app.join("hello.txt"), "hi remote").unwrap();
+        std::fs::write(root.join("sibling/other.txt"), "sibling").unwrap();
+        std::fs::write(dir.join("outside/secret.txt"), "secret").unwrap();
+
+        let listed = files_request(
+            &json!({"operation":"list","roots":[root],"cwd":app,"path":"","hidden":false}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["entries"][0]["name"], "hello.txt");
+
+        let read = files_request(
+            &json!({"operation":"read","scope":"location","roots":[root],"cwd":app,"path":"hello.txt"}),
+        )
+        .await
+        .unwrap();
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(read["bytes"].as_str().unwrap())
+                .unwrap(),
+            b"hi remote"
+        );
+
+        assert_eq!(
+            files_request(
+                &json!({"operation":"read","scope":"location","roots":[root],"cwd":app,"path":"../sibling/other.txt"})
+            )
+            .await
+            .unwrap_err()
+            .0,
+            http::StatusCode::FORBIDDEN
+        );
+        assert!(
+            files_request(
+                &json!({"operation":"read","scope":"session","roots":[root],"cwd":app,"path":"../sibling/other.txt"})
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(
+            files_request(
+                &json!({"operation":"read","scope":"session","roots":[root],"cwd":app,"path":"../../outside/secret.txt"})
+            )
+            .await
+            .unwrap_err()
+            .0,
+            http::StatusCode::FORBIDDEN
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

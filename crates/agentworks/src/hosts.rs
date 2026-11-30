@@ -173,6 +173,76 @@ pub(crate) async fn directories(
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))
 }
 
+/// Lists one directory inside `cwd` on a remote host.
+pub(crate) async fn list_files(
+    app: &App,
+    host_id: &str,
+    cwd: &str,
+    path: &str,
+    hidden: bool,
+) -> ApiResult {
+    let roots = host_roots(app, host_id)?;
+    if roots.is_empty() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Add working directories for this host first.",
+        ));
+    }
+    let live = connected(app, host_id)?;
+    live.files(json!({
+        "operation": "list",
+        "cwd": cwd,
+        "roots": roots,
+        "path": path,
+        "hidden": hidden,
+    }))
+    .await
+    .map(Json)
+}
+
+/// Reads a bounded file on a remote host for preview or download.
+pub(crate) async fn read_file(
+    app: &App,
+    host_id: &str,
+    cwd: &str,
+    path: &str,
+    session_scope: bool,
+) -> Result<(&'static str, Vec<u8>), (StatusCode, String)> {
+    let roots = host_roots(app, host_id)?;
+    if roots.is_empty() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Add working directories for this host first.",
+        ));
+    }
+    let live = connected(app, host_id)?;
+    let scope = if session_scope { "session" } else { "location" };
+    let result = live
+        .files(json!({
+            "operation": "read",
+            "scope": scope,
+            "cwd": cwd,
+            "roots": roots,
+            "path": path,
+        }))
+        .await?;
+    let mime = agentworks_workspace::files::safe_mime(result["mime"].as_str().unwrap_or(""));
+    let encoded = result["bytes"]
+        .as_str()
+        .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, "Invalid remote file data"))?;
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| fail(StatusCode::BAD_GATEWAY, "Invalid remote file encoding"))?;
+    if bytes.len() as u64 > agentworks_workspace::files::MAX_FILE_BYTES {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Preview/download limit: 10 MB",
+        ));
+    }
+    Ok((mime, bytes))
+}
+
 /// Validate files and provider availability on the machine owning the path.
 pub(crate) async fn directory_on(
     app: &App,

@@ -485,6 +485,7 @@ impl Catalog {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn location(&mut self, path: &Path) -> io::Result<Location> {
         self.location_on("local", path)
     }

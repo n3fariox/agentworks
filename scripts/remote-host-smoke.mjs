@@ -58,8 +58,9 @@ try{
   const connected=await until(box.id,h=>h.status==='connected','Box never connected');
   assert.ok(connected.worker.providers.includes('demo'));
   assert.ok(connected.worker.providers.includes('goose'),'linked Goose must be available on workers');
-  assert.equal(connected.worker.version,'0.1.0');
+  assert.equal(connected.worker.version,(await api('/api/status')).build);
   assert.equal(connected.worker.workspace,true);
+  assert.equal(connected.worker.files,true);
   assert.equal(typeof connected.worker.tools,'object');
   assert.equal(workers().length,1);
 
@@ -157,8 +158,33 @@ try{
   await api(`/api/sessions/${otherSession.id}`,undefined,'DELETE');
   await api(`/api/hosts/${other.id}`,undefined,'DELETE');
   await settled(async()=>(await agents(sibling)).length===0&&workers().length===1,'Second host leaked processes');
-  // Paths on the host are never read from this server's disk.
-  await api(`/api/sessions/${remote.id}/file?path=x`,undefined,'GET',409);
+  // Remote file browsing and viewing run on the worker and enforce host roots.
+  await mkdir(join(work,'sub'),{recursive:true});
+  await writeFile(join(work,'sub/nested.md'),'# Remote markdown\n');
+  await writeFile(join(work,'.hidden-file'),'secret');
+  await writeFile(join(work,'doc.pdf'),'%PDF-example');
+  const remoteLoc=await api('/api/locations',{hostId:box.id,cwd:work});
+  assert.equal(remoteLoc.hostId,box.id);
+  await api('/api/locations',{hostId:box.id,cwd:sibling},'POST',403);
+  const listing=await api(`/api/locations/${remoteLoc.id}/files`);
+  assert.equal(listing.entries.find(e=>e.name==='escape').kind,'blocked');
+  assert(!listing.entries.some(e=>e.name==='.hidden-file'));
+  assert((await api(`/api/locations/${remoteLoc.id}/files?hidden=true`)).entries.some(e=>e.name==='.hidden-file'));
+  const nestedResp=await fetch(base+`/api/locations/${remoteLoc.id}/file?path=sub/nested.md`);
+  assert.equal(nestedResp.status,200);assert(nestedResp.headers.get('content-type').startsWith('text/'));
+  assert.equal(await nestedResp.text(),'# Remote markdown\n');
+  const pdfResp=await fetch(base+`/api/locations/${remoteLoc.id}/file?path=doc.pdf`);
+  assert.equal(pdfResp.status,200);assert.equal(pdfResp.headers.get('content-disposition'),'attachment');
+  for(const p of ['/etc/passwd','../','escape'])await api(`/api/locations/${remoteLoc.id}/file?path=${encodeURIComponent(p)}`,undefined,'GET',403);
+  await api(`/api/locations/${remoteLoc.id}/file?path=missing`,undefined,'GET',404);
+  const sessFile=await fetch(base+`/api/sessions/${remote.id}/file?path=sub/nested.md`);
+  assert.equal(sessFile.status,200);assert.equal(await sessFile.text(),'# Remote markdown\n');
+  await api(`/api/sessions/${remote.id}/file?path=missing`,undefined,'GET',404);
+  for(const p of ['/etc/passwd','../','escape'])await api(`/api/sessions/${remote.id}/file?path=${encodeURIComponent(p)}`,undefined,'GET',403);
+  await api(`/api/hosts/${box.id}/roots`,{roots:[join(work,'sub')]},'PUT');
+  await api(`/api/locations/${remoteLoc.id}/files`,undefined,'GET',403);
+  await api(`/api/sessions/${remote.id}/file?path=sub/nested.md`,undefined,'GET',403);
+  await api(`/api/hosts/${box.id}/roots`,{roots:[work]},'PUT');
   await api(`/api/sessions/${remote.id}/workspace`,undefined,'GET',409);
   await api(`/api/hosts/${box.id}`,undefined,'DELETE',409);
 

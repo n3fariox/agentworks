@@ -2077,19 +2077,6 @@ fn effective_roots(app: &App) -> Vec<PathBuf> {
         .clone()
         .unwrap_or_else(|| app.roots.as_ref().clone())
 }
-/// Features that read the session's directory on this server's disk. A
-/// remote session's path belongs to its host, even if the same path happens to
-/// exist here.
-fn local_only(s: &Session) -> Result<(), (StatusCode, String)> {
-    if s.host_id == "local" {
-        Ok(())
-    } else {
-        Err(fail(
-            StatusCode::CONFLICT,
-            "Not available for sessions on remote hosts yet",
-        ))
-    }
-}
 fn checked_cwd(app: &App, path: &str) -> Result<PathBuf, (StatusCode, String)> {
     let cwd = std::fs::canonicalize(path).map_err(|_| {
         fail(
@@ -4559,31 +4546,21 @@ async fn file(
     Query(req): Query<FileQuery>,
 ) -> Result<Response, (StatusCode, String)> {
     let s = session(&app, &id)?;
-    local_only(&s)?;
-    // Canonicalize before checking roots: traversal and symlinks cannot escape
-    // the workspace roots currently allowed for this session's host.
-    checked_cwd(&app, &s.cwd().to_string_lossy())?;
-    let path = tokio::fs::canonicalize(s.cwd().join(&req.path))
-        .await
-        .map_err(|_| fail(StatusCode::NOT_FOUND, "File or directory not found"))?;
+    let cwd = s.cwd().to_string_lossy().into_owned();
+    if s.host_id != "local" {
+        let (mime, bytes) =
+            hosts::read_file(&app, &s.host_id, &cwd, &req.path, true).await?;
+        return Ok(workspace::file_response(mime, bytes, req.download));
+    }
+    checked_cwd(&app, &cwd)?;
     let roots = effective_roots(&app);
-    let root = roots
-        .iter()
-        .find(|root| path.starts_with(root))
-        .ok_or_else(|| {
-            fail(
-                StatusCode::FORBIDDEN,
-                "Path is outside allowed workspace roots",
-            )
-        })?;
-    workspace::serve_file(
-        root,
-        FileQuery {
-            path: path.to_string_lossy().into_owned(),
-            download: req.download,
-        },
-    )
+    let path = req.path;
+    let data = tokio::task::spawn_blocking(move || {
+        agentworks_workspace::files::read_in_session(&roots, &cwd, &path)
+    })
     .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "File read failed"))??;
+    Ok(workspace::file_response(data.mime, data.bytes, req.download))
 }
 
 #[derive(Deserialize)]

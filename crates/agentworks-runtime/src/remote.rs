@@ -794,6 +794,30 @@ impl Live {
         let result = self.request(request).await?;
         serde_json::from_str(&result).map_err(|_| "Invalid workspace reply".into())
     }
+    pub async fn files(&self, mut request: Value) -> Result<Value, (http::StatusCode, String)> {
+        if self.worker["files"] != true {
+            return Err((
+                http::StatusCode::CONFLICT,
+                "Update the worker on this host to view files there.".into(),
+            ));
+        }
+        request["type"] = json!("files");
+        let result = self
+            .request(request)
+            .await
+            .map_err(|e| (http::StatusCode::CONFLICT, e))?;
+        let value: Value = serde_json::from_str(&result)
+            .map_err(|_| (http::StatusCode::BAD_GATEWAY, "Invalid file reply".into()))?;
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            let status = value["status"]
+                .as_u64()
+                .and_then(|c| u16::try_from(c).ok())
+                .and_then(|c| http::StatusCode::from_u16(c).ok())
+                .unwrap_or(http::StatusCode::BAD_REQUEST);
+            return Err((status, error.to_owned()));
+        }
+        Ok(value)
+    }
     pub async fn antigravity_quota(&self) -> Result<Value, String> {
         if self.worker["antigravityQuota"] != true {
             return Err("Update this host's worker to retrieve Antigravity quota".into());
@@ -821,6 +845,8 @@ impl Live {
             Duration::from_secs(660)
         } else if request["type"] == "workspace" {
             Duration::from_secs(120)
+        } else if request["type"] == "files" {
+            Duration::from_secs(30)
         } else {
             Duration::from_secs(15)
         };
@@ -1126,6 +1152,7 @@ fn check_hello(hello: &Value) -> Result<Value, String> {
         "sharedModelProviders": hello["sharedModelProviders"] == true,
         "worktreeCleanup": hello["worktreeCleanup"] == true,
         "directories": hello["directories"] == true,
+        "files": hello["files"] == true,
         "terminal": hello["terminal"].as_bool().unwrap_or(false),
         "hostMetrics": if hello["hostMetrics"].as_u64() == Some(1) { 1 } else { 0 },
         "providerAuthTerminal": hello["providerAuthTerminal"] == true,

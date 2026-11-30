@@ -338,3 +338,40 @@ test('automation editor selects a remote host for models and saved execution',as
   await page.locator('#save-automation').click();await expect(page.locator('#automation-error')).toHaveText('automation captured');
   expect(saved).toMatchObject({hostId:'r1',provider:'demo',cwd:'/remote/project',workflow:{version:1,trigger:{kind:'manual'},steps:[{kind:'agent',text:'/status'}]}});
 });
+
+test('files view and add-directory dialog support remote hosts',async({page})=>{
+  page.setDefaultTimeout(3000);
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  const s=await fixture(page);s.hosts.find(h=>h.id==='r1').roots=['/remote/project'];
+  const locations=[];let addedLocation;
+  await page.route('**/api/catalog',route=>route.fulfill({json:{projects:[{id:'a',name:'Alpha',locationIds:locations.map(l=>l.id)}],hosts:s.hosts,locations}}));
+  await page.route('**/api/locations',route=>{
+    const body=route.request().postDataJSON();
+    if(body.hostId==='r1')addedLocation=body;
+    const hostId=body.hostId||'local';
+    let loc=locations.find(l=>l.hostId===hostId&&l.path===body.cwd);
+    if(!loc){loc={id:`${hostId}-loc-${locations.length+1}`,hostId,path:body.cwd};locations.push(loc);}
+    return route.fulfill({json:loc});
+  });
+  await page.route('**/api/locations/*/files?**',route=>route.fulfill({json:{path:'',entries:[{name:'README.md',path:'README.md',kind:'file'}],truncated:false}}));
+  await page.route('**/api/locations/*/file?**',route=>route.fulfill({contentType:'text/plain; charset=utf-8',body:'# Remote Host Files\n'}));
+  await page.route('**/api/markdown',route=>route.fulfill({json:{html:'<h1>Remote Host Files</h1>',mermaidClass:'mermaid'}}));
+  await page.reload();
+  await page.locator('#nav-files').click();
+  await page.locator('#add-location').click();
+  await page.locator('#location-host').selectOption('r1');
+  await expect(page.locator('#location-roots-note')).toContainText('/remote/project');
+  await page.locator('#location-path').fill('/remote/project/app');
+  await page.locator('#save-location').click();
+  expect(addedLocation).toEqual({cwd:'/remote/project/app',projectId:null,hostId:'r1'});
+  const remoteLoc=locations.find(l=>l.hostId==='r1');
+  await expect(page.locator('#workspace-location')).toHaveValue(remoteLoc.id);
+  await expect(page.locator(`#workspace-location option[value="${remoteLoc.id}"]`)).toHaveText('build-box · project/app');
+  await page.locator('#file-entries .file-entry').filter({hasText:'README.md'}).click();
+  await expect(page.locator('#workspace-file-detail h1')).toHaveText('Remote Host Files');
+  await page.getByRole('button',{name:'Ask about this file ↗',exact:true}).click();
+  await expect(page.locator('#create-dialog')).toBeVisible();
+  await expect(page.locator('#create-host')).toHaveValue('r1');
+  await expect(page.locator('#directory')).toHaveValue('/remote/project/app');
+  expect(errors).toEqual([]);
+});
