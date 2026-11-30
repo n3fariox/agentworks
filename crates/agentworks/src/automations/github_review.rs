@@ -71,29 +71,37 @@ fn event_pr(scope: &GithubReview, number: &str, pr: &Value) -> Value {
 }
 /// What push tracking knows about a PR when its membership fires: a new head
 /// tracking has seen but not yet recorded, the recorded head and the heads it
-/// replaced, and the last head a push occurrence was recorded for.
+/// replaced, when tracking last observed the PR, and the last head a push
+/// occurrence was recorded for.
 #[derive(Default)]
 struct PushHint {
     new_head: Option<String>,
     head: Option<String>,
     seen: Vec<String>,
+    observed_at: Option<u64>,
     fired: Option<String>,
 }
 impl PushHint {
-    /// The head a membership occurrence should review. A cached search can
-    /// trail tracking: a search head tracking has already moved past gives way
-    /// to tracking's. A head tracking has never seen may be newer, so it stays.
-    fn review_head(&self, searched: &Value) -> Option<String> {
-        if let Some(head) = &self.new_head {
-            return Some(head.clone());
-        }
-        let head = self.head.as_ref()?;
+    /// The head a membership occurrence should review instead of the search's,
+    /// when tracking's view is the newer one. A cached search can trail
+    /// tracking, but tracking can also be the one behind, so commit identity
+    /// alone cannot order them: the later observation wins. Without both
+    /// times, only a search head tracking already moved past gives way.
+    fn review_head(&self, searched: &Value, searched_at: Option<u64>) -> Option<String> {
         let searched = searched.as_str()?;
-        (searched != head && self.seen.iter().any(|s| s == searched)).then(|| head.clone())
+        let tracked = self.new_head.as_ref().or(self.head.as_ref())?;
+        if searched == tracked {
+            return None;
+        }
+        let tracking_newer = match (searched_at, self.observed_at) {
+            (Some(searched_at), Some(observed_at)) => observed_at > searched_at,
+            _ => self.head.as_deref() == Some(searched) || self.seen.iter().any(|s| s == searched),
+        };
+        tracking_newer.then(|| tracked.clone())
     }
 }
 /// Persist transport facts and the exact script version that will handle them.
-/// Returns the PR numbers that produced an occurrence.
+/// Returns the PR numbers that produced an occurrence, with the head each reviews.
 fn observe(
     db: &mut Store,
     def: &Definition,
@@ -101,7 +109,7 @@ fn observe(
     snapshot: &Value,
     hints: &HashMap<String, PushHint>,
     at: u64,
-) -> Result<HashSet<String>> {
+) -> Result<HashMap<String, String>> {
     // Membership does not depend on push selection: toggling pushes must not
     // reset it and replay existing requests.
     let scope = serde_json::to_string(&GithubReview {
@@ -115,7 +123,7 @@ fn observe(
         .filter(|(s, _)| *s == scope)
         .map(|(_, s)| serde_json::from_str(&s))
         .transpose()?;
-    let mut fired = HashSet::new();
+    let mut fired = HashMap::new();
     if previous.as_ref() == Some(snapshot) {
         return Ok(fired);
     }
@@ -138,7 +146,7 @@ fn observe(
             let mut payload = json!({"kind":kind,"number":number.parse::<u64>()?,"assigned":assigned,"reviewRequested":requested,"initial":initial,
                 "subscription":recipe.scope,"recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name}});
             if let Some(hint) = hints.get(number) {
-                if let Some(head) = hint.review_head(&pr["headSha"]) {
+                if let Some(head) = hint.review_head(&pr["headSha"], pr["fetchedAt"].as_u64()) {
                     pr["headSha"] = json!(head);
                 }
                 // A head a push occurrence already sent for re-review.
@@ -156,7 +164,9 @@ fn observe(
                 &payload.to_string(),
                 at,
             )?;
-            fired.insert(number.clone());
+            if let Some(head) = payload["pr"]["headSha"].as_str() {
+                fired.insert(number.clone(), head.to_owned());
+            }
         }
     }
     tx.reviews()
@@ -196,8 +206,17 @@ struct PushStep {
 }
 /// A new head is recorded once every current tracking session reports it, or,
 /// if some still disagree, once it has been the freshest for `window` ms.
-/// `consume` records the candidate without a push (membership covered it).
-fn push_step(old: Option<&Value>, row: &Value, at: u64, window: u64, consume: bool) -> PushStep {
+/// `covered` is the head a membership occurrence reviews this poll: it becomes
+/// the recorded head, and it and any pending head count as seen, so neither is
+/// reported as a push later.
+fn push_step(
+    old: Option<&Value>,
+    row: &Value,
+    at: u64,
+    window: u64,
+    covered: Option<&str>,
+) -> PushStep {
+    let consume = covered.is_some();
     let heads = row["heads"].as_object().cloned().unwrap_or_default();
     let agreed = (heads.len() == 1)
         .then(|| heads.keys().next().cloned())
@@ -229,7 +248,7 @@ fn push_step(old: Option<&Value>, row: &Value, at: u64, window: u64, consume: bo
         .collect();
     let mut fired = old["fired"].clone();
     let candidate = freshest.filter(|h| Some(h) != before.as_ref() && !seen.contains(h));
-    let (head, pending, push) = match &candidate {
+    let (mut head, mut pending, push) = match &candidate {
         None => (before.clone(), Value::Null, None),
         Some(h) => {
             let since = old["pending"]
@@ -249,6 +268,16 @@ fn push_step(old: Option<&Value>, row: &Value, at: u64, window: u64, consume: bo
             }
         }
     };
+    if let Some(covered) = covered {
+        if let Some(candidate) = &candidate
+            && !seen.contains(candidate)
+        {
+            seen.push(candidate.clone());
+        }
+        head = Some(covered.to_owned());
+        pending = Value::Null;
+        fired = json!(covered);
+    }
     if let Some(head) = &head
         && !seen.contains(head)
     {
@@ -281,7 +310,7 @@ fn push_hints(
     let mut hints = HashMap::new();
     for (number, row) in linked.as_object().ok_or("Invalid linked PR snapshot")? {
         let old = previous.as_ref().map(|v| &v[number]);
-        let step = push_step(old, row, at, window, false);
+        let step = push_step(old, row, at, window, None);
         hints.insert(
             number.clone(),
             PushHint {
@@ -293,6 +322,7 @@ fn push_hints(
                     .flatten()
                     .filter_map(|s| s.as_str().map(str::to_owned))
                     .collect(),
+                observed_at: row["freshestAt"].as_u64(),
                 fired: old.and_then(|o| o["fired"].as_str()).map(str::to_owned),
             },
         );
@@ -307,7 +337,7 @@ fn observe_pushes(
     def: &Definition,
     recipe: &scripts::Resolved,
     linked: &Value,
-    covered: &HashSet<String>,
+    covered: &HashMap<String, String>,
     at: u64,
     window: u64,
 ) -> Result<()> {
@@ -317,7 +347,13 @@ fn observe_pushes(
     let mut baseline = serde_json::Map::new();
     for (number, row) in linked.as_object().ok_or("Invalid linked PR snapshot")? {
         let old = previous.as_ref().map(|v| &v[number]);
-        let step = push_step(old, row, at, window, covered.contains(number));
+        let step = push_step(
+            old,
+            row,
+            at,
+            window,
+            covered.get(number).map(String::as_str),
+        );
         if let Some((before, head, checked_out)) = step.push {
             let mut pr = event_pr(&recipe.scope, number, &step.row["pr"]);
             pr["headSha"] = json!(head);
@@ -462,7 +498,7 @@ async fn linked_heads(
             number.to_string(),
             json!({"pr":{"kind":"pullRequest","number":number,"url":m["url"],"state":m["state"],"draft":m["draft"],
                 "title":field("title"),"author":field("author"),"headBranch":field("headBranch"),"baseBranch":field("baseBranch")},
-                "heads":entry.heads,"freshest":entry.freshest.map(|(_, sha)| sha)}),
+                "heads":entry.heads,"freshestAt":entry.freshest.as_ref().map(|(at, _)| *at),"freshest":entry.freshest.map(|(_, sha)| sha)}),
         );
     }
     Ok(Value::Object(rows))
@@ -542,7 +578,7 @@ async fn tick(app: &App) -> Result<()> {
                         )?,
                         _ => HashMap::new(),
                     };
-                    let mut fired = HashSet::new();
+                    let mut fired = HashMap::new();
                     match membership {
                         Some(Ok(snapshot)) => {
                             fired = observe(
@@ -1839,7 +1875,7 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         let hints = push_hints(&mut store, def, &recipe, &linked, at, window).unwrap();
         let fired = match membership {
             Some(rows) => super::observe(&mut store, def, &recipe, rows, &hints, at).unwrap(),
-            None => HashSet::new(),
+            None => HashMap::new(),
         };
         super::observe_pushes(&mut store, def, &recipe, &linked, &fired, at, window).unwrap();
     }
@@ -2215,6 +2251,53 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
         let (_, request) = all.last().unwrap();
         assert_eq!(request["pr"]["headSha"], json!(d));
         assert_eq!(request["pushReviewed"], false);
+    }
+    #[tokio::test]
+    async fn search_and_tracking_heads_are_ordered_by_when_they_were_observed() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let def = configure_with(&f, json!({"assigned":false,"pushed":true}));
+        let sha = |c: &str| c.repeat(40);
+        let author = f.s.id.clone();
+        let reviewer = second_session(&f).await;
+        seed_author(&f, "octocat").await;
+        let none = json!({});
+        let requested = |head: &str, fetched: u64| json!({"17":{"assigned":false,"requested":true,"pr":{"number":17,"headSha":head,"fetchedAt":fetched}}});
+        let last = || {
+            events(f.app.store.lock().unwrap().test_connection())
+                .pop()
+                .unwrap()
+                .1
+        };
+        track(&f, &author, 17, &sha("a"), "ready", 1, true);
+        track(&f, &reviewer, 17, &sha("a"), "ready", 1, false);
+        poll(&f, &def, Some(&none), 1).await;
+        // Tracking has c pending (the sessions disagree), observed at 10.
+        track(&f, &reviewer, 17, &sha("c"), "ready", 10, false);
+        poll(&f, &def, Some(&none), 10).await;
+        // A search fetched later reports d, which tracking never saw: d is newer.
+        poll(&f, &def, Some(&requested(&sha("d"), 20)), 20).await;
+        assert_eq!(last()["pr"]["headSha"], json!(sha("d")));
+        // The request covered d and the pending c: neither is a push later.
+        track(&f, &author, 17, &sha("d"), "ready", 30, true);
+        track(&f, &reviewer, 17, &sha("d"), "ready", 30, false);
+        poll(&f, &def, Some(&none), 30).await;
+        track(&f, &reviewer, 17, &sha("c"), "ready", 31, false);
+        track(&f, &author, 17, &sha("c"), "ready", 31, true);
+        poll(
+            &f,
+            &def,
+            Some(&none),
+            31 + 2 * crate::github::DEFAULT_POLL_MS,
+        )
+        .await;
+        assert!(pushes(&f).is_empty());
+        // Tracking has e pending, observed at 40; a search fetched earlier
+        // reports f, also unseen: tracking's e is the newer observation.
+        track(&f, &reviewer, 17, &sha("e"), "ready", 40, false);
+        poll(&f, &def, Some(&none), 40).await;
+        poll(&f, &def, Some(&requested(&sha("f"), 35)), 41).await;
+        assert_eq!(last()["pr"]["headSha"], json!(sha("e")));
+        assert!(pushes(&f).is_empty());
     }
     #[tokio::test]
     async fn editing_membership_choices_keeps_push_history() {
