@@ -54,10 +54,14 @@ test('global and project session router settings drive new session dialog',async
   const tierSelect=row.locator('select[aria-label="Model tier"]');
   await expect(tierSelect.locator('option[value=""]')).toHaveText('Auto (fast)');
   await tierSelect.selectOption('balanced');
+  await row.locator('.routing-enabled').click();
   await page.locator('#save-settings').click();
   await expect(page.locator('#settings-dialog')).toBeHidden();
   const savedSettings=await api('/api/settings');
   expect(savedSettings.sessionRouting.candidates[0].tier).toBe('balanced');
+  expect(savedSettings.sessionRouting.candidates[0].enabled).toBe(false);
+  // Re-enable it so the routed session below can still use it.
+  await api('/api/settings',{...savedSettings,sessionRouting:{...savedSettings.sessionRouting,candidates:[{...savedSettings.sessionRouting.candidates[0],enabled:true}]}},'PUT');
 
   // New session defaults to Auto · routed and submits initial prompt.
   await page.locator('#welcome-new').click();
@@ -126,6 +130,13 @@ test('router candidates fit a phone and suggest the cached model list',async({pa
     expect(box.x+box.width).toBeLessThanOrEqual(pane.x+pane.width+1);
   }
   expect(await page.locator('#settings-panel-routing').evaluate(e=>e.scrollWidth<=e.clientWidth)).toBe(true);
+  // The power switch disables the candidate without removing it; the trash button removes it.
+  const enabled=row.getByRole('switch',{name:'Route to Demo agent'});
+  await expect(enabled).toHaveAttribute('aria-checked','true');
+  await enabled.click();await expect(enabled).toHaveAttribute('aria-checked','false');
+  const rows=await page.locator('.routing-candidate-row').count();
+  await page.getByRole('button',{name:'Remove Demo agent candidate'}).last().click();
+  await expect(page.locator('.routing-candidate-row')).toHaveCount(rows-1);
   await page.locator('#dismiss-settings').click();
 
   // The new-session picker offers the cached list without loading models.

@@ -1947,13 +1947,22 @@ function addRoutingCandidateRow(candidate={}){
   const model=el('input');model.className='routing-model';model.placeholder='Default model';model.maxLength=256;model.value=candidate.model||'';model.setAttribute('aria-label','Model');model.autocomplete='off';model.spellcheck=false;
   const tier=el('select');tier.className='routing-tier';tier.setAttribute('aria-label','Model tier');
   const autoTier=new Option('Auto','');
-  tier.append(autoTier,new Option('Fast (low cost)','fast'),new Option('Balanced','balanced'),new Option('Deep (high cost)','deep'));
+  const tierOption=(label,value,title)=>{const o=new Option(label,value);o.title=title;return o;};
+  tier.append(autoTier,tierOption('Fast','fast','Low cost, quick turns'),tierOption('Balanced','balanced','Everyday work'),tierOption('Deep','deep','High cost, hardest problems'));
+  tier.title='Model tier: Fast is low cost, Deep is high cost';
   tier.value=candidate.tier||'';
   const notes=el('input');notes.className='routing-notes';notes.placeholder='Optional routing hint (e.g. fast edits)';notes.maxLength=500;notes.value=candidate.notes||'';notes.setAttribute('aria-label','Routing hint');
-  const enabledLabel=el('label','workspace-check routing-enabled');const enabled=el('input');enabled.type='checkbox';enabled.checked=candidate.enabled!==false;enabledLabel.append(enabled,document.createTextNode('Enabled'));
-  const remove=el('button','text-button routing-remove','Remove');remove.type='button';remove.onclick=()=>row.remove();
+  // Same power switch as the harness sections; off keeps the candidate but never routes to it.
+  const enabled=el('button','harness-power routing-enabled');enabled.type='button';enabled.setAttribute('role','switch');
+  enabled.append(el('span','harness-power-knob','⏻'));
+  const setEnabled=on=>{enabled.setAttribute('aria-checked',String(on));row.classList.toggle('is-off',!on);};
+  enabled.onclick=()=>setEnabled(enabled.getAttribute('aria-checked')!=='true');setEnabled(candidate.enabled!==false);
+  const remove=el('button','routing-remove');remove.type='button';remove.title='Remove candidate';
+  remove.innerHTML='<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+  remove.onclick=()=>row.remove();
   const syncRow=()=>{
-    const goose=provider.value==='goose';
+    const goose=provider.value==='goose',name=provider.selectedOptions[0]?.textContent||'candidate';
+    enabled.setAttribute('aria-label',`Route to ${name}`);remove.setAttribute('aria-label',`Remove ${name} candidate`);
     mp.hidden=!goose;row.classList.toggle('has-model-provider',goose);
     const profile=goose&&mp.value||null;
     model.setAttribute('list',routingDatalist(provider.value,profile).id);
@@ -1964,14 +1973,15 @@ function addRoutingCandidateRow(candidate={}){
     autoTier.textContent=inferred?`Auto (${inferred})`:'Auto';
   };
   provider.onchange=syncRow;mp.onchange=syncRow;model.oninput=syncRow;syncRow();knownModelViews.push(syncRow);
-  row.append(provider,mp,model,tier,notes,enabledLabel,remove);
+  const line=(...children)=>{const div=el('div','routing-candidate-line');div.append(...children);return div;};
+  row.append(line(provider,mp,enabled,remove),line(model,tier),notes);
   $('routing-candidates').append(row);
 }
 $('add-routing-candidate').onclick=()=>addRoutingCandidateRow();
 function readRoutingSettings(){
   const candidates=[...$('routing-candidates').querySelectorAll('.routing-candidate-row')].map(row=>{
     const [provider,mp,model,tier,notes]=['.routing-provider','.routing-model-provider','.routing-model','.routing-tier','.routing-notes'].map(c=>row.querySelector(c));
-    const enabled=row.querySelector('input[type="checkbox"]').checked;
+    const enabled=row.querySelector('.routing-enabled').getAttribute('aria-checked')==='true';
     return {
       provider:provider.value,
       ...(provider.value==='goose'&&mp.value?{modelProvider:mp.value}:{}),
