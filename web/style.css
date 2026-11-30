@@ -500,7 +500,15 @@ dialog.image-viewer{width:96vw;max-width:96vw;height:92dvh;max-height:92dvh;padd
 .routing-model{flex:1 1 0}#routing-candidates .routing-tier{flex:0 0 10rem;width:10rem}
 /* On phones the model ID gets the room; the closed tier select may clip "Auto (balanced)". */
 #routing-candidates{container-type:inline-size}
-@container (max-width:480px){#routing-candidates .routing-tier{flex:0 1 8.5rem;width:8.5rem}}
+/* Narrow panes: agent, model and tier, hint, then the switch and trash on their own line. */
+@container (max-width:480px){
+  .routing-candidate-row{display:grid;grid-template-columns:minmax(0,1fr) 8.5rem;grid-template-areas:"provider provider" "model tier" "notes notes" "power remove"}
+  .routing-candidate-row.has-model-provider{grid-template-areas:"provider mp" "model tier" "notes notes" "power remove"}
+  .routing-candidate-line{display:contents}
+  #routing-candidates .routing-tier{width:auto}
+  .routing-provider{grid-area:provider}.routing-model-provider{grid-area:mp}.routing-model{grid-area:model}.routing-tier{grid-area:tier}.routing-notes{grid-area:notes}
+  .routing-enabled{grid-area:power;justify-self:start}.routing-remove{grid-area:remove;justify-self:end}
+}
 .routing-enabled,.routing-remove{flex:none}
 .routing-candidate-row.is-off :is(.routing-provider,.routing-model-provider,.routing-model,.routing-tier,.routing-notes){opacity:.55}
 .routing-remove{display:flex;align-items:center;justify-content:center;width:36px;height:36px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--danger,#e07070);cursor:pointer}
