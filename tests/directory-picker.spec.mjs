@@ -152,12 +152,14 @@ test('sidebar + prefills the place field from the project, or the project and ho
   await page.getByRole('button',{name:'New session in Alpha',exact:true}).click();
   await expect(page.locator('#create-place')).toHaveValue('Alpha · Local');await expect(page.locator('#directory')).toHaveValue('/repo/other');
   await page.locator('#dismiss-create').click();
-  // A host row under a project carries both; the directory is that project's root there.
-  await page.getByRole('button',{name:'New session in Box',exact:true}).click();
+  // A project row under a host in Host view carries both; the directory is that project's root there.
+  await page.locator('#view-hosts').click();
+  await page.locator('[data-group="host:box:project:b"]').getByRole('button',{name:'New session in Beta',exact:true}).click();
   await expect(page.locator('#create-place')).toHaveValue('Beta · Box');
   await expect(page.locator('#create-project')).toHaveValue('b');await expect(page.locator('#create-host')).toHaveValue('box');
   await expect(page.locator('#directory')).toHaveValue('');
   await page.locator('#dismiss-create').click();
+  await page.locator('#view-projects').click();
   // Typing in the field and leaving the dialog does not leak into the next prefill.
   await page.getByRole('button',{name:'New session in Beta',exact:true}).click();await page.locator('#create-place').fill('zzz');await page.locator('#dismiss-create').click();
   await page.getByRole('button',{name:'New session in Alpha',exact:true}).click();
@@ -179,7 +181,8 @@ for(const scenario of [
 });
 test('an explicit local node overrides the sole remote project directory',async({page})=>{
   await fixture(page,{projectDirectories:{box:'~/work/alpha'}});
-  await page.locator('[data-group="project:a:host:local"]').getByRole('button',{name:'New session in Local',exact:true}).click();
+  await page.locator('#view-hosts').click();
+  await page.locator('[data-group="host:local:project:a"]').getByRole('button',{name:'New session in Alpha',exact:true}).click();
   await expect(page.locator('#create-host')).toHaveValue('local');
   await expect(page.locator('#directory')).toHaveValue('');
 });

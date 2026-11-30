@@ -89,13 +89,29 @@ for(const mobile of [false,true]){
   });
 }
 
-test('empty remote hosts stay out of the Projects view',async({page})=>{
-  await fixture(page);
+test('Projects view flattens hosts into session rows while Host view remains nested',async({page})=>{
+  const s=await fixture(page);
   await page.locator('#view-projects').click();
   await expect(page.getByRole('button',{name:'New project'})).toHaveCount(1);
   await expect(page.locator('#section-title')).toHaveText('SESSIONS');await expect(page.locator('#session-count')).toHaveText('0');
-  await expect(page.locator('[data-group="project:a:host:local"]')).toHaveCount(1);
-  await expect(page.locator('[data-group^="project:a:host:r"]')).toHaveCount(0);
+  const alpha=page.locator('[data-group="project:a"]');
+  await expect(alpha).toContainText('No sessions yet');
+  await expect(page.locator('[data-group^="project:a:host:"]')).toHaveCount(0);
+  await page.route('**/api/sessions?archived=all',route=>route.fulfill({json:[
+    {id:'s-local',title:'Local run',provider:'demo',model:'Quick',cwd:'/repo',projectId:'a',hostId:'local',status:'idle'},
+    {id:'s-remote',title:'Remote run',provider:'demo',cwd:'~/projects/app',projectId:'a',hostId:'r1',status:'idle'},
+    {id:'s-auto',title:'Auto run',provider:'demo',model:'Quick',automation:true,cwd:'~/projects/app',projectId:'a',hostId:'r1',status:'idle'},
+  ]}));
+  await page.reload();
+  await expect(alpha.locator('.tree-group')).toHaveCount(0);
+  await expect(alpha.locator('.session-item[data-session-id="s-local"] small')).toHaveText('Local · Demo agent · Quick');
+  await expect(alpha.locator('.session-item[data-session-id="s-remote"] small')).toHaveText('build-box · Demo agent');
+  await expect(alpha.locator('.session-item[data-session-id="s-auto"] small')).toHaveText('Automation · build-box · Demo agent · Quick');
+  await page.locator('#view-hosts').click();
+  await expect(page.locator('[data-group="host:local:project:a"] .session-item[data-session-id="s-local"] small')).toHaveText('Demo agent · Quick');
+  await expect(page.locator('[data-group="host:r1:project:a"] .session-item[data-session-id="s-remote"] small')).toHaveText('Demo agent');
+  await expect(page.locator('[data-group="host:r1:project:a"] .session-item[data-session-id="s-auto"] small')).toHaveText('Automation · Demo agent · Quick');
+  expect(s.hosts.length).toBe(3);
 });
 
 test('host working directories enable remote sessions in the new-session dialog',async({page})=>{

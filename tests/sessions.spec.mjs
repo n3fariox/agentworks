@@ -224,9 +224,12 @@ test('desktop session browser and composer: model label, resizable sidebar, usag
   await page.locator('#directory').fill(await firstRoot(page));await page.locator('#load-models').click();await page.locator('#create-model').selectOption('demo/quick');
   await page.locator('#session-title').fill('Browser test desktop chrome');await page.locator('#create-submit').click();
   await expect(page.locator('#session-state')).toHaveText('Ready');
-  // The session browser shows the model, not the working directory name.
+  // The session browser shows the host (in Projects view) and model, not the working directory name.
   const item=page.locator('.session-item[aria-current=true] small');
+  await expect(item).toHaveText('Local · Demo agent · Quick (local demo)');
+  await page.locator('#view-hosts').click();
   await expect(item).toHaveText('Demo agent · Quick (local demo)');
+  await page.locator('#view-projects').click();
   // Drag the sidebar edge wider; the width persists across reloads and resets on double-click.
   const sidebar=page.locator('#sidebar'),handle=page.locator('#sidebar-resize');
   const before=(await sidebar.boundingBox()).width,box=await handle.boundingBox();

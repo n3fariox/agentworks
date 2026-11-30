@@ -607,8 +607,8 @@ async function hostAction(host,action){
 }
 let terminalHost=null;
 function openHostTerminal(host){terminalHost=host;localStorage.setItem('agentworks-terminal-host',host.id);workspace.showView('host-terminal');sidebar();}
-function treeGroup(key,label,items,{host=null,projectId=null,level=0,archived=false}={}){
-  const group=el('details','tree-group level-'+level);group.dataset.group=key;
+function treeGroup(key,label,items,{host=null,projectId=null,defaultHostId=null,level=0,archived=false,flat=false}={}){
+  const group=el('details','tree-group level-'+level+(flat?' flat':''));group.dataset.group=key;
   const stateKey=sidebarView+':'+key;group.open=!collapsedGroups.has(stateKey);
   const heading=el('summary','tree-heading');
   if(!host&&(projectId!==undefined)){
@@ -646,18 +646,23 @@ function treeGroup(key,label,items,{host=null,projectId=null,level=0,archived=fa
     }
   }else{
     const add=el('button','group-action add-session','＋');add.type='button';add.setAttribute('aria-label','New session in '+label);
-    add.onclick=event=>{event.preventDefault();event.stopPropagation();openCreate({projectId,hostId:host?.id});};heading.append(add);
+    add.onclick=event=>{event.preventDefault();event.stopPropagation();openCreate({projectId,hostId:host?.id||defaultHostId});};heading.append(add);
   }
   const children=el('div','tree-children');group.append(heading,children);
   group.ontoggle=()=>{if(group.open)collapsedGroups.delete(stateKey);else collapsedGroups.add(stateKey);localStorage.setItem('agentworks-tree-collapsed',JSON.stringify([...collapsedGroups]));};
   return {group,children};
 }
-function sessionButton(s){
+function sessionHostName(s){
+  const id=s.hostId||'local';
+  return hosts.find(h=>h.id===id)?.name||(id==='local'?'Local':id);
+}
+function sessionButton(s,{showHost=sidebarView!=='hosts'}={}){
   const hasAlert=notificationTray?.hasSessionAlert?.(s.id);
   const row=el('div','session-item'+(hasAlert?' has-notifications':'')+(active?.id===s.id&&document.body.dataset.workspaceView!=='host-terminal'?' selected':''));row.dataset.sessionId=s.id;row.title=s.cwd;
   row.append(el('span','session-icon',icons[s.provider]));
   const copy=el('span','session-copy'),select=el('button','session-select'),sessionBadges=el('span','session-badges');select.type='button';
-  select.append(el('strong','',s.title),el('small','',`${s.archived?'Archived · ':''}${s.automation?'Automation · ':''}${labels[s.provider]}${s.model?' · '+s.model:''}`));
+  const meta=[s.archived&&'Archived',s.automation&&'Automation',showHost&&sessionHostName(s),labels[s.provider]||s.provider,s.model].filter(Boolean).join(' · ');
+  select.append(el('strong','',s.title),el('small','',meta));
   copy.append(select,sessionBadges);row.append(copy,el('span','status-dot '+s.status));
   select.onclick=()=>selectSession(s);
   row.onclick=event=>{if(!event.target.closest('a,button'))selectSession(s);};
@@ -698,7 +703,7 @@ function sidebar(){
       for(const project of buckets){
         const items=hostItems.filter(s=>(s.projectId||null)===project.id);
         if(project.id===null&&!items.length&&visibleProjects.length)continue;
-        const child=treeGroup(`host:${host.id}:project:${project.id||'ungrouped'}`,project.name,items,{projectId:project.id,level:1,archived:project.archived});
+        const child=treeGroup(`host:${host.id}:project:${project.id||'ungrouped'}`,project.name,items,{projectId:project.id,defaultHostId:host.id,level:1,archived:project.archived});
         addSessions(child.children,items);top.children.append(child.group);
       }
       area.append(top.group);
@@ -707,13 +712,8 @@ function sidebar(){
     for(const project of buckets){
       const projectItems=visibleSessions.filter(s=>(s.projectId||null)===project.id);
       if(project.id===null&&!projectItems.length&&visibleProjects.length)continue;
-      const top=treeGroup('project:'+(project.id||'ungrouped'),project.name,projectItems,{projectId:project.id,archived:project.archived});
-      for(const host of hosts){
-        const items=projectItems.filter(s=>s.hostId===host.id);
-        if(host.kind==='remote'&&!items.length)continue;
-        const child=treeGroup(`project:${project.id||'ungrouped'}:host:${host.id}`,host.name,items,{host,projectId:project.id,level:1});
-        addSessions(child.children,items);top.children.append(child.group);
-      }
+      const top=treeGroup('project:'+(project.id||'ungrouped'),project.name,projectItems,{projectId:project.id,archived:project.archived,flat:true});
+      addSessions(top.children,projectItems);
       area.append(top.group);
     }
   }
@@ -734,7 +734,7 @@ function renderOrchestratorSlot(){
   // An empty slot takes no row: the ◇ button in the section header starts one.
   $('new-orchestrator').hidden=!!s;area.hidden=!s;
   if(!s)return;
-  const row=sessionButton(s);row.classList.add('orchestrator-item');
+  const row=sessionButton(s,{showHost:false});row.classList.add('orchestrator-item');
   row.querySelector('small').textContent=`Orchestrator · ${labels[s.provider]||s.provider}${s.model?' · '+s.model:''}`;
   const more=el('button','group-action orchestrator-more','⋯');more.type='button';more.setAttribute('aria-label','Orchestrator actions');more.setAttribute('aria-haspopup','menu');
   const menu=el('div','orchestrator-menu');menu.setAttribute('role','menu');menu.hidden=true;
