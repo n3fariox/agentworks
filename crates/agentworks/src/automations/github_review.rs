@@ -70,12 +70,27 @@ fn event_pr(scope: &GithubReview, number: &str, pr: &Value) -> Value {
     pr
 }
 /// What push tracking knows about a PR when its membership fires: a new head
-/// tracking has seen but not yet recorded, and the last head a push occurrence
-/// was recorded for.
+/// tracking has seen but not yet recorded, the recorded head and the heads it
+/// replaced, and the last head a push occurrence was recorded for.
 #[derive(Default)]
 struct PushHint {
     new_head: Option<String>,
+    head: Option<String>,
+    seen: Vec<String>,
     fired: Option<String>,
+}
+impl PushHint {
+    /// The head a membership occurrence should review. A cached search can
+    /// trail tracking: a search head tracking has already moved past gives way
+    /// to tracking's. A head tracking has never seen may be newer, so it stays.
+    fn review_head(&self, searched: &Value) -> Option<String> {
+        if let Some(head) = &self.new_head {
+            return Some(head.clone());
+        }
+        let head = self.head.as_ref()?;
+        let searched = searched.as_str()?;
+        (searched != head && self.seen.iter().any(|s| s == searched)).then(|| head.clone())
+    }
 }
 /// Persist transport facts and the exact script version that will handle them.
 /// Returns the PR numbers that produced an occurrence.
@@ -123,10 +138,10 @@ fn observe(
             let mut payload = json!({"kind":kind,"number":number.parse::<u64>()?,"assigned":assigned,"reviewRequested":requested,"initial":initial,
                 "subscription":recipe.scope,"recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name}});
             if let Some(hint) = hints.get(number) {
-                // A cached search can trail tracking: review the newer head.
-                if let Some(head) = &hint.new_head {
+                if let Some(head) = hint.review_head(&pr["headSha"]) {
                     pr["headSha"] = json!(head);
                 }
+                // A head a push occurrence already sent for re-review.
                 payload["pushReviewed"] = json!(
                     hint.new_head.is_none()
                         && hint.fired.is_some()
@@ -271,6 +286,13 @@ fn push_hints(
             number.clone(),
             PushHint {
                 new_head: step.candidate,
+                head: old.and_then(|o| o["head"].as_str()).map(str::to_owned),
+                seen: old
+                    .and_then(|o| o["seen"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect(),
                 fired: old.and_then(|o| o["fired"].as_str()).map(str::to_owned),
             },
         );
@@ -2158,14 +2180,17 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
         let (id, payload) = pushes(&f).remove(0);
         f.s.data.lock().unwrap().status = "idle".into();
         dispatch(&f.app, &def, &id, &payload).await.unwrap();
-        // Then re-requests review of that same head: already sent, so skipped.
-        poll(&f, &def, Some(&snapshot(17, false, true, &b)), 3).await;
+        // Then re-requests review of that same head, while the cached search
+        // still reports the head before the push: it reviews b, already sent,
+        // so it is skipped.
+        poll(&f, &def, Some(&snapshot(17, false, true, &a)), 3).await;
         let all = events(f.app.store.lock().unwrap().test_connection());
         let (id, request) = all.last().unwrap().clone();
         assert_eq!(
             (request["kind"].clone(), request["pushReviewed"].clone()),
             (json!("pr.review_requested"), json!(true))
         );
+        assert_eq!(request["pr"]["headSha"], json!(b));
         dispatch(&f.app, &def, &id, &request).await.unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
         // A push and a request in the same poll: one occurrence, reviewing the
@@ -2182,6 +2207,14 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
         // The request covered c, so it is not reported as a push later.
         poll(&f, &def, Some(&snapshot(17, false, true, &b)), 6).await;
         assert_eq!(pushes(&f).len(), 1);
+        // A search ahead of tracking keeps its head: tracking never saw it.
+        let d = "d".repeat(40);
+        poll(&f, &def, Some(&none), 7).await;
+        poll(&f, &def, Some(&snapshot(17, false, true, &d)), 8).await;
+        let all = events(f.app.store.lock().unwrap().test_connection());
+        let (_, request) = all.last().unwrap();
+        assert_eq!(request["pr"]["headSha"], json!(d));
+        assert_eq!(request["pushReviewed"], false);
     }
     #[tokio::test]
     async fn editing_membership_choices_keeps_push_history() {
