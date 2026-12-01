@@ -29,6 +29,12 @@ class HarnessTests(unittest.TestCase):
         self.env=dict(os.environ, AGENTWORKS_PORT=str(port),AGENTWORKS_BIND="127.0.0.1",AGENTWORKS_ROOTS=str(self.cwd),AGENTWORKS_CATALOG_PATH=str(self.cwd/"catalog.json"),AGENTWORKS_DB_PATH=str(self.cwd/"sessions.sqlite3"),AGENTWORKS_AUTH_MODE="existing",ACP_FIXTURE_ASYNC="1",CODEX_PATH=str(self.root/"tests/codex-acp.test.py"))
         self.env["ACP_FIXTURE_CWD"]=str(self.cwd)
         self.env["ACP_FIXTURE_NATIVE_LOG"]=str(self.cwd/"native.jsonl")
+        if self._testMethodName.startswith("test_cold_default_model"):
+            self.env["ACP_FIXTURE_COLD_MODELS"]="1"
+        if self._testMethodName == "test_cold_default_model_empty_catalog":
+            self.env["ACP_FIXTURE_COLD_MODELS"]="empty"
+        if self._testMethodName == "test_cold_default_model_refresh_failure":
+            self.env["ACP_FIXTURE_COLD_MODELS_ERROR"]="1"
         self.log=tempfile.TemporaryFile(mode="w+")
         self.addCleanup(self.log.close)
         self.start()
@@ -107,6 +113,50 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(restored["session"]["status"],"suspended")
         self.request(path+"/resume","POST",{})
         self.until(lambda:self.request(path)["session"]["status"]=="idle")
+
+    def cold_default_session(self, model):
+        # No discovery request or earlier session has populated either model cache.
+        self.assertEqual(self.request("/api/models")["entries"], [])
+        settings=self.request("/api/settings")
+        settings["defaultModels"]["codex-rust"]=model
+        self.request("/api/settings","PUT",settings)
+        created=self.request("/api/sessions","POST",dict(provider="codex-rust",cwd=str(self.cwd)))
+        path="/api/sessions/"+created["id"]
+        snapshot=self.until(lambda:(s if (s:=self.request(path))["session"]["status"] in ("idle","error") else None))
+        native=[json.loads(line) for line in (self.cwd/"native.jsonl").read_text().splitlines()]
+        self.assertEqual(len([v for v in native if v.get("method")=="thread/start"]),1)
+        self.assertFalse(any(v.get("method")=="turn/start" for v in native))
+        return snapshot,native
+
+    def assert_cold_default_resolves(self):
+        snapshot,native=self.cold_default_session("test-model")
+        self.assertEqual(snapshot["session"]["status"],"idle",snapshot["session"])
+        self.assertGreaterEqual(len([v for v in native if v.get("method")=="model/list"]),2)
+        self.assertEqual(snapshot["models"]["currentValue"],"test-model")
+        self.assertTrue(any(v.get("method")=="thread/settings/update" and v["params"].get("model")=="test-model" for v in native))
+        entries=self.request("/api/models")["entries"]
+        self.assertTrue(any(any(o["value"]=="test-model" for o in e["options"]) for e in entries))
+
+    def test_cold_default_model_resolves_before_rejection(self):
+        self.assert_cold_default_resolves()
+
+    def test_cold_default_model_empty_catalog(self):
+        self.assert_cold_default_resolves()
+
+    def test_cold_default_model_still_rejects_unavailable_model(self):
+        snapshot,native=self.cold_default_session("removed-model")
+        self.assertEqual(snapshot["session"]["status"],"error")
+        self.assertEqual(len([v for v in native if v.get("method")=="model/list"]),2)
+        self.assertIn("no longer advertised",json.dumps(snapshot))
+        self.assertFalse(any(v.get("method")=="thread/settings/update" for v in native))
+
+    def test_cold_default_model_refresh_failure(self):
+        snapshot,native=self.cold_default_session("test-model")
+        self.assertEqual(snapshot["session"]["status"],"error")
+        self.assertEqual(len([v for v in native if v.get("method")=="model/list"]),2)
+        self.assertIn("Model discovery unavailable",json.dumps(snapshot))
+        self.assertNotIn("no longer advertised",json.dumps(snapshot))
+        self.assertFalse(any(v.get("method")=="thread/settings/update" for v in native))
 
     def test_native_rename_names_the_session_in_both_places(self):
         created=self.request("/api/sessions","POST",dict(provider="codex-rust",cwd=str(self.cwd),title="Before rename"))
