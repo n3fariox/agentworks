@@ -147,7 +147,7 @@ fn role_prompt(
 async fn open_session(
     connection: &ConnectionTo<Agent>,
     s: &Session,
-) -> Result<Value, agent_client_protocol::Error> {
+) -> Result<(Value, bool), agent_client_protocol::Error> {
     if {
         let data = s.data.lock().unwrap();
         data.provider_history_deleted || data.provider_history_delete_pending
@@ -171,13 +171,14 @@ async fn open_session(
         "Opening the agent session"
     });
     let started = Instant::now();
+    let model_discovery = init["_meta"]["agentworks"]["modelDiscovery"] == true;
     let opened = open_initialized(connection, s, init).await;
     tracing::info!(
         elapsed_ms = ms(started),
         ok = opened.is_ok(),
         "Opened the provider session"
     );
-    opened
+    opened.map(|created| (created, model_discovery))
 }
 
 /// Creates, forks, loads or resumes the provider session once `initialize` has
@@ -672,7 +673,7 @@ pub async fn run(
             cx.spawn(async move { responder.respond_with_result(codex_token(&session, &request).await) })
         },agent_client_protocol::on_receive_request!())
         .connect_with(transport,move |connection:ConnectionTo<Agent>|async move {
-            let created=tokio::time::timeout(Duration::from_secs(75),open_session(&connection,&s))
+            let (created,model_discovery)=tokio::time::timeout(Duration::from_secs(75),open_session(&connection,&s))
                 .await.map_err(|_|agent_client_protocol::Error::internal_error().data("Session initialization timed out"))??;
             if import_pending && s.provider=="opencode" {
                 if let Some(model)=created["configOptions"].as_array().and_then(|options|options.iter().find(|o|o["category"]=="model" || o["id"]=="model")).and_then(|o|o["currentValue"].as_str()) {
@@ -701,6 +702,16 @@ pub async fn run(
             }
             if let Some(model)=&desired_model {
                 let advertised=|config:&Value|config["options"].as_array().is_some_and(|items|items.iter().any(|o|o["value"]==*model));
+                // A cold Codex catalog can initially advertise only its fallback models.
+                // Resolve through this same host/connection before treating a saved default
+                // (or an explicit selection) as removed. Do not trust the UI's model cache.
+                if !advertised(&model_config) && cli_provider(&s.provider)=="codex" && model_discovery {
+                    s.startup("Refreshing the model catalog");
+                    let refreshed=tokio::time::timeout(Duration::from_secs(30),connection.send_request(agent_client_protocol::UntypedMessage {
+                        method:"_agentworks/models/list".into(),params:json!({}),
+                    }).block_task()).await.map_err(|_|agent_client_protocol::Error::internal_error().data("Model catalog refresh timed out"))??;
+                    model_config=parse_model_config(&refreshed,false).ok_or_else(||agent_client_protocol::Error::internal_error().data("Model catalog refresh returned no model list"))?;
+                }
                 // Goose waits only briefly for its inventory refresh, so a slow endpoint can
                 // leave a stale list. Goose accepts any ID, so the endpoint's own list decides.
                 let endpoint_model=!advertised(&model_config) && s.provider=="goose" && {
@@ -1125,7 +1136,7 @@ for line in sys.stdin:
                         host_id == source_host
                     );
                     if host_id != source_host {
-                        assert_eq!(first.unwrap()["sessionId"], "fresh-native");
+                        assert_eq!(first.unwrap().0["sessionId"], "fresh-native");
                         assert!(!s.data.lock().unwrap().lineage.native_used);
                     } else if reject {
                         let error = open_session(&connection, &s).await.unwrap_err();
@@ -1135,7 +1146,7 @@ for line in sys.stdin:
                             Some("recorded transcript")
                         );
                     } else {
-                        assert_eq!(first.unwrap()["sessionId"], "child-native");
+                        assert_eq!(first.unwrap().0["sessionId"], "child-native");
                         assert!(s.data.lock().unwrap().lineage.native_used);
                         assert_eq!(
                             s.data.lock().unwrap().provider_session_id.as_deref(),
@@ -1245,7 +1256,7 @@ for line in sys.stdin:
                 .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
                     let first = open_session(&connection, &s).await;
                     if supports {
-                        assert_eq!(first.unwrap()["sessionId"], "native");
+                        assert_eq!(first.unwrap().0["sessionId"], "native");
                         // A reconnect resumes and must carry the role again.
                         s.data.lock().unwrap().provider_session_id = Some("native".into());
                         open_session(&connection, &s).await.unwrap();

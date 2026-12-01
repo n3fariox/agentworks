@@ -21,6 +21,7 @@ def harness():
         print(json.dumps(value), flush=True)
 
     turn = 0
+    model_lists = 0
     active = None
     active_thread = "thread-1"
     deleted = set()
@@ -144,7 +145,12 @@ def harness():
             assert p["cwd"].startswith("/") and p["includeLayers"] is False
             result = dict(config=dict(developer_instructions="Configured developer guidance."))
         elif method == "model/list":
-            if os.environ.get("ACP_FIXTURE_MODEL_ERROR"):
+            model_lists += 1
+            if os.environ.get("ACP_FIXTURE_COLD_MODELS") and model_lists == 1:
+                result = dict(data=[] if os.environ["ACP_FIXTURE_COLD_MODELS"] == "empty" else [dict(model="bundled-model", displayName="Bundled fallback")])
+                send(dict(id=v["id"],result=result))
+                continue
+            if os.environ.get("ACP_FIXTURE_MODEL_ERROR") or (os.environ.get("ACP_FIXTURE_COLD_MODELS_ERROR") and model_lists > 1):
                 send(dict(id=v["id"],error=dict(code=-32603,message="Model discovery unavailable")))
                 continue
             result = dict(data=[dict(model="test-model", displayName="Test Model", additionalSpeedTiers=["fast"], supportedReasoningEfforts=[dict(reasoningEffort="medium"), dict(reasoningEffort="high")], defaultReasoningEffort="medium")])
