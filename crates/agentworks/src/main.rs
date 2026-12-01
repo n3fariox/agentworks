@@ -905,7 +905,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     {
         timeouts::set_default(policy);
     }
+    let mut session_sources = Vec::new();
     for (metadata, mut data) in restored {
+        if let Some(project) = data.project_id.clone() {
+            // Mirrors the pre-explicit-folder fallback: a worktree's source checkout, else its cwd.
+            let source = data
+                .worktree
+                .as_ref()
+                .map_or_else(|| metadata.cwd.clone(), |w| w.main_top.clone());
+            session_sources.push((project, metadata.host_id.clone(), source, metadata.created));
+        }
         inbox_delivery::restore(&mut data);
         data.async_tasks.forget_finished_details();
         data.continuation.reconcile();
@@ -986,6 +995,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
         s.status("suspended");
         app.sessions.lock().unwrap().insert(s.id.clone(), s);
+    }
+    match app
+        .catalog
+        .lock()
+        .unwrap()
+        .adopt_session_directories(&session_sources)
+    {
+        Ok(adopted) if !adopted.is_empty() => {
+            eprintln!(
+                "Restored project folders from session history for {} project(s)",
+                adopted.len()
+            )
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("Could not restore project folders from session history: {e}"),
     }
     service_restart::initialize(&app)?;
     input_queue::initialize(&app)?;

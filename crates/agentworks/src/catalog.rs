@@ -121,6 +121,10 @@ pub struct CatalogData {
     /// The orchestrator slot: one ungrouped session that manages every project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator: Option<String>,
+    /// Set once `adopt_session_directories` has run, so a folder list the
+    /// person later clears is never refilled from session history.
+    #[serde(default, rename = "sessionDirectoriesAdopted")]
+    pub session_directories_adopted: bool,
 }
 pub struct Catalog {
     path: PathBuf,
@@ -452,6 +456,75 @@ impl Catalog {
             .map_err(|_| "Could not save project directories")?;
         Ok(project)
     }
+    /// One-time carry-over for catalogs saved before explicit project folders.
+    /// Earlier builds started a project's new sessions in its newest session's
+    /// source checkout when no directory was saved; the explicit-only folder
+    /// list dropped that, so those projects appeared to lose their folders.
+    /// A project with no saved folders adopts, per host, the newest source
+    /// among `sources` (project id, host id, source path, created), local
+    /// host first. Projects with any saved folder are never touched, and the
+    /// catalog records that this ran so later clears are respected.
+    pub fn adopt_session_directories(
+        &mut self,
+        sources: &[(String, String, PathBuf, u64)],
+    ) -> io::Result<Vec<String>> {
+        if self.data.session_directories_adopted {
+            return Ok(Vec::new());
+        }
+        let mut data = self.data.clone();
+        let mut adopted = Vec::new();
+        for project in &mut data.projects {
+            if !project.directory_ids.is_empty() || !project.default_locations.is_empty() {
+                continue;
+            }
+            let mut newest: BTreeMap<&str, (&Path, u64)> = BTreeMap::new();
+            for (project_id, host_id, path, created) in sources {
+                if project_id != &project.id || path.as_os_str().is_empty() {
+                    continue;
+                }
+                let entry = newest.entry(host_id).or_insert((path, *created));
+                if *created > entry.1 {
+                    *entry = (path, *created);
+                }
+            }
+            let mut picks: Vec<_> = newest.into_iter().collect();
+            picks.sort_by_key(|(host, (_, created))| {
+                (*host != "local", std::cmp::Reverse(*created))
+            });
+            for (host_id, (path, _)) in picks {
+                let id = match data
+                    .locations
+                    .iter()
+                    .find(|l| l.host_id == host_id && l.path == path)
+                {
+                    Some(location) => location.id.clone(),
+                    None => {
+                        let id = Uuid::new_v4().to_string();
+                        data.locations.push(Location {
+                            id: id.clone(),
+                            host_id: host_id.into(),
+                            path: path.into(),
+                        });
+                        id
+                    }
+                };
+                project
+                    .default_locations
+                    .entry(host_id.into())
+                    .or_insert(id.clone());
+                if !project.location_ids.contains(&id) {
+                    project.location_ids.push(id.clone());
+                }
+                project.directory_ids.push(id);
+            }
+            if !project.directory_ids.is_empty() {
+                adopted.push(project.id.clone());
+            }
+        }
+        data.session_directories_adopted = true;
+        self.save(data)?;
+        Ok(adopted)
+    }
     pub fn first_directory(&self, project_id: Option<&str>) -> Option<Location> {
         let project = self
             .data
@@ -732,6 +805,93 @@ fn migrate_default_locations(data: &mut CatalogData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Regression: catalogs saved before explicit folders had projects whose
+    /// sessions started in their newest session's checkout with no saved
+    /// directory. Upgrading must carry that folder over once, keep saved
+    /// folders untouched, and never refill a list cleared afterwards.
+    #[test]
+    fn pre_folder_catalog_keeps_session_folders_after_upgrade() {
+        let path = std::env::temp_dir().join(format!("agentworks-adopt-{}.json", Uuid::new_v4()));
+        // Shape of a catalog written by the build before `directoryIds`.
+        std::fs::write(
+            &path,
+            r#"{"projects":[
+                {"id":"implicit","name":"Implicit","locationIds":["wt"]},
+                {"id":"saved","name":"Saved","locationIds":["s"],"defaultLocations":{"local":"s"}},
+                {"id":"empty","name":"Empty"}],
+              "locations":[
+                {"id":"wt","hostId":"local","path":"/repo/.worktrees/a"},
+                {"id":"s","hostId":"local","path":"/srv/saved"}]}"#,
+        )
+        .unwrap();
+        let mut catalog = Catalog::open(path.clone()).unwrap();
+        assert!(catalog.first_directory(Some("implicit")).is_none());
+        let sources = [
+            (
+                "implicit".into(),
+                "local".into(),
+                PathBuf::from("/repo/old"),
+                1,
+            ),
+            ("implicit".into(), "local".into(), PathBuf::from("/repo"), 5),
+            (
+                "implicit".into(),
+                "rock".into(),
+                PathBuf::from("/srv/remote"),
+                9,
+            ),
+            (
+                "saved".into(),
+                "local".into(),
+                PathBuf::from("/elsewhere"),
+                9,
+            ),
+        ];
+        let adopted = catalog.adopt_session_directories(&sources).unwrap();
+        assert_eq!(adopted, ["implicit"]);
+        let catalog = Catalog::open(path.clone()).unwrap();
+        let folders = |c: &Catalog, id: &str| -> Vec<(String, PathBuf)> {
+            let p = c.data.projects.iter().find(|p| p.id == id).unwrap();
+            p.directory_ids
+                .iter()
+                .map(|d| {
+                    let l = c.data.locations.iter().find(|l| &l.id == d).unwrap();
+                    (l.host_id.clone(), l.path.clone())
+                })
+                .collect()
+        };
+        // Newest source per host, local first; history and saved folders intact.
+        assert_eq!(
+            folders(&catalog, "implicit"),
+            [
+                ("local".into(), PathBuf::from("/repo")),
+                ("rock".into(), PathBuf::from("/srv/remote"))
+            ]
+        );
+        assert!(
+            catalog.data.projects[0]
+                .location_ids
+                .contains(&"wt".to_string())
+        );
+        assert_eq!(
+            folders(&catalog, "saved"),
+            [("local".into(), PathBuf::from("/srv/saved"))]
+        );
+        assert!(folders(&catalog, "empty").is_empty());
+        assert_eq!(catalog.data.locations.len(), 4);
+        // A list cleared after the upgrade stays cleared across restarts.
+        let mut catalog = catalog;
+        catalog.set_directories("implicit", vec![]).unwrap();
+        assert!(
+            catalog
+                .adopt_session_directories(&sources)
+                .unwrap()
+                .is_empty()
+        );
+        let catalog = Catalog::open(path.clone()).unwrap();
+        assert!(folders(&catalog, "implicit").is_empty());
+        let _ = std::fs::remove_file(path);
+    }
     #[test]
     fn ordered_directories_persist_and_clear_without_using_history() {
         let path =
