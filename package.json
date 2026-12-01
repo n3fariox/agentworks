@@ -8,6 +8,7 @@
     "start": "scripts/mise-cargo.sh run --locked",
     "test:smoke": "node scripts/smoke.mjs",
     "test:browser": "playwright test",
+    "test:browser-diagnostics": "playwright test tests/browser-diagnostics.spec.mjs tests/browser-diagnostics-api.spec.mjs",
     "verify": "node scripts/verify.mjs",
     "test:goose": "node scripts/goose-smoke.mjs",
     "test:opencode": "node scripts/opencode-smoke.mjs",

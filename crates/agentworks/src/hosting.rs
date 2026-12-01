@@ -23,11 +23,19 @@ fn metadata() -> &'static str {
 }
 
 pub async fn index() -> Html<String> {
-    Html(include_str!("../../../web/index.html").replace("<!-- PWA_METADATA -->", metadata()))
+    Html(
+        include_str!("../../../web/index.html")
+            .replace("<!-- PWA_METADATA -->", metadata())
+            .replace("<!-- BROWSER_BUILD -->", agentworks_runtime::remote::BUILD),
+    )
 }
 
 pub async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
     let (mime, body): (&str, &[u8]) = match name.as_str() {
+        "browser-diagnostics.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../../web/browser-diagnostics.js"),
+        ),
         "favicon.svg" => ("image/svg+xml", include_bytes!("../../../web/favicon.svg")),
         "dashboard" => {
             let page = include_str!("../../../web/dashboard.html");

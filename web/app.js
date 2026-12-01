@@ -166,11 +166,12 @@ const notifications=setupNotifications({getSessions:()=>sessions,getActive:()=>a
 
 async function api(path, options={}) {
   const response=await fetch(appUrl(path),{...options,headers:{'Content-Type':'application/json',...options.headers}});
-  if(!response.ok){const error=new Error(await response.text());error.status=response.status;throw error;}
+  if(!response.ok){const error=new Error(await response.text());error.status=response.status;error.diagnosticMessage=`HTTP ${response.status} ${options.method||'GET'} API request failed`;throw error;}
   return response.json();
 }
 // tone: 'error' (default) or 'success'; success uses a polite status region.
 function toast(message,tone='error') {
+  if(message instanceof Error){if(!message.status)globalThis.browserDiagnostics?.report(message);message=message.message;}
   const node=$('toast');node.hidden=true;node.dataset.tone=tone==='success'?'success':'error';node.setAttribute('role',tone==='success'?'status':'alert');
   node.textContent=message;node.hidden=false;
   clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('toast').hidden=true,6500);
@@ -405,7 +406,7 @@ async function openFork(parent=active,extra={}){
     forkSource.turns=completed.length;
     for(const [i,e] of completed.entries())$('fork-boundary').append(new Option(`Completed turn ${i+1} · event ${e.seq}`,String(e.seq)));
     renderForkHeader();
-  }catch(e){toast(e.message);}
+  }catch(e){toast(e);}
 }
 function resetCreateModels(){
   discoveryGeneration++;
@@ -604,7 +605,7 @@ function hostNote(host){
 }
 async function hostAction(host,action){
   if(action==='remove'&&!confirm(`Remove host ${host.name}? Its worker stops; nothing on that machine is deleted.`))return;
-  try{await api(`/api/hosts/${host.id}`+(action==='remove'?'':'/reconnect'),{method:action==='remove'?'DELETE':'POST'});await refreshSessions();}catch(e){toast(e.message);}
+  try{await api(`/api/hosts/${host.id}`+(action==='remove'?'':'/reconnect'),{method:action==='remove'?'DELETE':'POST'});await refreshSessions();}catch(e){toast(e);}
 }
 let terminalHost=null;
 function openHostTerminal(host){terminalHost=host;localStorage.setItem('agentworks-terminal-host',host.id);workspace.showView('host-terminal');sidebar();}
@@ -742,7 +743,7 @@ function renderOrchestratorSlot(){
   const busy=()=>['running','waiting','cancelling'].includes(s.status);
   const item=(label,run)=>{const b=el('button','',label);b.type='button';b.setAttribute('role','menuitem');b.onclick=e=>{e.stopPropagation();closeSlotMenu?.();if(busy()){toast('The orchestrator is mid-turn; wait for it to finish, or stop it.');return;}run();};menu.append(b);};
   item('Fork to another harness…',()=>openFork(s,{orchestrator:true,projectId:null,title:s.title,workspaceMode:'directory'}));
-  item('Clear slot',async()=>{if(!confirm(`Clear the orchestrator slot? “${s.title}” and its conversation will be deleted.`))return;try{await api('/api/orchestrator',{method:'DELETE'});orchestratorId=null;await refreshSessions();}catch(error){toast(error.message);}});
+  item('Clear slot',async()=>{if(!confirm(`Clear the orchestrator slot? “${s.title}” and its conversation will be deleted.`))return;try{await api('/api/orchestrator',{method:'DELETE'});orchestratorId=null;await refreshSessions();}catch(error){toast(error);}});
   more.onclick=e=>{
     e.stopPropagation();if(!menu.hidden){closeSlotMenu?.();return;}
     menu.hidden=false;
@@ -1250,7 +1251,7 @@ function consume(e,live=false){
   }
 }
 async function resumeSession(id){
-  try{await api(`/api/sessions/${id}/resume`,{method:'POST',body:'{}'});}catch(e){toast(e.message);}
+  try{await api(`/api/sessions/${id}/resume`,{method:'POST',body:'{}'});}catch(e){toast(e);}
 }
 // Additional settings come from the adapter, including unknown select categories.
 function renderSessionConfig(){
@@ -1280,7 +1281,7 @@ function renderSessionConfig(){
         const id=active?.id;if(!id)return;
         control.disabled=true;
         try{await api(`/api/sessions/${id}/configuration`,{method:'POST',body:JSON.stringify({configId:option.id,value:option.type==='boolean'?control.checked:control.value})});}
-        catch(error){toast(error.message);delete root.dataset.config;updateControls();}
+        catch(error){toast(error);delete root.dataset.config;updateControls();}
       };
       label.append(control);root.append(label);
     }
@@ -1290,6 +1291,7 @@ function renderSessionConfig(){
 }
 
 function updateControls(){
+  globalThis.browserDiagnostics?.context({build:config?.build||'',session:active?.id||'',host:active?.hostId||'',provider:active?.provider||'',view:active?'session':'overview',status,connection:connected?'connected':'disconnected'});
   backgroundJobs.render();questions.refresh();
   $('archive-session').textContent=active?.archived?'Unarchive session':'Archive session';
   $('archive-session').disabled=!active?.archived&&['running','waiting','cancelling'].includes(status);
@@ -1348,7 +1350,7 @@ const imageViewer=setupImageViewer($('messages'));
 const attachments=setupAttachments({appUrl,el,toast,uuid,getSession:()=>active,canAttach:()=>!!active&&!$('prompt').disabled&&!STARTING.includes(status),button:$('attach'),input:$('attach-input'),list:$('attachment-list'),dropTarget:$('composer')});
 const decorateMarkdown=setupChatReferences({getSession:()=>active,getSessions:()=>sessions,openSession:async id=>{
   try{const target=sessions.find(s=>s.id===id)||(await api('/api/sessions/'+encodeURIComponent(id))).session;selectSession(target);}
-  catch(e){toast('Cannot open session: '+e.message);}
+  catch(e){globalThis.browserDiagnostics?.report(e);toast('Cannot open session: '+e.message);}
 },openTask:(projectId,number)=>projectTasks.open(projectId,number),openFile:(session,path,line)=>workspace?.openSideFile(session,path,line),fileUrl,imageViewer});
 // chat.user formatting is known per session after its first reply: off skips
 // further requests for this page load, and on asks once per user message.
@@ -1522,7 +1524,7 @@ function draw(){
       button.onclick=async()=>{
         button.disabled=true;
         try{await api(`/api/sessions/${active.id}/approvals/${id}`,{method:'POST',body:JSON.stringify({optionId:option.optionId})});}
-        catch(e){toast(e.message);button.disabled=false;}
+        catch(e){toast(e);button.disabled=false;}
       };card.append(button);
     }pending.append(card);
   }
@@ -1685,7 +1687,7 @@ $('project-remove-ungroup').onchange=describeProjectRemove;
 async function archiveProject(project){
   if(!project)return;
   if(!project.archived)return openProjectRemove('archive',project);
-  try{await api(`/api/projects/${project.id}/archive`,{method:'POST',body:JSON.stringify({archived:false})});$('project-dialog').close();await refreshSessions();}catch(error){if($('project-dialog').open)$('project-error').textContent=error.message;else toast(error.message);}
+  try{await api(`/api/projects/${project.id}/archive`,{method:'POST',body:JSON.stringify({archived:false})});$('project-dialog').close();await refreshSessions();}catch(error){if($('project-dialog').open)$('project-error').textContent=error.message;else toast(error);}
 }
 $('archive-project').onclick=()=>archiveProject(projects.find(p=>p.id===editingProject));
 $('delete-project').onclick=()=>openProjectRemove('delete');
@@ -1704,7 +1706,7 @@ $('project-remove-form').onsubmit=async event=>{
 };
 $('session-project').onchange=async event=>{
   try{const updated=await api(`/api/sessions/${active.id}/project`,{method:'POST',body:JSON.stringify({projectId:event.target.value||null})});Object.assign(active,updated);workspace?.sessionSelected(active);await refreshSessions();}
-  catch(error){toast(error.message);updateProjectControls();}
+  catch(error){toast(error);updateProjectControls();}
 };
 $('dismiss-create').onclick=()=>$('create-dialog').close();
 $('menu').onclick=()=>document.body.classList.toggle('menu-open');$('session-home').onclick=()=>{if(history.state?.agentworks==='chat')history.back();else showBrowser();};$('session-search').onclick=()=>$('palette-search').click();$('scrim').onclick=()=>document.body.classList.remove('menu-open');
@@ -1719,17 +1721,17 @@ $('show-usage').onclick=async()=>{
   if(!active||status!=='idle')return;
   $('show-usage').disabled=true;
   try{if(active.provider==='antigravity'){await api(`/api/sessions/${active.id}/quota/refresh`,{method:'POST',body:'{}'});}else{await api(`/api/sessions/${active.id}/prompt`,{method:'POST',body:JSON.stringify({text:active.provider.startsWith('claude')?'/usage':'/status',requestId:uuid()})});}}
-  catch(e){toast(e.message);}finally{updateControls();}
+  catch(e){toast(e);}finally{updateControls();}
 };
 $('permission-mode-picker').onchange=async event=>{
   if(!active)return;
   const mode=event.target.value;event.target.disabled=true;
   try{await api(`/api/sessions/${active.id}/permission-mode`,{method:'POST',body:JSON.stringify({mode})});}
-  catch(error){toast(error.message);updateControls();}
+  catch(error){toast(error);updateControls();}
 };
 $('model-picker').onchange=async event=>{
   try{await api(`/api/sessions/${active.id}/model`,{method:'POST',body:JSON.stringify({model:event.target.value})});}
-  catch(error){toast(error.message);event.target.value=modelConfig.currentValue;}
+  catch(error){toast(error);event.target.value=modelConfig.currentValue;}
 };
 $('create-dialog').addEventListener('close',()=>{slotIntent=false;});
 $('create-form').onsubmit=async event=>{
@@ -1809,7 +1811,7 @@ $('composer').onsubmit=async event=>{
     }
     settle(sid,submission,text);
     if(attached.length)attachments.clear(sid,attached);
-  }catch(e){toast(e.message);}finally{updateControls();}
+  }catch(e){toast(e);}finally{updateControls();}
 };
 function updateReferencePicker(){if(taskMentions.wants()){mentions.close();taskMentions.update();}else{taskMentions.close();mentions.update();}}
 $('prompt').addEventListener('click',updateReferencePicker);
@@ -1818,7 +1820,7 @@ $('prompt').addEventListener('click',updateCommands);
 $('prompt').addEventListener('keyup',event=>{if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key)){updateCommands();if(!['ArrowUp','ArrowDown'].includes(event.key))updateReferencePicker();}});
 $('prompt').onkeydown=event=>{if(taskMentions.keydown(event)||mentions.keydown(event))return;if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&!composerKeyboard.matches){event.preventDefault();$('composer').requestSubmit();}};
 $('resume-session').onclick=()=>{if(active)resumeSession(active.id);};
-$('stop').onclick=async()=>{if(!active)return;const sid=active.id,seq=currentUserSeq;$('stop').disabled=true;try{await api(`/api/sessions/${sid}/cancel${seq!=null?'?userSeq='+seq:''}`,{method:'POST',body:'{}'});}catch(e){toast(e.message);}finally{updateControls();}};
+$('stop').onclick=async()=>{if(!active)return;const sid=active.id,seq=currentUserSeq;$('stop').disabled=true;try{await api(`/api/sessions/${sid}/cancel${seq!=null?'?userSeq='+seq:''}`,{method:'POST',body:'{}'});}catch(e){toast(e);}finally{updateControls();}};
 async function deleteSession(session,providerHistory=false){
   if(!session)return;
   const question=providerHistory
@@ -1830,7 +1832,7 @@ async function deleteSession(session,providerHistory=false){
     await api(`/api/sessions/${id}${providerHistory?'?providerHistory=true':''}`,{method:'DELETE'});
     if(active?.id===id)closeActive();
     await refreshSessions();
-  }catch(e){toast(e.message);}
+  }catch(e){toast(e);}
 }
 $('close-session').onclick=()=>deleteSession(active);
 $('delete-provider-history').onclick=()=>deleteSession(active,true);
@@ -2126,7 +2128,7 @@ async function openSettings(){
     $('settings-dialog').showModal();
     $('settings-dialog').querySelector('.settings-content').scrollTop=0;
     refreshService();
-  }catch(e){toast(e.message);}
+  }catch(e){toast(e);}
 };
 $('dismiss-settings').onclick=()=>$('settings-dialog').close();
 $('settings-form').onsubmit=async event=>{
@@ -2174,6 +2176,7 @@ $('host-terminal-back').onclick=()=>{workspace.showView('sessions');sidebar();if
 sidePanel=setupSidePanel({panel:$('side-panel'),tabs:{files:$('side-tab-files'),diff:$('side-tab-diff')},triggers:{files:$('session-files'),diff:$('session-diff')},close:$('side-close'),renderers:{files:workspace.sideFiles,diff:diffView},getActive:()=>active,phone});
 async function init(){
   config=await api('/api/status');
+  globalThis.browserDiagnostics?.context({build:config.build||''});
   $('host-address').textContent=location.host+' · '+(buildLabel(config.build)||'Linux prototype');
   renderProviderPicker();
   applyRoots();
@@ -2197,7 +2200,7 @@ async function init(){
   notificationTray=setupNotificationTray({openAlert:openNotificationAlert,onAlertsChange:updateNotificationIndicators,getOrchestrator:()=>orchestratorId});
   window.addEventListener('focus',()=>{if(isAutoDismissEnabled()&&active?.id)notificationTray?.dismissSessionAlerts(active.id);});
 }
-init().catch(error=>toast('Cannot reach the local server: '+error.message));
+init().catch(error=>{globalThis.browserDiagnostics?.report(error);toast('Cannot reach the local server: '+error.message);});
 
 setupCommunication({api,getActive:()=>active,getSessions:()=>sessions,selectSession,toast,getOrchestrator:()=>orchestratorId});
 setupInboxDelivery({api,getActive:()=>active,toast,uuid});
@@ -2256,7 +2259,7 @@ setupPalettes({
 
 async function refreshContinuation(){
   const id=active?.id;if(!id)return;
-  try{const snapshot=await api(`/api/sessions/${id}`);if(active?.id===id){active.continuation=snapshot.session.continuation;renderContinuation();updateControls();}}catch(e){toast(e.message);}
+  try{const snapshot=await api(`/api/sessions/${id}`);if(active?.id===id){active.continuation=snapshot.session.continuation;renderContinuation();updateControls();}}catch(e){toast(e);}
 }
 function renderContinuation(){
   const p=active?.continuation||{};
@@ -2272,7 +2275,7 @@ function renderContinuation(){
   $('continuation-schedule').disabled=!p.enabled||!p.limited;
   $('continuation-now').disabled=(!p.limited&&readStorage(sessionStorage,'agentworks-manual-continuation',null)?.sid!==active?.id)||!!$('continuation-now').dataset.busy;
 }
-async function setContinuation(payload){if(!active)return;try{await api(`/api/sessions/${active.id}/continuation`,{method:'PUT',body:JSON.stringify(payload)});await refreshContinuation();}catch(e){toast(e.message);}}
+async function setContinuation(payload){if(!active)return;try{await api(`/api/sessions/${active.id}/continuation`,{method:'PUT',body:JSON.stringify(payload)});await refreshContinuation();}catch(e){toast(e);}}
 $('continuation-save-bounds').onclick=()=>{const deadline=new Date($('continuation-deadline').value).getTime(),maxAttempts=Number($('continuation-attempts').value);if(!Number.isFinite(deadline)||!Number.isInteger(maxAttempts)){toast('Choose a valid deadline and attempt count');return;}setContinuation({enabled:true,deadline,maxAttempts});};
 $('continuation-enabled').onchange=()=>setContinuation({enabled:$('continuation-enabled').checked});
 $('continuation-cancel').onclick=()=>setContinuation({enabled:false});
@@ -2297,7 +2300,7 @@ $('continuation-now').onclick=async()=>{
     }
     await api(`/api/sessions/${id}/prompt`,{method:'POST',body:JSON.stringify({text:'Inspect current task and tool results, then continue the unfinished assigned task within its saved scope and stop instructions. Do not replay prior commands. If complete, report completion.',requestId:pending.requestId})});
     sessionStorage.removeItem('agentworks-manual-continuation');
-  }catch(e){toast(e.message);}finally{delete button.dataset.busy;renderContinuation();}
+  }catch(e){toast(e);}finally{delete button.dataset.busy;renderContinuation();}
 };
 setInterval(()=>{if(active?.continuation?.dueAt)renderContinuation();},1000);
 
@@ -2369,10 +2372,10 @@ $('rename-form').onsubmit=async event=>{
 async function archiveSession(session){
   if(!session)return;
   const id=session.id;
-  try{const updated=await worktreeOwnership.archive(session);if(!updated)return;if(active?.id===id)Object.assign(active,updated);await refreshSessions();updateControls();}catch(e){toast(e.message);}
+  try{const updated=await worktreeOwnership.archive(session);if(!updated)return;if(active?.id===id)Object.assign(active,updated);await refreshSessions();updateControls();}catch(e){toast(e);}
 }
 async function removeRetainedWorktree(session){
-  try{if(await worktreeOwnership.removeRetained(session))await refreshSessions();}catch(e){toast(e.message);}
+  try{if(await worktreeOwnership.removeRetained(session))await refreshSessions();}catch(e){toast(e);}
 }
 $('archive-session').onclick=()=>archiveSession(active);
 $('fork-session').onclick=()=>openFork();
@@ -2415,12 +2418,12 @@ setupContextMenu({onError:message=>toast(message),resolve(target){
 }});
 $('suspend-session').onclick=async()=>{
   const id=active?.id;if(!id)return;
-  try{const updated=await api(`/api/sessions/${id}/suspend`,{method:'POST',body:'{}'});if(active?.id===id){Object.assign(active,updated);status=updated.status;updateControls();}await refreshSessions();}catch(e){toast(e.message);}
+  try{const updated=await api(`/api/sessions/${id}/suspend`,{method:'POST',body:'{}'});if(active?.id===id){Object.assign(active,updated);status=updated.status;updateControls();}await refreshSessions();}catch(e){toast(e);}
 };
 
 $('restart-session').onclick=async()=>{
   const id=active?.id;if(!id)return;
-  try{await api(`/api/sessions/${id}/restart`,{method:'POST',body:'{}'});$('lifecycle-menu').open=false;toast('Restarting harness…','success');}catch(e){toast(e.message);}
+  try{await api(`/api/sessions/${id}/restart`,{method:'POST',body:'{}'});$('lifecycle-menu').open=false;toast('Restarting harness…','success');}catch(e){toast(e);}
 };
 $('additional-directories').onclick=()=>{$('lifecycle-menu').open=false;additionalDirectories.open();};
 // Unknown until the harness first initializes; the server checks again when it starts.
@@ -2435,7 +2438,7 @@ $('change-directory').onclick=async()=>{
   try{
     const result=await api(`/api/sessions/${session.id}/directory`,{method:'POST',body:JSON.stringify({cwd:path})});
     toast(result.unchanged?'Already in that directory':result.restarted?'Moving the session and restarting its harness…':'Directory changed; it applies when the harness resumes','success');
-  }catch(e){toast(e.message);}
+  }catch(e){toast(e);}
 };
 
 $('dismiss-lifecycle').onclick=()=>{$('lifecycle-menu').open=false;$('lifecycle-menu').querySelector('summary').focus();};

@@ -2,6 +2,7 @@ mod account_quota;
 mod async_tasks;
 mod attachments;
 mod automations;
+mod browser_errors;
 mod browser_origin;
 mod catalog;
 mod codex_oauth;
@@ -1537,6 +1538,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/api/automations/{id}/run", post(automations::run))
         .route("/api/automations/{id}/runs", get(automations::runs))
+        .route(
+            "/api/browser-errors",
+            post(browser_errors::receive).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/status", get(status))
         .route("/api/activity", get(activity))
         .route("/api/settings", get(get_settings).put(save_settings))
