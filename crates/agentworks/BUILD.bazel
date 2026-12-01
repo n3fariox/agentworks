@@ -16,6 +16,7 @@ rust_binary(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.1.0",
+    # Includes the rmcp client/transports and regex permission evaluator from Cargo.toml.
     deps = [
         "//crates/agentworks-database",
         "//crates/agentworks-presentation",

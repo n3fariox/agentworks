@@ -1217,6 +1217,7 @@ mod tests {
                     mcp_endpoint: app.mcp_endpoint,
                     mcp_token: Mutex::new("fixture-only".into()),
                     mcp_refresh_pending: Default::default(),
+                    mcp_upstreams: Default::default(),
                     fresh_environment: Default::default(),
                     notifications: app.notifications.clone(),
                     scripts: app.scripts.clone(),

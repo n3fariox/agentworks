@@ -1,4 +1,4 @@
-//! Bounded bridge for the native MCP facade. Only messaging and secret requests cross a worker link.
+//! Bounded bridge for the native MCP facade. Messaging, secrets and approved upstream tool requests cross a worker link.
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -27,6 +27,8 @@ pub fn allowed(operation: &str) -> bool {
             | "acknowledge_message"
             | "list_session_secrets"
             | "resolve_secrets"
+            | "upstream_call"
+            | "upstream_poll"
     )
 }
 pub fn valid_call(call: &Value) -> bool {
@@ -87,9 +89,9 @@ pub async fn forward(
         if let Some(tools) = value["tools"].as_array_mut() {
             // run_with_secrets executes in the facade on this host, so its call never crosses.
             tools.retain(|tool| {
-                tool["name"]
-                    .as_str()
-                    .is_some_and(|name| allowed(name) || name == "run_with_secrets")
+                tool["name"].as_str().is_some_and(|name| {
+                    allowed(name) || name == "run_with_secrets" || name.starts_with("upstream__")
+                })
             });
         }
     }

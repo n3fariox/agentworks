@@ -61,6 +61,8 @@ pub use agentworks_runtime::remote::{DEFAULT_REMOTE_COMMAND, Host};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<crate::mcp_upstreams::Server>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<agentworks_workspace::config::Settings>,
     pub roots: Option<Vec<PathBuf>>,
@@ -156,6 +158,8 @@ impl Catalog {
         migrate_slugs(&mut data)?;
         migrate_default_locations(&mut data);
         crate::tasks::validate_catalog(&data)?;
+        crate::mcp_upstreams::validate(&data.settings.mcp_servers)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(Self { path, data })
     }
     pub(crate) fn save(&mut self, data: CatalogData) -> io::Result<()> {
@@ -1266,6 +1270,7 @@ mod tests {
         catalog.set_archived(&project.id, true).unwrap();
         catalog
             .settings(Settings {
+                mcp_servers: Vec::new(),
                 roots: Some(vec![PathBuf::from("/projects")]),
                 default_models: HashMap::from([("codex".into(), "example-model".into())]),
                 timeouts: None,

@@ -29,6 +29,8 @@ mod lifecycle;
 mod limit_resume;
 mod login_env;
 mod mcp;
+mod mcp_permissions;
+mod mcp_upstreams;
 mod model_catalog;
 mod model_providers;
 #[cfg(feature = "model-viewer")]
@@ -192,6 +194,7 @@ struct Session {
     mcp_endpoint: std::net::SocketAddr,
     mcp_token: Mutex<String>,
     mcp_refresh_pending: std::sync::atomic::AtomicBool,
+    mcp_upstreams: mcp_upstreams::SessionState,
     /// Restart harness: the next local start re-reads the login environment.
     fresh_environment: std::sync::atomic::AtomicBool,
     /// U-02; cloned from the app hub so `emit` needs no global state.
@@ -725,6 +728,7 @@ impl Session {
         Ok(())
     }
     fn clear_approvals(&self) {
+        self.mcp_upstreams.cancel();
         let approvals = std::mem::take(&mut *self.approvals.lock().unwrap());
         for (id, approval) in approvals {
             let _ = approval.answer.send(None);
@@ -981,6 +985,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             mcp_endpoint: app.mcp_endpoint,
             mcp_token: Mutex::new(Uuid::new_v4().to_string()),
             mcp_refresh_pending: std::sync::atomic::AtomicBool::new(false),
+            mcp_upstreams: Default::default(),
             fresh_environment: Default::default(),
             notifications: app.notifications.clone(),
             scripts: app.scripts.clone(),
@@ -1330,6 +1335,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         )
         .route(
+            "/mcp-servers.js",
+            get(|| async {
+                ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../../../web/mcp-servers.js"))
+            }),
+        )
+        .route(
             "/secrets.js",
             get(|| async {
                 (
@@ -1529,6 +1540,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/status", get(status))
         .route("/api/activity", get(activity))
         .route("/api/settings", get(get_settings).put(save_settings))
+        .route("/api/mcp/servers", get(mcp_upstreams::get).put(mcp_upstreams::save))
+        .route("/api/mcp/preview", post(mcp_upstreams::preview))
         .route("/api/roles", get(roles::get_roles).post(roles::create))
         .route(
             "/api/roles/{id}",
@@ -2301,6 +2314,7 @@ async fn save_settings(State(app): State<App>, Json(mut settings): Json<Settings
         settings.notifications = current.notifications.clone();
         // Set from Settings → Secrets, which saves on its own.
         settings.secrets_lock_minutes = current.secrets_lock_minutes;
+        settings.mcp_servers = current.mcp_servers.clone();
         settings.git = settings.git.take().or(current.git.clone());
         settings.hidden_providers = settings
             .hidden_providers
@@ -3721,6 +3735,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         mcp_endpoint: app.mcp_endpoint,
         mcp_token: Mutex::new(Uuid::new_v4().to_string()),
         mcp_refresh_pending: std::sync::atomic::AtomicBool::new(false),
+        mcp_upstreams: Default::default(),
         fresh_environment: Default::default(),
         notifications: app.notifications.clone(),
         scripts: app.scripts.clone(),
@@ -3803,6 +3818,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
 }
 fn start_worker(app: &App, s: &Arc<Session>) {
     *s.mcp_token.lock().unwrap() = Uuid::new_v4().to_string();
+    s.mcp_upstreams.revoke();
     let mut handle = s.worker.lock().unwrap();
     if let Some(worker) = handle.take() {
         worker.abort();

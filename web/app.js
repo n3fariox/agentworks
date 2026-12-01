@@ -28,6 +28,7 @@ import {setupSidePanel} from './side-panel.js';
 import {setupContextMenu} from './context-menu.js';
 import {setupTimeoutControls} from './timeout-controls.js';
 import {setupParserScripts} from './parser-scripts.js';
+import {setupMcpServers} from './mcp-servers.js';
 import {setupSecrets,setupSecretsLock,setupSessionSecrets} from './secrets.js';
 import {setupInputQueue,setupPromptRecovery,BUSY,STARTING} from './input-queue.js';
 import {setupNotifications} from './notifications.js';
@@ -2019,13 +2020,13 @@ function readRoutingSettings(){
 async function openSettings(){
   const timeoutsReady=timeoutControls.load();
   parserScripts.load();
-  secrets.close();secrets.refresh();
+  secrets.close();secrets.refresh();mcpServers.load();
   notifications.load().then(()=>notifications.mount($('notification-controls'))).catch(error=>notifications.mount($('notification-controls'),error));
   try{
     modelProviders.loadSettings();
     const [settings,mpList]=await Promise.all([api('/api/settings'),api('/api/model-providers').catch(()=>({profiles:[]}))]);
     routingModelProfiles=mpList.profiles||[];
-    $('settings-roots').replaceChildren();for(const root of settings.roots)addRoot(root);$('settings-error').textContent='';$('settings-saved').textContent='Save applies global defaults and host settings. Display, notifications, model providers, secrets and parsers save immediately.';
+    $('settings-roots').replaceChildren();for(const root of settings.roots)addRoot(root);$('settings-error').textContent='';$('settings-saved').textContent='Save applies global defaults and host settings. Display, notifications, model providers, MCP servers, secrets and parsers save immediately.';
     gitSettings.populate(settings.git);
     $('default-communication-role').value=settings.defaultCommunicationRole||'participant';
     $('max-active-sessions').value=settings.maxActiveSessions;
@@ -2147,6 +2148,7 @@ timeoutControls=setupTimeoutControls({$,api,getActive:()=>active,sections:[sessi
 parserScripts=setupParserScripts({$,api,el});
 secretsLock=setupSecretsLock({$,api,toast,onChange:()=>{if($('settings-dialog').open)secrets.refresh();}});
 secrets=setupSecrets({$,api,el,toast,lock:secretsLock});
+const mcpServers=setupMcpServers({$,api,el,getProjects:()=>projects});
 $('settings-dialog').addEventListener('close',()=>secrets.close());
 workspace=createWorkspace({api,toast,labels,uuid,imageViewer,modelCatalog,
   viewChanged(view){

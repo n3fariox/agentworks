@@ -11,7 +11,7 @@ const bridge=net.createServer(socket=>{
 await new Promise(r=>bridge.listen(0,'127.0.0.1',r));
 try{
  for(const modern of [false,true]){
-  const p=spawn(resolve('target/debug/agentworks'),['mcp'],{env:{...process.env,AGENTWORKS_MCP_ENDPOINT:`127.0.0.1:${bridge.address().port}`,AGENTWORKS_MCP_TOKEN:'wire-test-only'},stdio:['pipe','pipe','inherit']});
+  const p=spawn(resolve(process.env.AGENTWORKS_BINARY||'target/debug/agentworks'),['mcp'],{env:{...process.env,AGENTWORKS_MCP_ENDPOINT:`127.0.0.1:${bridge.address().port}`,AGENTWORKS_MCP_TOKEN:'wire-test-only'},stdio:['pipe','pipe','inherit']});
   const lines=readline.createInterface({input:p.stdout}),pending=new Map();let sequence=0;
   lines.on('line',line=>{const v=JSON.parse(line);pending.get(v.id)?.(v);pending.delete(v.id);});
   const meta={'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientInfo':{name:'wire-test',version:'1'},'io.modelcontextprotocol/clientCapabilities':{}};
