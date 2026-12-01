@@ -107,21 +107,29 @@ export function setupProjectDirectory({$,picker,hosts}) {
       const title=document.createElement('span');title.className='field-note';
       title.textContent=index===0?'Default for new sessions':`Folder ${index+1}`;
       const fields=document.createElement('div');fields.className='project-directory-fields';
-      const button=(label,text,action,disabled=false)=>{
-        const b=document.createElement('button');b.type='button';b.className='text-button';b.textContent=text;
-        b.setAttribute('aria-label',label);b.disabled=disabled;b.onclick=action;return b;
+      const button=(label,text,action,disabled=false,className='icon-button')=>{
+        const b=document.createElement('button');b.type='button';b.className=className;b.textContent=text;
+        b.setAttribute('aria-label',label);b.title=label;b.disabled=disabled;b.onclick=action;return b;
       };
-      const move=delta=>{[rows[index],rows[index+delta]]=[rows[index+delta],rows[index]];render();};
+      const move=delta=>{
+        [rows[index],rows[index+delta]]=[rows[index+delta],rows[index]];render();
+        list.children[index+delta].querySelector('.project-directory-actions button:not(:disabled)').focus();
+      };
       const browse=button(`Browse for folder ${index+1}`,'Browse…',async()=>{
         const hostId=row.host.value,host=hosts().find(h=>h.id===hostId);
         const path=await picker.pick({hostId,hostName:host?.name||'Local',start:row.input.value.trim()});
         if(path)row.input.value=path;
-      });
-      fields.append(row.host,row.input,browse);
+      },false,'text-button');
+      fields.append(row.host,row.input);
       const actions=document.createElement('div');actions.className='project-directory-actions';
-      actions.append(button(`Move folder ${index+1} up`,'↑',()=>move(-1),index===0),
+      const remove=button(`Remove folder ${index+1}`,'',()=>{
+        rows.splice(index,1);render();
+        (list.children[Math.min(index,rows.length-1)]?.querySelector('.danger')||$('project-directory-add')).focus();
+      },false,'settings-action danger');
+      remove.innerHTML='<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+      actions.append(browse,button(`Move folder ${index+1} up`,'↑',()=>move(-1),index===0),
         button(`Move folder ${index+1} down`,'↓',()=>move(1),index===rows.length-1),
-        button(`Remove folder ${index+1}`,'Remove',()=>{rows.splice(index,1);render();}));
+        remove);
       row.host.setAttribute('aria-label',`Node for folder ${index+1}`);
       row.input.setAttribute('aria-label',`Path for folder ${index+1}`);
       item.append(title,fields,actions);list.append(item);

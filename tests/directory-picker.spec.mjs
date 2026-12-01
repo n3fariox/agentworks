@@ -240,6 +240,50 @@ for(const mobile of [false,true])test(`ordered project folders: add, reorder, re
   await expect(page.locator('#directory')).toHaveValue('');
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
 });
+for(const width of [320,390,1280])test(`project folder controls fit and support keyboard removal at ${width}px`,async({page})=>{
+  await page.setViewportSize({width,height:844});
+  const s=await fixture(page);
+  s.hosts[1].name='Remote development node with a very long name';
+  await page.reload();
+  if(width<=650)await page.locator('#menu').click();
+  await page.getByRole('button',{name:'Edit project Alpha',exact:true}).click();
+  await page.locator('#project-directory-add').click();
+  await page.getByRole('combobox',{name:'Node for folder 2',exact:true}).selectOption('box');
+  await page.getByRole('textbox',{name:'Path for folder 2',exact:true}).fill('~/work/a/very/long/project/folder/name/that/must/stay/inside/the/row');
+  const folders=page.locator('#project-directories li');
+  for(const folder of await folders.all()){
+    const bounds=await folder.boundingBox();
+    const controls=await folder.locator('input,select,button').all();
+    const boxes=[];
+    for(const control of controls){
+      const box=await control.boundingBox();
+      expect(box.width).toBeGreaterThanOrEqual(44);expect(box.height).toBeGreaterThanOrEqual(44);
+      expect(box.x).toBeGreaterThanOrEqual(bounds.x);expect(box.x+box.width).toBeLessThanOrEqual(bounds.x+bounds.width);
+      boxes.push(box);
+    }
+    for(let i=0;i<boxes.length;i++)for(let j=i+1;j<boxes.length;j++){
+      const a=boxes[i],b=boxes[j];
+      expect(a.x+a.width<=b.x||b.x+b.width<=a.x||a.y+a.height<=b.y||b.y+b.height<=a.y).toBe(true);
+    }
+  }
+  const dialog=page.locator('#project-dialog');
+  expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
+  const up=page.getByRole('button',{name:'Move folder 2 up',exact:true});
+  await up.focus();await page.keyboard.press('Enter');
+  await expect(folders.first().getByRole('button',{name:'Browse for folder 1',exact:true})).toBeFocused();
+  const remove=page.getByRole('button',{name:'Remove folder 1',exact:true});
+  await expect(remove).toHaveClass('settings-action danger');
+  await expect(remove.locator('svg')).toHaveAttribute('aria-hidden','true');
+  await expect(remove).toHaveCSS('background-color','rgb(42, 32, 35)');
+  await remove.focus();await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
+  await expect(remove).toBeFocused();await expect(remove).toHaveCSS('outline-style','solid');
+  await page.keyboard.press('Enter');
+  await expect(folders).toHaveCount(1);
+  await expect(page.getByRole('button',{name:'Remove folder 1',exact:true})).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(folders).toHaveCount(0);await expect(page.locator('#project-directory-add')).toBeFocused();
+  await expect(page.locator('#project-directory-note')).toContainText('No project folders');
+});
 test('a new project without folders never inherits the local server folder',async({page})=>{
   const s=await fixture(page,{remembered:{ungrouped:'/repo/server'}});
   await page.locator('#welcome-new').click();await page.locator('#create-project-new').click();
