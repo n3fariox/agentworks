@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="dark"><title>Agentworks · Local agents</title><link rel="icon" type="image/svg+xml" href="./favicon.svg"><link rel="stylesheet" href="./shell.css"><link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./vendor/xterm.css"><link rel="stylesheet" href="./workspace.css"><script type="module" src="./app.js"></script><!-- PWA_METADATA --><script type="module" src="./pwa.js"></script></head>
+<head><meta charset="utf-8"><meta name="agentworks-build" content="<!-- BROWSER_BUILD -->"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="dark"><title>Agentworks · Local agents</title><link rel="icon" type="image/svg+xml" href="./favicon.svg"><link rel="stylesheet" href="./shell.css"><link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./vendor/xterm.css"><link rel="stylesheet" href="./workspace.css"><script src="./browser-diagnostics.js"></script><script type="module" src="./app.js"></script><!-- PWA_METADATA --><script type="module" src="./pwa.js"></script></head>
 <body>
 <div class="layout">
   <nav id="workspace-nav" aria-label="Workspace navigation"><a class="workspace-logo" href="./" aria-label="Agentworks home">a<span>·</span></a><a id="nav-dashboard" class="workspace-nav-item" href="./dashboard"><span aria-hidden="true">▦</span>Dashboard</a><button id="nav-sessions" class="workspace-nav-item" aria-pressed="true"><span aria-hidden="true">▱</span>Sessions</button><button id="nav-files" class="workspace-nav-item" aria-pressed="false"><span aria-hidden="true">▤</span>Files</button><button id="nav-automations" class="workspace-nav-item" aria-pressed="false"><span aria-hidden="true">⑂</span>Automations</button><button id="nav-github" class="workspace-nav-item" aria-pressed="false"><span aria-hidden="true">⑃</span>GitHub<span id="github-nav-warning" class="github-nav-warning" hidden aria-hidden="true">⚠</span></button><button id="nav-settings" class="workspace-nav-item nav-bottom"><span aria-hidden="true">⚙</span>Settings</button></nav>
@@ -298,6 +298,7 @@
       </div>
       <div id="settings-panel-service" role="tabpanel" aria-labelledby="settings-tab-service" tabindex="0" hidden>
       <div id="settings-service-slot"></div>
+      <fieldset class="settings-section"><legend>Browser diagnostics</legend><p class="field-note">UI errors are sent to this server’s logs. Recent reports stay in this tab across refresh. Input values and API response bodies are excluded; common credential patterns are redacted.</p><button id="browser-diagnostics-open" type="button" class="text-button">Open browser diagnostics</button></fieldset>
       </div>
       </div>
     </div>
@@ -335,6 +336,14 @@
   <div class="github-toolbar"><button id="github-refresh" type="button" class="text-button">Refresh</button><button id="github-settings" type="button" class="text-button">Connection settings</button></div>
   <p id="github-freshness" class="field-note"></p><div id="github-resources"></div>
   <div id="github-linked"></div><div id="github-link-controls" hidden><label for="github-link-number">Attach from this repository</label><div class="github-toolbar"><select id="github-link-kind" aria-label="GitHub resource type"><option value="pullRequest">Pull request</option><option value="issue">Issue</option></select><input id="github-link-number" type="number" min="1" max="2147483647" placeholder="Number" aria-label="Issue or PR number"><button id="github-link-add" type="button" class="text-button">Attach</button></div></div>
+</dialog>
+<button id="browser-error-open" type="button" class="browser-error-open text-button" hidden>UI error · Diagnostics</button>
+<dialog id="browser-diagnostics-dialog" aria-labelledby="browser-diagnostics-title">
+  <div class="dialog-heading"><h2 id="browser-diagnostics-title">Browser diagnostics</h2><button id="browser-diagnostics-close" type="button" class="icon-button" aria-label="Close browser diagnostics">×</button></div>
+  <p id="browser-diagnostics-status" role="status"></p>
+  <div class="dialog-footer"><button id="browser-diagnostics-clear" type="button" class="text-button">Clear reports</button><button id="browser-diagnostics-send" type="button" class="text-button">Retry sending</button><button id="browser-diagnostics-copy" type="button" class="primary">Copy diagnostics</button></div>
+  <p id="browser-diagnostics-copy-status" role="status"></p>
+  <textarea id="browser-diagnostics-text" rows="12" readonly aria-label="Diagnostic reports" spellcheck="false"></textarea>
 </dialog>
 </body>
 </html>

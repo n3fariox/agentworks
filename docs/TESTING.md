@@ -114,6 +114,45 @@ AGENTWORKS_IMPORT_FIXTURE_DB=.cache/persistence-<run>/sessions.sqlite3 \
 AGENTWORKS_URL=http://127.0.0.1:4318 npm run test:import-capabilities
 ```
 
+## Browser error reports
+
+The main UI reports uncaught errors, unhandled promise rejections, script load failures,
+and Error objects logged with `console.error`. Caught UI exceptions passed to the
+app's toast also retain their stack. Reporting starts before the main app initializes.
+A **UI error · Diagnostics** button opens recent reports directly on a phone;
+**Settings → Service → Browser diagnostics** opens the same panel at any time.
+**Copy diagnostics** falls back to selectable text when clipboard access is unavailable.
+
+Reports contain error messages and stacks, source locations, browser/build details,
+current session/host/status, and the last 20 clicked control IDs or connection changes.
+The collector does not read form values, prompts, request/response bodies, or arbitrary
+console strings/objects. API errors carry a separate safe summary. URL queries/fragments
+and common credential patterns are removed by the browser; the server also scrubs
+known service credentials and secrets delivered to the indicated session. This is
+best-effort redaction of error text, not a general-purpose console recording facility.
+
+The last 20 reports are retained in this tab's session storage, scoped to the public
+mount path, until cleared or evicted. Unsent reports retry on refresh, reconnect,
+once per minute while visible, or **Retry sending**. Reports already sent remain
+available to copy. Storage failures leave reporting usable in memory.
+The client sends at most 10 reports per minute and deduplicates consecutive matching
+errors within 30 seconds. The authenticated same-origin `POST /api/browser-errors`
+endpoint accepts a strict schema with a 64 KiB request limit and at most 60 reports
+per minute across the service. It writes client-reported events to the service log,
+separately from agent transcripts. For a systemd user service:
+
+```sh
+journalctl --user -u agentworks.service --since '1 hour ago' | rg 'Browser UI error'
+```
+
+After building the server, run `npm run test:browser-diagnostics`. The browser tests
+use the actual page/collector with intercepted requests, including mobile layout,
+startup failures, secret redaction, unavailable storage, and mounted-path refresh
+recovery. The API check starts an isolated server on port 4469 and verifies journal
+output, payload bounds, origin protection, and rate limiting. No model is called.
+Set `AGENTWORKS_TEST_BINARY` to use an alternate freshly built server binary.
+Focused Rust checks: `bazel test //crates/agentworks:unit_test --test_arg=browser_errors`.
+
 ## README media
 
 `npm run build && npm run readme:media` regenerates the screenshots and walkthrough GIF in `docs/media` (requires `ffmpeg`). It starts an isolated server on port 4391 (`AGENTWORKS_MEDIA_PORT`), builds throwaway sample repos under `/tmp/agentworks-readme`, and replays the scripted conversation in `scripts/readme-media/conversation.mjs` through the demo agent's `AGENTWORKS_DEMO_SCRIPT` hook; no model is called. Pass names to refresh only some outputs, for example `npm run readme:media -- walkthrough diff`.
