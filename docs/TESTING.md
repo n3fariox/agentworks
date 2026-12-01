@@ -148,3 +148,14 @@ artifacts, and inspect `target/bundle/agentworks-<native-platform>.tar.gz` for
 Cross-linking and archive inspection do not exercise Windows runtime behavior;
 run enrollment and terminal smoke checks on a Windows host separately. Service
 installation uses platform folder names and `.exe` names, independent of ABI.
+
+## Central MCP gateway
+
+`npm run test:mcp-upstreams` starts isolated services and deterministic upstream
+MCP servers. It covers stdio and authenticated Streamable HTTP, project scope,
+approval denial/once/session, cancellation, live revocation, result fidelity,
+credential isolation, remote workers, ordered regex permission rules, live draft
+previews, invalid regex rejection, and the Settings screen. No model or API
+credentials are needed. `AGENTWORKS_BINARY` selects an alternate service binary.
+
+Configuration and current boundaries: [central MCP servers](MCP-GATEWAY.md).

@@ -85,6 +85,30 @@ impl ServerHandler for Proxy {
         request: CallToolRequestParams,
         _: RequestContext<rmcp::RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
+        if request.name.starts_with("upstream__") {
+            let mut value = self
+                .request(
+                    "upstream_call",
+                    json!({
+                        "name": request.name,
+                        "arguments": request.arguments.unwrap_or_default(),
+                    }),
+                )
+                .await?;
+            while let Some(id) = value["pending"].as_str().map(str::to_owned) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                value = self.request("upstream_poll", json!({"id":id})).await?;
+            }
+            if let Some(result) = value.get("mcpResult") {
+                let result: CallToolResult = serde_json::from_value(result.clone())
+                    .map_err(|_| ErrorData::internal_error("Invalid upstream MCP result", None))?;
+                return Ok(result.into());
+            }
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                value.get("error").unwrap_or(&value).to_string(),
+            )])
+            .into());
+        }
         // Runs here, on the session's host. Raw values must never reach the agent as a tool result.
         match request.name.as_ref() {
             "run_with_secrets" => {

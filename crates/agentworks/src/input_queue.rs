@@ -500,6 +500,7 @@ mod tests {
                 mcp_endpoint: "127.0.0.1:4505".parse().unwrap(),
                 mcp_token: Mutex::new("fixture-only".into()),
                 mcp_refresh_pending: Default::default(),
+                mcp_upstreams: Default::default(),
                 fresh_environment: Default::default(),
                 notifications: crate::notifications::Hub::new(catalog),
                 scripts: agentworks_scripting::Hub::empty(),

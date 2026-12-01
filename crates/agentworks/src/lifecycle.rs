@@ -183,6 +183,7 @@ pub fn commit(
     Ok(())
 }
 pub async fn stop_worker(s: &Session) {
+    s.mcp_upstreams.revoke();
     let worker = s.worker.lock().unwrap().take();
     let commands = s.commands.lock().unwrap().take();
     if let Some(mut worker) = worker {

@@ -252,13 +252,15 @@ async fn dispatch(app: &App, a: &Actor, operation: &str, args: Value) -> mail::R
                 app.catalog.lock().unwrap().data.projects.iter().any(|p| {
                     p.tasks_enabled && (orchestrates || a.project.as_deref() == Some(&p.id))
                 });
-            Ok(tools(
-                &grants,
-                a.session.is_some(),
-                tasks_enabled,
-                orchestrates,
-            ))
+            let mut listed = tools(&grants, a.session.is_some(), tasks_enabled, orchestrates);
+            listed["tools"]
+                .as_array_mut()
+                .unwrap()
+                .extend(crate::mcp_upstreams::tools(app, a).await?);
+            Ok(listed)
         }
+        "upstream_call" => crate::mcp_upstreams::start(app, session_only(a)?, args),
+        "upstream_poll" => crate::mcp_upstreams::poll(session_only(a)?, args),
         "list_tasks" | "get_task" | "create_task" | "update_task" | "delete_task" => {
             crate::tasks::agent(app, a, args, operation)
         }
@@ -596,7 +598,9 @@ pub async fn serve_bridge(app: App, listener: TcpListener) {
                 if bytes.len()>65536 || bytes.last()!=Some(&b'\n'){return Ok::<_,std::io::Error>(());}
                 let Ok(v)=serde_json::from_slice::<Value>(&bytes) else {return Ok(())};
                 let token=v["token"].as_str().unwrap_or("");
-                let _gate=app.communication_lock.lock().await;
+                // Upstream discovery performs network I/O; never hold the communication gate while it waits.
+                let operation=v["operation"].as_str().unwrap_or("");
+                let _gate=if operation == "tools/list" {None} else {Some(app.communication_lock.lock().await)};
                 // Controller tokens resolve only to live controllers, never to a session identity.
                 let controller=crate::controllers::is_token(token);
                 let actor=if controller {
@@ -606,7 +610,7 @@ pub async fn serve_bridge(app: App, listener: TcpListener) {
                 };
                 let response=if let Some(s)=actor {
                     let operation=v["operation"].as_str().unwrap_or("");
-                    let mutation=!matches!(operation,"tools/list"|"read_inbox"|"list_sessions"|"list_automations"|"get_automation"|"list_automation_runs"|"get_completion"|"list_projects"|"list_hosts"|"get_service_status"|"list_tasks"|"get_task"|"list_session_secrets"|"resolve_secrets");
+                    let mutation=!matches!(operation,"tools/list"|"read_inbox"|"list_sessions"|"list_automations"|"get_automation"|"list_automation_runs"|"get_completion"|"list_projects"|"list_hosts"|"get_service_status"|"list_tasks"|"get_task"|"list_session_secrets"|"resolve_secrets"|"upstream_poll");
                     let action=operation.chars().take(80).collect::<String>();
                     let argument_target=v["arguments"]["sessionId"].as_str().or(v["arguments"]["recipient"].as_str()).or(v["arguments"]["automationId"].as_str()).unwrap_or("").chars().take(128).collect::<String>();
                     let request=v["arguments"]["requestId"].as_str().unwrap_or("").chars().take(100).collect::<String>();

@@ -11,7 +11,7 @@ for(const path of [local,repo,bin])await mkdir(path,{recursive:true});
 await writeFile(join(bin,'mise'),'#!/bin/sh\nprintf "{}\\n"\n',{mode:0o700});
 const git=(...args)=>execFileSync('git',['-C',repo,'-c','user.name=Fixture','-c','user.email=fixture@example.test',...args],{encoding:'utf8'}).trim();
 git('init','-q');await writeFile(join(repo,'tracked.txt'),'remote fixture\n');git('add','tracked.txt');git('commit','-qm','fixture');
-const binary=resolve('target/debug/agentworks'),port=process.env.AGENTWORKS_REMOTE_MCP_PORT||'4534',base=`http://127.0.0.1:${port}`;
+const binary=resolve(process.env.AGENTWORKS_BINARY||'target/debug/agentworks'),port=process.env.AGENTWORKS_REMOTE_MCP_PORT||'4534',base=`http://127.0.0.1:${port}`;
 const env={...process.env,AGENTWORKS_SSH:resolve('scripts/fake-ssh.sh'),HOME:join(dir,'home'),PATH:bin+':'+process.env.PATH,AGENTWORKS_BIND:'127.0.0.1',AGENTWORKS_PORT:port,AGENTWORKS_ROOTS:local,AGENTWORKS_CATALOG_PATH:join(dir,'catalog.json'),AGENTWORKS_DB_PATH:join(dir,'state.sqlite3'),AGENTWORKS_DEMO_STATE_DIR:join(dir,'demo')};
 let server,box,other,project;
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
