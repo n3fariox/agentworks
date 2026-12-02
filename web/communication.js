@@ -1,18 +1,35 @@
-export function setupCommunication({api,getActive,getSessions,selectSession,toast,getOrchestrator=()=>null}) {
+import {infoTip,labelWithInfo} from './info-tips.js';
+export function setupCommunication({api,getActive,getSessions,selectSession,toast,getOrchestrator=()=>null,onOpen}) {
   const $=id=>document.getElementById(id);
-  const capabilities=[['communicate','Exchange messages and read project tickets'],['startSessions','Create sessions in this project'],['promptSessions','Start turns in project sessions'],['cancelSessions','Cancel turns in project sessions'],['runAutomations','Run existing project automations'],['manageAutomations','Create, edit, pause and delete project automations (explicit opt-in)'],['restartService','GLOBAL: restart the service and affect ALL projects (explicit opt-in)']];
+  const capabilities=[
+    ['communicate','Messages & project tickets','Exchange peer messages and read tickets in this project.','Messages & all tickets'],
+    ['startSessions','Create sessions','Create new sessions in this project.','Create sessions (all projects)'],
+    ['promptSessions','Start turns','Send prompts to start turns in project sessions.','Start turns (all projects)'],
+    ['cancelSessions','Cancel turns','Cancel active turns in project sessions.','Cancel turns (all projects)'],
+    ['runAutomations','Run automations','Run existing project automations.','Run all automations'],
+    ['manageAutomations','Manage automations','Explicit opt-in: create, edit, pause, and delete project automations.','Manage all automations'],
+    ['restartService','Restart global service','Explicit opt-in: restart the service across ALL projects.','Restart global service']
+  ];
+  const grantsDetails=document.querySelector('#agent-access-form .agent-grants-details');
   const reportPanel=nodePanel();
   function nodePanel(){const panel=document.createElement('article');panel.id='agent-completion';panel.className='agent-message';panel.hidden=true;$('agent-inbox').before(panel);return panel;}
   let id=null,after=0,messages=[],timer=null,loading=false,openGeneration=0;
   const node=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n;};
-  for(const [key,label] of capabilities){const row=node('label','');row.className='workspace-check';const input=document.createElement('input');input.type='checkbox';input.id='agent-grant-'+key;input.addEventListener('change',()=>$('agent-preset').value='custom');row.append(input,document.createTextNode(label));$('agent-grants').append(row);}
-  function preset(){const value=$('agent-preset').value;if(value==='custom')return;for(const [key] of capabilities)$('agent-grant-'+key).checked=(value==='coordinator'&&!['restartService','manageAutomations'].includes(key))||(value==='participant'&&key==='communicate');}
+  for(const [key,label,tip] of capabilities){
+    const row=node('label','');row.className='workspace-check';
+    const input=document.createElement('input');input.type='checkbox';input.id='agent-grant-'+key;
+    input.addEventListener('change',()=>{$('agent-preset').value='custom';if(grantsDetails)grantsDetails.open=true;});
+    row.append(input,document.createTextNode(label));
+    const wrap=labelWithInfo(row,tip,`${label} details`);wrap.classList.add('workspace-check-row');
+    $('agent-grants').append(wrap);
+  }
+  function preset(){const value=$('agent-preset').value;if(grantsDetails&&value==='custom')grantsDetails.open=true;if(value==='custom')return;for(const [key] of capabilities)$('agent-grant-'+key).checked=(value==='coordinator'&&!['restartService','manageAutomations'].includes(key))||(value==='participant'&&key==='communicate');}
   $('agent-preset').addEventListener('change',preset);
   $('agent-origin').addEventListener('click',()=>{const active=getActive();const actor=active?.initiatedBy?.actor||active?.automation?.initiatedBy;const source=getSessions().find(s=>s.id===actor);if(source)selectSession(source);else toast(actor?.startsWith('controller:')?'Started by an external controller, not a session.':'The initiating session is no longer available.');});
   setInterval(()=>{const active=getActive();const actor=active?.initiatedBy?.actor||active?.automation?.initiatedBy;$('agent-origin').hidden=!actor;$('agent-origin').textContent=actor?'Started by '+(active?.initiatedBy?.actorTitle?'external controller '+active.initiatedBy.actorTitle:getSessions().find(s=>s.id===actor)?.title||'agent session'):'';},1000);
   function render(){
     const list=$('agent-inbox');list.replaceChildren();
-    if(!messages.length)list.append(node('p','No messages yet. Agents can use their Agentworks MCP inbox at checkpoints.'));
+    if(!messages.length)list.append(node('p','No messages yet.'));
     for(const m of messages){
       const card=document.createElement('article');card.className='agent-message';
       card.append(node('strong',`${m.senderTitle} → ${m.recipientTitle}`),node('small',`${new Date(m.created).toLocaleString()} · #${m.id}${m.replyTo?' · reply to #'+m.replyTo:''}${m.expectReply?(m.replyId?' · answered by #'+m.replyId:' · awaiting reply'):''} · ${m.acknowledged?'Acknowledged':'In inbox'}`),node('pre',m.text));
@@ -49,7 +66,7 @@ export function setupCommunication({api,getActive,getSessions,selectSession,toas
     }catch(e){$('agent-error').textContent=e.message;}finally{loading=false;}
   }
   // Unacknowledged count comes from the live session snapshot, not just the loaded page.
-  setInterval(()=>{const n=getActive()?.id===id?getActive().unacknowledged||0:0;$('agent-ack-all').hidden=!n;$('agent-ack-all').textContent=n?`Acknowledge all (${n})`:'Acknowledge all';},500);
+  setInterval(()=>{const n=getActive()?.id===id?getActive().unacknowledged||0:0;$('agent-ack-all').hidden=!n;$('agent-ack-all').textContent=n?`Acknowledge all (${n})`:'Acknowledge all';const badge=$('agents-unread-badge');if(badge){badge.hidden=!n;badge.textContent=n?String(n):'';}},500);
   $('agent-ack-all').addEventListener('click',async()=>{
     const current=id;if(!current)return;$('agent-ack-all').disabled=true;
     try{const r=await api(`/api/sessions/${current}/mailbox/ack-all`,{method:'POST'});if(current!==id)return;for(const m of messages)if(m.recipient===current)m.acknowledged=true;render();toast(`Acknowledged ${r.acknowledged} message${r.acknowledged===1?'':'s'}.`,'success');}
@@ -60,11 +77,12 @@ export function setupCommunication({api,getActive,getSessions,selectSession,toas
   $('session-agents').addEventListener('click',async()=>{
     const active=getActive();if(!active)return;const ticket=++openGeneration;id=active.id;after=0;messages=[];renderReport(null);$('agent-preset').disabled=true;for(const [key] of capabilities)$('agent-grant-'+key).disabled=true;$('agent-error').textContent='';$('agent-inbox').replaceChildren();
     const orchestrator=active.id===getOrchestrator();
-    $('agent-scope').textContent=orchestrator?'Scope: every project and every session (orchestrator). These grants apply everywhere; removing them takes the tools away but keeps the slot.':active.projectId?'Scope: this session’s logical project, including its registered directories.':'Assign this session to a project to discover or contact peers.';
-    // Capability labels speak of "this project"; for the orchestrator that means every project.
-    for(const [key,label] of capabilities){const row=$('agent-grant-'+key).parentElement;row.lastChild.textContent=orchestrator?label.replace(/in this project|in project sessions/,'in every project').replace('read project tickets','read tickets in every project'):label;}
-    $('agents-dialog').showModal();$('save-agent-access').disabled=true;
-    try{const access=await api(`/api/sessions/${id}/agent-access`);if(ticket!==openGeneration||!id)return;$('agent-preset').disabled=false;for(const [key] of capabilities)$('agent-grant-'+key).disabled=false;for(const [key] of capabilities)$('agent-grant-'+key).checked=!!access[key];const all=capabilities.filter(([k])=>!['restartService','manageAutomations'].includes(k)).every(([k])=>access[k])&&!access.restartService&&!access.manageAutomations;$('agent-preset').value=all?'coordinator':access.communicate&&capabilities.slice(1).every(([k])=>!access[k])?'participant':capabilities.every(([k])=>!access[k])?'off':'custom';$('save-agent-access').disabled=false;await refresh(true);timer=setInterval(()=>refresh(),3000);}catch(e){$('agent-error').textContent=e.message;}
+    $('agent-scope').textContent=orchestrator?'Scope: all projects (orchestrator)':active.projectId?'Scope: current project':'No project assigned';
+    const scopeTip=$('agent-scope-tip');
+    if(scopeTip)scopeTip.textContent=orchestrator?'Applies to every project and every session. Removing grants takes the tools away while keeping the orchestrator slot.':active.projectId?'Applies to this session’s logical project and its registered directories.':'Assign this session to a project to discover or contact peers.';
+    for(const [key,label,,orchLabel] of capabilities){const row=$('agent-grant-'+key).parentElement;row.lastChild.textContent=orchestrator?orchLabel:label;}
+    onOpen?.();$('agents-dialog').showModal();$('save-agent-access').disabled=true;
+    try{const access=await api(`/api/sessions/${id}/agent-access`);if(ticket!==openGeneration||!id)return;$('agent-preset').disabled=false;for(const [key] of capabilities)$('agent-grant-'+key).disabled=false;for(const [key] of capabilities)$('agent-grant-'+key).checked=!!access[key];const all=capabilities.filter(([k])=>!['restartService','manageAutomations'].includes(k)).every(([k])=>access[k])&&!access.restartService&&!access.manageAutomations;const presetValue=all?'coordinator':access.communicate&&capabilities.slice(1).every(([k])=>!access[k])?'participant':capabilities.every(([k])=>!access[k])?'off':'custom';$('agent-preset').value=presetValue;if(grantsDetails)grantsDetails.open=presetValue==='custom';$('save-agent-access').disabled=false;await refresh(true);timer=setInterval(()=>refresh(),3000);}catch(e){$('agent-error').textContent=e.message;}
   });
   $('dismiss-agents').addEventListener('click',()=>$('agents-dialog').close());
   $('agents-dialog').addEventListener('close',()=>{clearInterval(timer);timer=null;id=null;openGeneration++;});

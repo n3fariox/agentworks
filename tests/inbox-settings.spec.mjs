@@ -44,11 +44,12 @@ test.beforeEach(async()=>{session=await api('/api/sessions',{provider:'demo',cwd
 test.afterEach(async()=>{if(session)await api(`/api/sessions/${session.id}`,undefined,'DELETE');});
 
 const policy=()=>api(`/api/sessions/${session.id}/inbox-delivery`);
-const authorize=page=>page.getByRole('button',{name:'Authorize standing inbox turns',exact:true});
+const authorize=page=>page.getByRole('button',{name:'Authorize auto-turns',exact:true});
 async function openInbox(page){
   if(await page.locator('#session-more').isVisible())await page.locator('#session-more').click();
   await page.locator('#lifecycle-menu > summary').click();
   await page.locator('#session-agents').click();
+  await page.locator('#agents-tab-delivery').click();
   await expect(authorize(page)).toBeEnabled();
 }
 const useTurnCap=page=>page.locator('#inbox-unlimitedTurns').uncheck();
@@ -131,7 +132,7 @@ for(const mobile of [false,true])test(`inbox settings persist and reload capped,
   expect(await page.locator('#agents-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
   await page.locator('#inbox-delivery-controls').scrollIntoViewIfNeeded();
   await page.screenshot({path:`.cache/inbox-settings-${mobile?'mobile':'desktop'}.png`});
-  await page.getByRole('button',{name:'Disable and cancel pending wakes',exact:true}).click();
+  await page.getByRole('button',{name:'Disable auto-turns',exact:true}).click();
   await expect(page.locator('#inbox-delivery-status')).toContainText('Off');
   expect((await policy()).policy.enabled).toBe(false);
   await closeInbox(page);await page.reload();await openInbox(page);
@@ -180,6 +181,7 @@ test('failed initial load blocks saving stale fields and recovers on polling',as
   if(await page.locator('#session-more').isVisible())await page.locator('#session-more').click();
   await page.locator('#lifecycle-menu > summary').click();
   await page.locator('#session-agents').click();
+  await page.locator('#agents-tab-delivery').click();
   await expect(page.locator('#inbox-delivery-status')).toContainText('Cannot load inbox settings');
   await expect(authorize(page)).toBeDisabled();
   await expect(page.locator('#inbox-maxTurns')).toBeDisabled();
@@ -193,12 +195,14 @@ test('opening another session loads its own policy and discards the previous dra
   await page.locator('#inbox-maxTurns').fill('8');await save(page);
   await page.locator('#inbox-maxTurns').fill('9');await closeInbox(page);await openInbox(page);
   await expect(page.locator('#inbox-maxTurns')).toHaveValue('8');
-  // Access grants are a separate form and must also save and reload.
+  // Access grants live in the Permissions tab and save independently.
+  await page.locator('#agents-tab-access').click();
   await page.locator('#agent-preset').selectOption('coordinator');
   await page.locator('#save-agent-access').click();
   await expect(page.locator('#save-agent-access')).toBeEnabled();
   expect((await api(`/api/sessions/${session.id}/agent-access`)).startSessions).toBe(true);
   await closeInbox(page);await openInbox(page);
+  await page.locator('#agents-tab-access').click();
   await expect(page.locator('#agent-preset')).toHaveValue('coordinator');
   await closeInbox(page);
   const other=await api('/api/sessions',{provider:'demo',cwd:fixture,title:'Other inbox policy',projectId:project.id,agentAccess:{communicate:true}});

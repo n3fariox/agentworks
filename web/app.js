@@ -1877,7 +1877,7 @@ function setupSettingsTabs(dialog){
     };
   }
   // Native form validation must reveal invalid fields in another category before focusing them.
-  dialog.querySelector('form').addEventListener('invalid',event=>{
+  dialog.addEventListener('invalid',event=>{
     const panel=event.target.closest('[role="tabpanel"]'),tab=tabs.find(t=>t.getAttribute('aria-controls')===panel?.id);
     if(tab)select(tab.dataset.settingsCategory);
   },true);
@@ -2200,7 +2200,8 @@ async function init(){
 }
 init().catch(error=>{globalThis.browserDiagnostics?.report(error);toast('Cannot reach the local server: '+error.message);});
 
-setupCommunication({api,getActive:()=>active,getSessions:()=>sessions,selectSession,toast,getOrchestrator:()=>orchestratorId});
+const selectAgents=setupSettingsTabs($('agents-dialog'));
+setupCommunication({api,getActive:()=>active,getSessions:()=>sessions,selectSession,toast,getOrchestrator:()=>orchestratorId,onOpen:()=>selectAgents('messages')});
 setupInboxDelivery({api,getActive:()=>active,toast,uuid});
 
 const github=setupGithub({api,getActive:()=>active});

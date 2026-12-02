@@ -304,9 +304,54 @@
 <dialog id="worktree-archive-dialog" aria-labelledby="worktree-archive-title"><div class="dialog-heading"><h2 id="worktree-archive-title">Uncommitted worktree changes</h2><button id="dismiss-worktree-archive" class="icon-button" type="button" aria-label="Cancel archive">×</button></div><p id="worktree-archive-summary" class="dialog-description"></p><ul id="worktree-archive-paths" class="worktree-paths"></ul><ul id="worktree-archive-commits" class="worktree-paths" hidden></ul><div id="worktree-archive-in-use" hidden><p class="field-note">These sessions still have their working directory inside it and will lose it:</p><ul id="worktree-archive-users" class="worktree-paths"></ul><label class="workspace-check"><input id="worktree-archive-unused" type="checkbox"> I’m sure these sessions no longer use this worktree</label></div><p class="field-note"><span id="worktree-archive-loss">Deleting removes these staged, unstaged and untracked changes permanently, along with ignored files in the checkout.</span> <span id="worktree-archive-kept"></span></p><div class="dialog-footer"><button id="worktree-archive-cancel" class="text-button" type="button">Cancel</button><button id="worktree-archive-keep" class="primary" type="button">Archive, keep worktree</button><button id="worktree-archive-remove" class="danger-button" type="button">Archive, delete changes</button></div></dialog>
 <dialog id="workspace-info-dialog" aria-labelledby="workspace-info-title"><div class="dialog-heading"><h2 id="workspace-info-title">Workspace info</h2><button id="dismiss-workspace-info" class="icon-button" type="button" aria-label="Close workspace info">×</button></div><p id="workspace-info-status" role="status"></p><dl id="workspace-info-fields"></dl><p class="field-note">Current directory context, refreshed each time you open this dialog.</p><div id="workspace-info-actions" class="workspace-info-actions" hidden><p class="field-note">Changes to <code>.agentworks/config.toml</code> apply to newly created worktrees in this repo.</p><button id="workspace-repo-config" type="button" class="settings-action">Edit .agentworks/config.toml…</button></div></dialog>
 <dialog id="repo-config-dialog" class="repo-modal" aria-labelledby="repo-config-title"><form id="repo-config-form"><div class="repo-modal-header"><div class="dialog-heading"><h2 id="repo-config-title">Repository .agentworks/config.toml</h2><button id="dismiss-repo-config" class="icon-button" type="button" aria-label="Close repository configuration">×</button></div><div class="repo-modal-meta"><span id="repo-config-host" class="repo-badge host"></span><span id="repo-config-name" class="repo-badge custom"></span><span id="repo-config-path" class="repo-modal-path"></span></div></div><div class="repo-modal-body"><p class="field-note">Stored in this repository’s main checkout (applies across all worktrees and projects using it). Omitted keys inherit from <strong>Settings → Git</strong> global defaults.</p><div id="repo-config-effective" class="repo-effective-card"></div><div id="repo-config-editor"><label for="repo-config-text">.agentworks/config.toml</label><textarea id="repo-config-text" class="repo-editor-textarea" rows="12" spellcheck="false" autocomplete="off"></textarea><p class="field-note">Other top-level TOML sections in this file are preserved. Global settings are not modified when saving here.</p></div><p id="repo-config-status" class="field-note" role="status"></p><p id="repo-config-error" class="error-text" role="alert"></p></div><div class="repo-modal-footer"><button id="cancel-repo-config" type="button" class="text-button">Close</button><button id="save-repo-config" type="submit" class="primary">Save .agentworks/config.toml</button></div></form></dialog>
-<dialog id="agents-dialog"><div class="dialog-heading"><h2>Agentworks access & inbox</h2><button id="dismiss-agents" class="icon-button" type="button" aria-label="Close agent access">×</button></div>
-<p id="agent-scope" class="dialog-description"></p><form id="agent-access-form"><div class="label-with-info"><label for="agent-preset">Access preset</label><details class="info-tip"><summary aria-label="Agentworks access grant details" title="Agentworks access grant details">i</summary><div class="info-tip-body">Only you can change these grants. New agents inherit no access. These permissions govern Agentworks tools; existing shell access still follows the harness’s permissions.</div></details></div><select id="agent-preset"><option value="off">Off</option><option value="participant">Participant · messages</option><option value="coordinator">Coordinator · manage project work</option><option value="custom">Custom</option></select><div id="agent-grants"></div><div class="dialog-footer"><button id="save-agent-access" class="primary" type="submit">Save access</button></div></form>
-<div class="dialog-heading"><div class="label-with-info"><h3>Messages</h3><details class="info-tip"><summary aria-label="Inbox message delivery details" title="Inbox message delivery details">i</summary><div class="info-tip-body">Sending a message does not start or interrupt a turn. Use a received message as a draft to deliver it explicitly.</div></details></div><span><button id="agent-ack-all" class="settings-action" type="button" hidden>Acknowledge all</button><button id="agent-refresh-messages" class="settings-action" type="button">Refresh</button></span></div><div id="agent-inbox" aria-live="polite"></div><button id="agent-more-messages" class="settings-action" type="button" hidden>Load more messages</button><details><summary>Recent control activity</summary><div id="agent-audit"></div></details><div id="agent-error" class="error-text" role="alert"></div></dialog>
+<dialog id="agents-dialog" aria-labelledby="agents-title" aria-describedby="agent-scope">
+  <div class="settings-header">
+    <div class="dialog-heading"><h2 id="agents-title">Agents &amp; inbox</h2><button id="dismiss-agents" class="icon-button" type="button" aria-label="Close agent access">×</button></div>
+    <div class="section-info-row agents-scope-row"><span id="agent-scope"></span><details class="info-tip"><summary aria-label="Agent scope details" title="Agent scope details">i</summary><div id="agent-scope-tip" class="info-tip-body"></div></details></div>
+  </div>
+  <div class="settings-body">
+    <div class="settings-categories" role="tablist" aria-label="Inbox sections">
+      <button id="agents-tab-messages" type="button" role="tab" aria-selected="true" aria-controls="agents-panel-messages" data-settings-category="messages">Inbox <span id="agents-unread-badge" class="nav-count" hidden></span></button>
+      <button id="agents-tab-access" type="button" role="tab" aria-selected="false" aria-controls="agents-panel-access" tabindex="-1" data-settings-category="access">Permissions</button>
+      <button id="agents-tab-delivery" type="button" role="tab" aria-selected="false" aria-controls="agents-panel-delivery" tabindex="-1" data-settings-category="delivery">Auto-turns</button>
+      <button id="agents-tab-activity" type="button" role="tab" aria-selected="false" aria-controls="agents-panel-activity" tabindex="-1" data-settings-category="activity">Activity</button>
+    </div>
+    <div class="settings-content">
+      <div id="agent-error" class="error-text" role="alert"></div>
+      <div id="agents-panel-messages" role="tabpanel" aria-labelledby="agents-tab-messages" tabindex="0">
+        <fieldset class="settings-section">
+          <legend>Inbox</legend>
+          <div class="agents-messages-bar">
+            <div class="section-info-row"><span>Messages &amp; reports</span><details class="info-tip"><summary aria-label="Inbox message delivery details" title="Inbox message delivery details">i</summary><div class="info-tip-body">Sending a message does not start or interrupt a turn. Use a received message as a draft to deliver it explicitly.</div></details></div>
+            <span><button id="agent-ack-all" class="settings-action" type="button" hidden>Acknowledge all</button><button id="agent-refresh-messages" class="settings-action" type="button">Refresh</button></span>
+          </div>
+          <div id="agent-inbox" aria-live="polite"></div>
+          <button id="agent-more-messages" class="settings-action" type="button" hidden>Load more messages</button>
+        </fieldset>
+      </div>
+      <div id="agents-panel-access" role="tabpanel" aria-labelledby="agents-tab-access" tabindex="0" hidden>
+        <form id="agent-access-form"><fieldset class="settings-section"><legend>Permissions</legend>
+          <div class="label-with-info"><label for="agent-preset">Access preset</label><details class="info-tip"><summary aria-label="Agentworks access grant details" title="Agentworks access grant details">i</summary><div class="info-tip-body">Only you can change these grants. New agents inherit no access. These permissions govern Agentworks tools; existing shell access still follows the harness’s permissions.</div></details></div>
+          <select id="agent-preset"><option value="off">Off</option><option value="participant">Participant · messages</option><option value="coordinator">Coordinator · project &amp; turns</option><option value="custom">Custom</option></select>
+          <details class="agent-grants-details">
+            <summary>Custom permissions</summary>
+            <div id="agent-grants"></div>
+          </details>
+          <div class="dialog-footer"><button id="save-agent-access" class="primary" type="submit">Save access</button></div>
+        </fieldset></form>
+      </div>
+      <div id="agents-panel-delivery" role="tabpanel" aria-labelledby="agents-tab-delivery" tabindex="0" hidden>
+        <div id="agents-delivery-slot"></div>
+      </div>
+      <div id="agents-panel-activity" role="tabpanel" aria-labelledby="agents-tab-activity" tabindex="0" hidden>
+        <fieldset class="settings-section">
+          <legend>Control activity</legend>
+          <div id="agent-audit"></div>
+        </fieldset>
+      </div>
+    </div>
+  </div>
+</dialog>
 <div id="toast" role="alert" hidden></div>
 <dialog id="palette-dialog" aria-labelledby="palette-title"><div class="dialog-heading"><h2 id="palette-title">Command palette</h2><button class="icon-button" id="dismiss-palette" type="button" aria-label="Close palette">×</button></div><div class="palette-modes" role="group" aria-label="Palette contents"><button id="palette-mode-actions" type="button" aria-pressed="true">Actions &amp; commands</button><button id="palette-mode-sessions" type="button" aria-pressed="false">Sessions</button></div><label class="sr-only" for="palette-input">Search the palette</label><input id="palette-input" type="search" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" autocomplete="off" spellcheck="false"><div id="palette-list" role="listbox" aria-label="Palette results"></div><div class="palette-footer"><p id="palette-status" class="field-note" role="status"></p><div id="palette-archived-row" class="palette-archived" hidden><label class="switch"><input id="palette-archived" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span><span>Include archived <span id="palette-archived-count"></span></span></label></div></div><p class="field-note palette-keys">↑ ↓ move · Enter run · Esc close · Ctrl/Cmd+K actions · Ctrl/Cmd+P sessions</p></dialog>
 <dialog id="github-dialog" aria-labelledby="github-title">
