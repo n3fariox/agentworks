@@ -249,7 +249,7 @@ export function setupNotifications({getSessions,getActive,selectSession,toast}={
       finally{toggle.disabled=false;}
     };
     row.append(toggle,document.createTextNode('Notify me about agent activity'));fieldset.append(row);
-    const permission=document.createElement('div');fieldset.append(permission);renderPermission(permission);
+    const permission=document.createElement('div');permission.className='notification-permission';fieldset.append(permission);renderPermission(permission);
     const modeNode=document.createElement('p');modeNode.className='field-note';modeNode.id='notifications-delivery-mode';modeNode.setAttribute('role','status');
     const appLabel=isStandaloneApp()?'Installed app':'Browser tab';
     modeNode.textContent=`${appLabel} · checking notification delivery mode…`;
@@ -274,12 +274,12 @@ export function setupNotifications({getSessions,getActive,selectSession,toast}={
     const text=describePermission(Notification.permission);
     const label=document.createElement('span');label.className='field-note';label.textContent=text;node.append(label);
     if(Notification.permission==='default'){
-      const allow=document.createElement('button');allow.type='button';allow.className='text-button';allow.textContent='Allow notifications in this browser';
+      const allow=document.createElement('button');allow.type='button';allow.className='settings-action';allow.textContent='Allow notifications in this browser';
       allow.onclick=async()=>{const pending=request();allow.disabled=true;const result=await pending;renderPermission(node);if(Notification.permission==='default')node.querySelector('span').textContent=result;};
       node.append(allow);
     }
     if(Notification.permission==='granted'){
-      const test=document.createElement('button');test.type='button';test.className='text-button';test.textContent='Send a test notification';
+      const test=document.createElement('button');test.type='button';test.className='settings-action';test.textContent='Send a test notification';
       test.onclick=()=>show({id:'test',sessionId:'test',title:'Agentworks',body:'Notifications are working.',renotify:true});node.append(test);
     }
   }

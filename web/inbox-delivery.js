@@ -18,7 +18,7 @@ export function setupInboxDelivery({api,getActive,toast,uuid}) {
   field('maxBatch','Maximum messages in each turn','number','5','1','10');
   const note=document.createElement('p');note.className='field-note';note.id='inbox-delivery-note';note.textContent='Wake batches quote the first 256 characters of each message; full messages stay in the inbox.';
   const enable=document.createElement('button');enable.type='submit';enable.textContent='Authorize standing inbox turns';enable.className='primary';
-  const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Disable and cancel pending wakes';cancel.className='text-button';
+  const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Disable and cancel pending wakes';cancel.className='settings-action';
   const status=document.createElement('p');status.id='inbox-delivery-status';status.setAttribute('role','status');status.className='field-note';
   const actions=document.createElement('div');actions.className='dialog-footer';actions.append(cancel,enable);
   const error=document.createElement('p');error.id='inbox-delivery-error';error.className='error-text';error.setAttribute('role','alert');

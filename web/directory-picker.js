@@ -82,7 +82,7 @@ export function directoryRow(picker,{value='',label,removeLabel='Remove '+label.
   const row=document.createElement('div');row.className='root-item';
   const input=document.createElement('input');input.value=value;input.placeholder=placeholder;input.required=required;
   input.setAttribute('aria-label',label);input.autocomplete='off';input.spellcheck=false;
-  const find=document.createElement('button');find.type='button';find.className='text-button';find.textContent='Browse…';
+  const find=document.createElement('button');find.type='button';find.className='settings-action';find.textContent='Browse…';
   find.setAttribute('aria-label','Browse for '+label.toLowerCase());
   const why=browse.unavailable?.()||'';
   if(why){find.disabled=true;find.title=why;}
@@ -107,7 +107,7 @@ export function setupProjectDirectory({$,picker,hosts}) {
       const title=document.createElement('span');title.className='field-note';
       title.textContent=index===0?'Default for new sessions':`Folder ${index+1}`;
       const fields=document.createElement('div');fields.className='project-directory-fields';
-      const button=(label,text,action,disabled=false,className='icon-button')=>{
+      const button=(label,text,action,disabled=false,className='settings-action')=>{
         const b=document.createElement('button');b.type='button';b.className=className;b.textContent=text;
         b.setAttribute('aria-label',label);b.title=label;b.disabled=disabled;b.onclick=action;return b;
       };
@@ -119,7 +119,7 @@ export function setupProjectDirectory({$,picker,hosts}) {
         const hostId=row.host.value,host=hosts().find(h=>h.id===hostId);
         const path=await picker.pick({hostId,hostName:host?.name||'Local',start:row.input.value.trim()});
         if(path)row.input.value=path;
-      },false,'text-button');
+      });
       fields.append(row.host,row.input);
       const actions=document.createElement('div');actions.className='project-directory-actions';
       const remove=button(`Remove folder ${index+1}`,'',()=>{

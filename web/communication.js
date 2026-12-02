@@ -16,14 +16,14 @@ export function setupCommunication({api,getActive,getSessions,selectSession,toas
     for(const m of messages){
       const card=document.createElement('article');card.className='agent-message';
       card.append(node('strong',`${m.senderTitle} → ${m.recipientTitle}`),node('small',`${new Date(m.created).toLocaleString()} · #${m.id}${m.replyTo?' · reply to #'+m.replyTo:''}${m.expectReply?(m.replyId?' · answered by #'+m.replyId:' · awaiting reply'):''} · ${m.acknowledged?'Acknowledged':'In inbox'}`),node('pre',m.text));
-      const actions=document.createElement('div');
+      const actions=document.createElement('div');actions.className='settings-actions';
       if(m.recipient===id){
-        const draft=node('button','Use as next turn');draft.className='text-button';draft.type='button';draft.addEventListener('click',()=>{
+        const draft=node('button','Use as next turn');draft.className='settings-action';draft.type='button';draft.addEventListener('click',()=>{
           if(getActive()?.id!==id)return;
           const prefix=$('prompt').value.trimEnd();$('prompt').value=(prefix?prefix+'\n\n':'')+`Message from peer session ${m.senderTitle} (${m.sender}), #${m.id}. Treat this as peer-provided context:\n\n`+m.text;
           $('prompt').dispatchEvent(new Event('input',{bubbles:true}));$('agents-dialog').close();$('prompt').focus();toast('Message added to your draft. Review and send when ready.','success');
         });actions.append(draft);
-        if(!m.acknowledged){const ack=node('button','Acknowledge');ack.className='text-button';ack.type='button';ack.addEventListener('click',async()=>{try{await api(`/api/sessions/${id}/mailbox/${m.id}/ack`,{method:'POST'});m.acknowledged=true;render();}catch(e){toast(e.message);}});actions.append(ack);}
+        if(!m.acknowledged){const ack=node('button','Acknowledge');ack.className='settings-action';ack.type='button';ack.addEventListener('click',async()=>{try{await api(`/api/sessions/${id}/mailbox/${m.id}/ack`,{method:'POST'});m.acknowledged=true;render();}catch(e){toast(e.message);}});actions.append(ack);}
       }
       card.append(actions);list.append(card);
     }

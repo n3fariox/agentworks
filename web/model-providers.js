@@ -106,7 +106,7 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
           if(p.signedIn)status.append(document.createTextNode(' · shared with enabled hosts'));
         }else status.append(document.createTextNode(p.kind==='claude-code'?'Sign-in managed on each host':p.keyConfigured?'API key configured':'No API key'));
         copy.append(el('strong','',p.name),el('p','field-note',p.kind==='chatgpt_codex'?'ChatGPT subscription · Codex OAuth':p.kind==='claude-code'?'Claude subscription · Claude Code':p.baseUrl),status,el('p','field-note','Available on: '+(p.hostIds?.map(hostName).join(', ')||'No hosts')));
-        const actions=el('div','model-provider-actions'),edit=el('button','text-button','Edit'),remove=el('button','text-button','Delete');edit.type=remove.type='button';
+        const actions=el('div','model-provider-actions'),edit=el('button','settings-action','Edit'),remove=el('button','settings-action danger','Delete');edit.type=remove.type='button';
         edit.onclick=()=>editor(p);
         remove.onclick=async()=>{
           if(!confirm(`Delete provider “${p.name}” and its stored key?`))return;
@@ -114,12 +114,12 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
           catch(e){message(e.message);}
         };
         if(p.kind==='chatgpt_codex'){
-          const signin=el('button','text-button',p.signedIn?'Sign in again':'Sign in with ChatGPT');signin.type='button';signin.onclick=()=>signInCodex(p);actions.append(signin);
-          const device=el('button','text-button','Device code');device.type='button';device.title='Experimental device-code sign-in';device.onclick=()=>signInCodex(p,true);actions.append(device);
-          if(p.signedIn){const disconnect=el('button','text-button','Disconnect');disconnect.type='button';disconnect.onclick=async()=>{try{await api(codexPath(p.id),{method:'DELETE'});hideCodexAuth(p.id);message('');await refreshProviders();await loadCreate();}catch(error){message(error.message);}};actions.append(disconnect);}
+          const signin=el('button','settings-action',p.signedIn?'Sign in again':'Sign in with ChatGPT');signin.type='button';signin.onclick=()=>signInCodex(p);actions.append(signin);
+          const device=el('button','settings-action','Device code');device.type='button';device.title='Experimental device-code sign-in';device.onclick=()=>signInCodex(p,true);actions.append(device);
+          if(p.signedIn){const disconnect=el('button','settings-action danger','Disconnect');disconnect.type='button';disconnect.onclick=async()=>{try{await api(codexPath(p.id),{method:'DELETE'});hideCodexAuth(p.id);message('');await refreshProviders();await loadCreate();}catch(error){message(error.message);}};actions.append(disconnect);}
         }
         if(p.kind==='claude-code')for(const hostId of p.hostIds||[]){
-          const host=hostOptions().find(h=>h.id===hostId),signin=el('button','text-button','Sign in · '+hostName(hostId));signin.type='button';signin.disabled=host?.status!=='connected';
+          const host=hostOptions().find(h=>h.id===hostId),signin=el('button','settings-action','Sign in · '+hostName(hostId));signin.type='button';signin.disabled=host?.status!=='connected';
           signin.onclick=()=>{auth={id:p.id+':'+hostId,profileId:p.id,hostId};$('provider-auth-title').textContent=p.name+' · '+hostName(hostId);$('provider-auth-terminal').hidden=false;$('provider-auth-surface').scrollIntoView({block:'center'});authTerminal.open();};actions.append(signin);
         }
         actions.append(edit,remove);card.append(copy,actions);listElement.append(card);

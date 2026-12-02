@@ -87,7 +87,7 @@ export function setupParserScripts({$,api,el}){
   root.innerHTML=`<legend>Starlark hooks</legend>
     <p class="field-note">Automation files are managed in the Automations tab. Hook scripts register tool-progress, tool-header, inbox, chat-line and GitHub PR observation hooks. These hooks can call agent.set_badge / agent.clear_badge to update stored session badges. Enabled handlers run by priority (higher first, default 0), then filename, then registration order; the first matching handler for each hook wins, except chat line formatters and GitHub hooks, which all apply in that order. The list is shown in that order. Each script can register several kinds. Changes apply to future output and inbox deliveries; tool headers are recomputed for open sessions and visible session badges refresh.</p>
     <div class="parser-script-list" role="list" data-list></div>
-    <button type="button" class="text-button parser-script-new" data-new>＋ New script</button>
+    <button type="button" class="settings-action parser-script-new" data-new>＋ New script</button>
     <div class="field-note" role="status" data-note></div>
     <div class="parser-script-editor" data-editor hidden>
       <label data-starter-label>Starter<select data-starter><option value="progress">Tool progress</option><option value="formatter">Inbox formatter</option><option value="chat">Chat line formatter · agent</option><option value="chat-user">Chat line formatter · user</option><option value="header">Tool header</option><option value="badges">Session badges</option><option value="github">GitHub PR events</option><option value="both">Progress and inbox formatter</option></select></label>
@@ -95,7 +95,7 @@ export function setupParserScripts({$,api,el}){
       <div class="field-note" data-editor-note></div>
       <label>Source<textarea data-source spellcheck="false" autocomplete="off" autocapitalize="off" rows="16"></textarea></label>
       <pre class="parser-script-error" role="alert" data-error hidden></pre>
-      <div class="parser-script-editor-actions"><button type="button" class="text-button" data-cancel>Cancel</button><button type="button" class="primary" data-save>Save and check</button></div>
+      <div class="parser-script-editor-actions"><button type="button" class="settings-action" data-cancel>Cancel</button><button type="button" class="primary" data-save>Save and check</button></div>
     </div>
     <div class="parser-script-popover" role="menu" data-popover hidden></div>`;
   const q=s=>root.querySelector(s);
@@ -126,9 +126,9 @@ export function setupParserScripts({$,api,el}){
       const toggle=el('label','parser-script-toggle');const box=el('input');box.type='checkbox';box.checked=script.enabled;
       box.setAttribute('aria-label',`Enable ${script.name}`);box.onchange=()=>setEnabled(script,box.checked,box);
       toggle.append(box,el('span','','On'));row.append(toggle);
-      const edit=el('button','text-button','Edit');edit.type='button';edit.setAttribute('aria-label',`Edit ${script.name}`);edit.onclick=()=>open(script);row.append(edit);
+      const edit=el('button','settings-action','Edit');edit.type='button';edit.setAttribute('aria-label',`Edit ${script.name}`);edit.onclick=()=>open(script);row.append(edit);
       const actions=[['Set priority…',()=>setPriority(script)],...script.builtin?[]:script.shipped?[['Restore shipped version',()=>remove(script,'restore')]]:[['Delete…',()=>remove(script,'delete'),true]]];
-      {const more=el('button','text-button parser-script-more','⋯');more.type='button';more.setAttribute('aria-label',`More actions for ${script.name}`);more.setAttribute('aria-haspopup','menu');more.setAttribute('aria-expanded','false');more.onclick=()=>popover.hidden||trigger!==more?openPopover(more,actions):closePopover();row.append(more);}
+      {const more=el('button','settings-action parser-script-more','⋯');more.type='button';more.setAttribute('aria-label',`More actions for ${script.name}`);more.setAttribute('aria-haspopup','menu');more.setAttribute('aria-expanded','false');more.onclick=()=>popover.hidden||trigger!==more?openPopover(more,actions):closePopover();row.append(more);}
       const wrap=el('div','parser-script-entry');wrap.dataset.scriptEntry=script.name;wrap.setAttribute('role','listitem');row.removeAttribute('role');wrap.append(row);
       if(script.hooks?.length){
         const hooks=el('ul','parser-script-hooks');

@@ -105,7 +105,7 @@ export function setupSecrets({$,api,el,toast,lock}){
       <div class="secret-password-actions">
         <button type="button" class="settings-action" data-unlock hidden>Unlock secrets</button>
         <button type="button" class="settings-action" data-password-edit></button>
-        <button type="button" class="settings-action" data-password-remove hidden>Remove password</button>
+        <button type="button" class="settings-action danger" data-password-remove hidden>Remove password</button>
         <button type="button" class="settings-action" data-lock hidden>Lock now</button>
         <button type="button" class="settings-action" data-rotate hidden>Replace encryption key</button>
       </div>
@@ -116,7 +116,7 @@ export function setupSecrets({$,api,el,toast,lock}){
         <label for="secret-password-new" data-new-label>New password</label><input id="secret-password-new" type="password" autocomplete="new-password">
         <label for="secret-password-confirm" data-confirm-label>Confirm new password</label><input id="secret-password-confirm" type="password" autocomplete="new-password">
         <p class="field-note" data-password-help>At least 8 characters. It cannot be recovered: if you forget it, stored values must be entered again with a new key file.</p>
-        <div class="model-provider-actions"><button type="button" class="text-button" data-password-cancel>Cancel</button><button type="button" class="primary" data-password-save>Save password</button></div>
+        <div class="model-provider-actions"><button type="button" class="settings-action" data-password-cancel>Cancel</button><button type="button" class="primary" data-password-save>Save password</button></div>
       </div>
       <h3>Passkeys</h3>
       <p class="field-note" data-passkey-note></p>
@@ -126,12 +126,12 @@ export function setupSecrets({$,api,el,toast,lock}){
         <label for="secret-passkey-label">Passkey name</label><input id="secret-passkey-label" maxlength="60" autocomplete="off">
         <input type="text" autocomplete="username" value="agentworks-secrets" hidden aria-hidden="true" tabindex="-1">
         <label for="secret-passkey-password">Current password</label><input id="secret-passkey-password" type="password" autocomplete="current-password">
-        <div class="model-provider-actions"><button type="button" class="text-button" data-passkey-cancel>Cancel</button><button type="button" class="primary" data-passkey-save>Create passkey</button></div>
+        <div class="model-provider-actions"><button type="button" class="settings-action" data-passkey-cancel>Cancel</button><button type="button" class="primary" data-passkey-save>Create passkey</button></div>
       </div>
       <label for="secret-lock-minutes">Lock after inactivity</label><select id="secret-lock-minutes"></select>
       <p class="field-note">Counted from the last time a secret was used. Locking drops the secrets key from memory; an octobot SSH key already read stays held until Lock now or a restart, so its stream can reconnect.</p>
     </div>
-    <div class="project-field-heading"><h3>Stored secrets</h3><button type="button" class="text-button" data-new>＋ Add secret</button></div>
+    <div class="project-field-heading"><h3>Stored secrets</h3><button type="button" class="settings-action" data-new>＋ Add secret</button></div>
     <div data-list></div>
     <div data-editor hidden>
       <h3 data-title>Add secret</h3>
@@ -141,7 +141,7 @@ export function setupSecrets({$,api,el,toast,lock}){
       <p class="field-note">What it's for and what it can access. Agents assigned this secret can read this text.</p>
       <label for="secret-value">Value</label><input id="secret-value" type="password" autocomplete="new-password" spellcheck="false">
       <p class="field-note" data-value-note></p>
-      <div class="model-provider-actions"><button type="button" class="text-button" data-cancel>Cancel</button><button type="button" class="primary" data-save>Save secret</button></div>
+      <div class="model-provider-actions"><button type="button" class="settings-action" data-cancel>Cancel</button><button type="button" class="primary" data-save>Save secret</button></div>
     </div>
     <p class="error-text" role="alert" data-error></p>`;
   const q=s=>root.querySelector(s);
@@ -183,7 +183,7 @@ export function setupSecrets({$,api,el,toast,lock}){
     q('[data-passkey-list]').replaceChildren(...passkeys.map(passkey=>{
       const card=el('div','model-provider-card'),copy=el('div');
       copy.append(el('strong','',passkey.label),el('p','field-note',`${passkey.rpId}${passkey.rpId===location.hostname?' · this site':''} · added ${new Date(passkey.created).toLocaleDateString()}`));
-      const remove=el('button','text-button','Remove');remove.type='button';
+      const remove=el('button','settings-action danger','Remove');remove.type='button';
       remove.onclick=async()=>{
         if(!confirm(`Remove passkey "${passkey.label}"? It will no longer unlock secrets.`))return;
         try{lock?.show(await api(`/api/secrets/passkeys/${encodeURIComponent(passkey.id)}`,{method:'DELETE'}));await refresh();}catch(e){error.textContent=e.message;}
@@ -266,7 +266,7 @@ export function setupSecrets({$,api,el,toast,lock}){
         copy.append(el('strong','secret-name',secret.name));
         if(secret.description)copy.append(el('p','field-note',secret.description));
         copy.append(el('p','field-note',state+(secret.sessions?` · used by ${plural(secret.sessions,'session')}`:'')));
-        const actions=el('div','model-provider-actions'),edit=el('button','text-button','Edit'),remove=el('button','text-button','Delete');
+        const actions=el('div','model-provider-actions'),edit=el('button','settings-action','Edit'),remove=el('button','settings-action danger','Delete');
         edit.type=remove.type='button';edit.disabled=!available;
         edit.onclick=()=>editor(secret);
         remove.onclick=async()=>{
@@ -304,7 +304,7 @@ export function setupSessionSecrets({$,api,el,getActive}){
   root.innerHTML=`<legend>Secrets</legend>
     <p class="field-note">Only secrets listed here can be used by this session. Tool only keeps the value out of the agent's environment; an environment variable also reaches every command and subagent the harness runs.</p>
     <div class="session-secret-list" data-list></div>
-    <div class="model-field"><select data-add aria-label="Secret to add"></select><button type="button" class="text-button" data-add-button>Add</button></div>
+    <div class="model-field"><select data-add aria-label="Secret to add"></select><button type="button" class="settings-action" data-add-button>Add</button></div>
     <p class="field-note" role="status" data-note></p>`;
   const q=s=>root.querySelector(s);
   const list=q('[data-list]'),add=q('[data-add]'),note=q('[data-note]');
@@ -317,7 +317,7 @@ export function setupSessionSecrets({$,api,el,getActive}){
       heading.append(el('strong','secret-name',secret?.name||row.name));
       if(row.origin&&row.origin!=='human')heading.append(el('span','field-note',' · passed on by another session'));
       if(secret?.readable===false)heading.append(el('span','error-text',' · needs re-entry in Settings'));
-      const remove=el('button','text-button','Remove');remove.type='button';remove.onclick=()=>{rows.splice(index,1);render();};
+      const remove=el('button','settings-action danger','Remove');remove.type='button';remove.onclick=()=>{rows.splice(index,1);render();};
       heading.append(remove);
       const delivery=select(DELIVERY,row.delivery,`${secret?.name} delivery`);delivery.onchange=()=>{row.delivery=delivery.value;};
       const delegation=select(DELEGATION,row.delegation,`${secret?.name} delegation`);delegation.onchange=()=>{row.delegation=delegation.value;};

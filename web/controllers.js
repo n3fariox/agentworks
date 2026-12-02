@@ -20,7 +20,7 @@ export function setupControllers({api,toast,getProject}){
         const item=node('div',undefined,'controller-item');
         const copy=node('div');copy.append(node('strong',c.name),node('small',`${c.revoked?'Revoked':'Active'} · ${summary(c.access)} · ${c.lastUsed?'last used '+new Date(c.lastUsed).toLocaleString():'never used'}`),node('code',c.actor));
         item.append(copy);
-        if(!c.revoked){const revoke=node('button','Revoke','text-button');revoke.type='button';revoke.onclick=async()=>{if(!confirm(`Revoke ${c.name}? Its token stops working immediately.`))return;try{await api(`/api/controllers/${encodeURIComponent(c.id)}/revoke`,{method:'POST',body:'{}'});await refresh();}catch(e){toast(e.message);}};item.append(revoke);}
+        if(!c.revoked){const revoke=node('button','Revoke','settings-action danger');revoke.type='button';revoke.onclick=async()=>{if(!confirm(`Revoke ${c.name}? Its token stops working immediately.`))return;try{await api(`/api/controllers/${encodeURIComponent(c.id)}/revoke`,{method:'POST',body:'{}'});await refresh();}catch(e){toast(e.message);}};item.append(revoke);}
         return item;
       }):[node('p','No external controllers.','field-note')]));
     }catch(error){if(current===generation)list.replaceChildren(node('p',error.message,'error-text'));}

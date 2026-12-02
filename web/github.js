@@ -100,7 +100,7 @@ export function setupGithub({api,getActive}) {
       const polling=new Map((data.polling||[]).map(p=>[p.host,p.intervalSeconds]));
       for(const host of new Set(data.connections.map(c=>c.host))){
         const row=node('div',undefined,'github-polling-row'),label=node('label',`${host} · polling interval (minutes)`),input=node('input');input.type='number';input.min='1';input.max='60';input.step='1';input.value=String((polling.get(host)||300)/60);input.setAttribute('aria-label',`Polling minutes for ${host}`);label.append(input);
-        const save=node('button','Save interval','text-button'),note=node('span',undefined,'field-note');save.type='button';save.onclick=async()=>{save.disabled=true;try{await api('/api/github/polling',{method:'PUT',body:JSON.stringify({host,intervalSeconds:Number(input.value)*60})});note.textContent='Saved';browser.invalidate();document.dispatchEvent(new Event('github-polling-changed'));view=null;lastLoad=0;}catch(error){note.textContent=error.message;}finally{save.disabled=false;}};
+        const save=node('button','Save interval','settings-action'),note=node('span',undefined,'field-note');save.type='button';save.onclick=async()=>{save.disabled=true;try{await api('/api/github/polling',{method:'PUT',body:JSON.stringify({host,intervalSeconds:Number(input.value)*60})});note.textContent='Saved';browser.invalidate();document.dispatchEvent(new Event('github-polling-changed'));view=null;lastLoad=0;}catch(error){note.textContent=error.message;}finally{save.disabled=false;}};
         row.append(label,save,note);rows.append(row);
       }
       rows.append(node('p','Polling intervals are shared by session PR tracking and this GitHub view. Your PR list refreshes while this app tab is visible, including draft-review warnings in the GitHub navigation item.','field-note'));
@@ -110,7 +110,7 @@ export function setupGithub({api,getActive}) {
         label.append(input,document.createTextNode(`${connection.host} · ${connection.login}`));
         const state=node('p',`${connection.state} · ${connection.apiBase}`,'field-note');
         input.onchange=async()=>{input.disabled=true;try{await api('/api/github/connections',{method:'POST',body:JSON.stringify({host:connection.host,login:connection.login,enabled:input.checked})});state.textContent=input.checked?'Enabled':'Disabled';browser.invalidate();sessionChanged();}catch(error){input.checked=!input.checked;state.textContent=error.message;}finally{input.disabled=false;}};
-        const verify=node('button','Verify identity','text-button');verify.type='button';verify.onclick=async()=>{verify.disabled=true;try{const result=await api('/api/github/verify',{method:'POST',body:JSON.stringify({host:connection.host,login:connection.login,enabled:true})});state.textContent=result.ok?`Verified ${result.login} on ${result.host}`:result.message;}catch(error){state.textContent=error.message;}finally{verify.disabled=false;}};
+        const verify=node('button','Verify identity','settings-action');verify.type='button';verify.onclick=async()=>{verify.disabled=true;try{const result=await api('/api/github/verify',{method:'POST',body:JSON.stringify({host:connection.host,login:connection.login,enabled:true})});state.textContent=result.ok?`Verified ${result.login} on ${result.host}`:result.message;}catch(error){state.textContent=error.message;}finally{verify.disabled=false;}};
         row.append(label,state,verify);rows.append(row);
       }
       octobot.connections=data.connections;octobot.keyForm=null;await loadOctobot(gen);
@@ -141,14 +141,14 @@ export function setupGithub({api,getActive}) {
       const socket=node('p',server.storedKey?`Fallback ssh-agent: ${agent}`:`ssh-agent: ${agent}`,'field-note');
       const keyRow=keyControls(server,keyHeld,data,state);
       const pollRow=node('div',undefined,'github-polling-row'),pollLabel=node('label','Poll every (minutes) while connected'),poll=node('input');poll.type='number';poll.min='5';poll.max='240';poll.step='1';poll.value=String(server.pollMinutes||data.defaultPollMinutes);poll.setAttribute('aria-label',`Polling minutes while connected to ${server.endpoint}`);pollLabel.append(poll);
-      const savePoll=node('button','Save interval','text-button');savePoll.type='button';pollRow.append(pollLabel,savePoll);
+      const savePoll=node('button','Save interval','settings-action');savePoll.type='button';pollRow.append(pollLabel,savePoll);
       const edit=list=>async()=>{input.disabled=remove.disabled=savePoll.disabled=true;try{await saveOctobot(list);}catch(error){input.checked=server.enabled;state.textContent=error.message;}finally{input.disabled=remove.disabled=savePoll.disabled=false;}};
       savePoll.onclick=()=>edit(octobot.servers.map((s,i)=>i===index?{...s,pollMinutes:Number(poll.value)}:s))();
       input.onchange=()=>edit(octobot.servers.map((s,i)=>i===index?{...s,enabled:input.checked}:s))();
-      const remove=node('button','Remove','text-button');remove.type='button';remove.onclick=edit(octobot.servers.filter((_,i)=>i!==index));
+      const remove=node('button','Remove','settings-action danger');remove.type='button';remove.onclick=edit(octobot.servers.filter((_,i)=>i!==index));
       const actions=node('div',undefined,'octobot-actions');
       // After ssh-add, skip the client's backoff (up to a minute).
-      if(server.enabled&&['disconnected','connecting'].includes(status.state)){const again=node('button','Reconnect now','text-button');again.type='button';again.onclick=async()=>{again.disabled=true;try{renderOctobot(await api('/api/github/octobot/reconnect',{method:'POST',body:JSON.stringify({endpoint:server.endpoint,login:server.login})}));}catch(error){state.textContent=error.message;again.disabled=false;}};actions.append(again);}
+      if(server.enabled&&['disconnected','connecting'].includes(status.state)){const again=node('button','Reconnect now','settings-action');again.type='button';again.onclick=async()=>{again.disabled=true;try{renderOctobot(await api('/api/github/octobot/reconnect',{method:'POST',body:JSON.stringify({endpoint:server.endpoint,login:server.login})}));}catch(error){state.textContent=error.message;again.disabled=false;}};actions.append(again);}
       actions.append(remove);row.append(label,state,keyRow,socket,pollRow,actions);rows.append(row);
     }
     const select=$('octobot-account'),chosen=select.value;select.replaceChildren();
@@ -167,8 +167,8 @@ export function setupGithub({api,getActive}) {
     const box=node('div',undefined,'octobot-key'),id=serverId(server);
     const line=node('div',undefined,'octobot-actions');
     line.append(node('span',server.storedKey?`SSH key: stored with secrets · ${server.storedKey}${keyHeld?' · in memory':data.secretsLocked?' · unlock secrets to use it':''}`:'SSH key: from ssh-agent','field-note'));
-    const open=node('button',server.storedKey?'Replace key':'Store key…','text-button');open.type='button';open.onclick=()=>{octobot.keyForm=id;renderOctobot(data);};line.append(open);
-    if(server.storedKey){const drop=node('button','Remove key','text-button');drop.type='button';drop.onclick=async()=>{drop.disabled=true;try{renderOctobot(await api('/api/github/octobot/key',{method:'DELETE',body:JSON.stringify({endpoint:server.endpoint,login:server.login})}));}catch(error){state.textContent=error.message;drop.disabled=false;}};line.append(drop);}
+    const open=node('button',server.storedKey?'Replace key':'Store key…','settings-action');open.type='button';open.onclick=()=>{octobot.keyForm=id;renderOctobot(data);};line.append(open);
+    if(server.storedKey){const drop=node('button','Remove key','settings-action danger');drop.type='button';drop.onclick=async()=>{drop.disabled=true;try{renderOctobot(await api('/api/github/octobot/key',{method:'DELETE',body:JSON.stringify({endpoint:server.endpoint,login:server.login})}));}catch(error){state.textContent=error.message;drop.disabled=false;}};line.append(drop);}
     box.append(line);
     if(octobot.keyForm!==id)return box;
     const form=node('div',undefined,'octobot-key-form'),slug=id.replace(/[^a-z0-9]+/g,'-');
@@ -178,7 +178,7 @@ export function setupGithub({api,getActive}) {
     const passLabel=node('label','Passphrase, if the key has one'),pass=node('input');pass.type='password';pass.autocomplete='off';pass.id=`octobot-key-pass-${slug}`;passLabel.htmlFor=pass.id;
     const note=node('p','The passphrase is asked for once. The key is then kept encrypted with your secrets, so unlocking secrets protects it instead, and no session can use it. Octobot holds it in protected memory until Agentworks stops or you choose Lock now; the ssh-agent remains a fallback.','field-note');
     const status=node('p',undefined,'field-note octobot-key-status');status.setAttribute('role','status');
-    const buttons=node('div',undefined,'octobot-actions'),save=node('button','Save key','text-button'),cancel=node('button','Cancel','text-button');save.type=cancel.type='button';
+    const buttons=node('div',undefined,'octobot-actions'),save=node('button','Save key','primary'),cancel=node('button','Cancel','settings-action');save.type=cancel.type='button';
     const clear=()=>{text.value='';pass.value='';};
     cancel.onclick=()=>{clear();octobot.keyForm=null;renderOctobot(data);loadOctobot(settingsGeneration);};
     save.onclick=async()=>{
