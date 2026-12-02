@@ -1,4 +1,5 @@
 import {setupSessionBadges} from './session-badges.js';
+import {infoTip,labelWithInfo} from './info-tips.js';
 // All GitHub credentials stay on the main host. This module receives only
 // connection identities, Git metadata and normalized resource snapshots.
 export function setupGithub({api,getActive}) {
@@ -103,7 +104,9 @@ export function setupGithub({api,getActive}) {
         const save=node('button','Save interval','settings-action'),note=node('span',undefined,'field-note');save.type='button';save.onclick=async()=>{save.disabled=true;try{await api('/api/github/polling',{method:'PUT',body:JSON.stringify({host,intervalSeconds:Number(input.value)*60})});note.textContent='Saved';browser.invalidate();document.dispatchEvent(new Event('github-polling-changed'));view=null;lastLoad=0;}catch(error){note.textContent=error.message;}finally{save.disabled=false;}};
         row.append(label,save,note);rows.append(row);
       }
-      rows.append(node('p','Polling intervals are shared by session PR tracking and this GitHub view. Your PR list refreshes while this app tab is visible, including draft-review warnings in the GitHub navigation item.','field-note'));
+      if(data.connections.length){
+        const tipRow=node('div',undefined,'section-info-row');tipRow.append(node('span','Shared PR polling'),infoTip('Polling intervals are shared by session PR tracking and this GitHub view. Your PR list refreshes while this app tab is visible, including draft-review warnings in the GitHub navigation item.','GitHub polling details'));rows.append(tipRow);
+      }
       for(const connection of data.connections){
         const row=node('div',undefined,'github-connection'),label=node('label',undefined,'workspace-check');
         const input=node('input');input.type='checkbox';input.checked=connection.enabled;
@@ -176,7 +179,7 @@ export function setupGithub({api,getActive}) {
     const fileLabel=node('label','Or load it from a file'),file=node('input');file.type='file';file.id=`octobot-key-file-${slug}`;fileLabel.htmlFor=file.id;
     file.onchange=async()=>{const chosen=file.files?.[0];if(chosen&&chosen.size<=64*1024)text.value=await chosen.text();file.value='';};
     const passLabel=node('label','Passphrase, if the key has one'),pass=node('input');pass.type='password';pass.autocomplete='off';pass.id=`octobot-key-pass-${slug}`;passLabel.htmlFor=pass.id;
-    const note=node('p','The passphrase is asked for once. The key is then kept encrypted with your secrets, so unlocking secrets protects it instead, and no session can use it. Octobot holds it in protected memory until Agentworks stops or you choose Lock now; the ssh-agent remains a fallback.','field-note');
+    const passRow=labelWithInfo(passLabel,'The passphrase is asked for once. The key is then kept encrypted with your secrets, so unlocking secrets protects it instead, and no session can use it. Octobot holds it in protected memory until Agentworks stops or you choose Lock now; the ssh-agent remains a fallback.','SSH key passphrase details');
     const status=node('p',undefined,'field-note octobot-key-status');status.setAttribute('role','status');
     const buttons=node('div',undefined,'octobot-actions'),save=node('button','Save key','primary'),cancel=node('button','Cancel','settings-action');save.type=cancel.type='button';
     const clear=()=>{text.value='';pass.value='';};
@@ -187,7 +190,7 @@ export function setupGithub({api,getActive}) {
       try{const next=await api('/api/github/octobot/key',{method:'POST',body:JSON.stringify({endpoint:server.endpoint,login:server.login,key:text.value,passphrase:pass.value})});clear();octobot.keyForm=null;renderOctobot(next);loadOctobot(settingsGeneration);}
       catch(error){pass.value='';status.textContent=error.message;save.disabled=false;}
     };
-    buttons.append(save,cancel);form.append(keyLabel,text,fileLabel,file,passLabel,pass,note,buttons,status);box.append(form);
+    buttons.append(save,cancel);form.append(keyLabel,text,fileLabel,file,passRow,pass,buttons,status);box.append(form);
     return box;
   }
   async function loadOctobot(gen){

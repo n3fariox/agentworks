@@ -97,7 +97,7 @@ export function setupSecretsLock({$,api,toast,onChange}){
 export function setupSecrets({$,api,el,toast,lock}){
   const root=$('secret-controls');
   root.innerHTML=`<legend>Secrets</legend>
-    <p class="field-note">Named values for sessions to use. Values are encrypted on this server and are never shown again after saving. Changes save immediately.</p>
+    <div class="section-info-row"><span>Encrypted on this server</span><details class="info-tip"><summary aria-label="Secrets details" title="Secrets details">i</summary><div class="info-tip-body">Named values for sessions to use. Values are encrypted on this server and are never shown again after saving. Changes save immediately.</div></details></div>
     <p class="field-note" data-key-note></p>
     <div data-password-section>
       <h3>Password</h3>
@@ -115,7 +115,7 @@ export function setupSecrets({$,api,el,toast,lock}){
         <label for="secret-password-current" data-current-label>Current password</label><input id="secret-password-current" type="password" autocomplete="current-password">
         <label for="secret-password-new" data-new-label>New password</label><input id="secret-password-new" type="password" autocomplete="new-password">
         <label for="secret-password-confirm" data-confirm-label>Confirm new password</label><input id="secret-password-confirm" type="password" autocomplete="new-password">
-        <p class="field-note" data-password-help>At least 8 characters. It cannot be recovered: if you forget it, stored values must be entered again with a new key file.</p>
+        <div class="section-info-row" data-password-help style="margin:2px 0"><span>At least 8 characters.</span><details class="info-tip"><summary aria-label="Password recovery warning" title="Password recovery warning">i</summary><div class="info-tip-body">It cannot be recovered: if you forget it, stored values must be entered again with a new key file.</div></details></div>
         <div class="model-provider-actions"><button type="button" class="settings-action" data-password-cancel>Cancel</button><button type="button" class="primary" data-password-save>Save password</button></div>
       </div>
       <h3>Passkeys</h3>
@@ -128,8 +128,7 @@ export function setupSecrets({$,api,el,toast,lock}){
         <label for="secret-passkey-password">Current password</label><input id="secret-passkey-password" type="password" autocomplete="current-password">
         <div class="model-provider-actions"><button type="button" class="settings-action" data-passkey-cancel>Cancel</button><button type="button" class="primary" data-passkey-save>Create passkey</button></div>
       </div>
-      <label for="secret-lock-minutes">Lock after inactivity</label><select id="secret-lock-minutes"></select>
-      <p class="field-note">Counted from the last time a secret was used. Locking drops the secrets key from memory; an octobot SSH key already read stays held until Lock now or a restart, so its stream can reconnect.</p>
+      <div class="label-with-info"><label for="secret-lock-minutes">Lock after inactivity</label><details class="info-tip"><summary aria-label="Auto-lock details" title="Auto-lock details">i</summary><div class="info-tip-body">Counted from the last time a secret was used. Locking drops the secrets key from memory; an octobot SSH key already read stays held until Lock now or a restart, so its stream can reconnect.</div></details></div><select id="secret-lock-minutes"></select>
     </div>
     <div class="project-field-heading"><h3>Stored secrets</h3><button type="button" class="settings-action" data-new>＋ Add secret</button></div>
     <div data-list></div>
@@ -302,7 +301,7 @@ const DELEGATION=[['restricted','Restricted'],['passable','Passable to sessions 
 export function setupSessionSecrets({$,api,el,getActive}){
   const root=$('session-secret-controls');
   root.innerHTML=`<legend>Secrets</legend>
-    <p class="field-note">Only secrets listed here can be used by this session. Tool only keeps the value out of the agent's environment; an environment variable also reaches every command and subagent the harness runs.</p>
+    <div class="section-info-row"><span>Session secret access</span><details class="info-tip"><summary aria-label="Session secrets details" title="Session secrets details">i</summary><div class="info-tip-body">Only secrets listed here can be used by this session. Tool only keeps the value out of the agent's environment; an environment variable also reaches every command and subagent the harness runs.</div></details></div>
     <div class="session-secret-list" data-list></div>
     <div class="model-field"><select data-add aria-label="Secret to add"></select><button type="button" class="settings-action" data-add-button>Add</button></div>
     <p class="field-note" role="status" data-note></p>`;

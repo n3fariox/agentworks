@@ -74,6 +74,8 @@ export function setupDirectoryPicker({$,api}) {
   return {pick};
 }
 
+const TRASH_ICON='<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+
 // One editable folder in a list: path, Browse… (the shared picker) and remove. Allowed
 // roots, host working directories and session additional directories all use it.
 // `browse.unavailable` returns why browsing is off, or '' when it is usable; an empty row
@@ -90,8 +92,8 @@ export function directoryRow(picker,{value='',label,removeLabel='Remove '+label.
     const path=await picker.pick({hostId:browse.hostId,hostName:browse.hostName(),start:input.value.trim()||browse.start||'',scope:browse.scope});
     if(path){input.value=path;input.dispatchEvent(new Event('input',{bubbles:true}));input.focus();}
   };
-  const remove=document.createElement('button');remove.type='button';remove.className='icon-button';remove.textContent='×';
-  remove.setAttribute('aria-label',removeLabel);remove.onclick=()=>{row.remove();onRemove?.();};
+  const remove=document.createElement('button');remove.type='button';remove.className='settings-action danger';remove.innerHTML=TRASH_ICON;
+  remove.setAttribute('aria-label',removeLabel);remove.title=removeLabel;remove.onclick=()=>{row.remove();onRemove?.();};
   row.append(input,find,remove);
   return row;
 }
@@ -126,7 +128,7 @@ export function setupProjectDirectory({$,picker,hosts}) {
         rows.splice(index,1);render();
         (list.children[Math.min(index,rows.length-1)]?.querySelector('.danger')||$('project-directory-add')).focus();
       },false,'settings-action danger');
-      remove.innerHTML='<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+      remove.innerHTML=TRASH_ICON;
       actions.append(browse,button(`Move folder ${index+1} up`,'↑',()=>move(-1),index===0),
         button(`Move folder ${index+1} down`,'↓',()=>move(1),index===rows.length-1),
         remove);

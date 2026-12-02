@@ -1,3 +1,4 @@
+import {infoTip,labelWithInfo} from './info-tips.js';
 // Central MCP configuration. Credential values stay in the service environment.
 export function setupMcpServers({$,api,el,getProjects}) {
   const root=$('mcp-server-controls');let servers=[],editing=null;
@@ -6,7 +7,7 @@ export function setupMcpServers({$,api,el,getProjects}) {
   async function persist(next){const result=await api('/api/mcp/servers',{method:'PUT',body:JSON.stringify({servers:next})});servers=result.servers;editing=null;render();}
   function render(discover=false){
     root.replaceChildren(el('legend','','MCP servers · Main host'));
-    root.append(el('p','field-note','Configure servers once and share their tools with selected projects. Commands and filesystem tools run on the main Agentworks host. Tool permissions default to Prompt.'));
+    const intro=el('div','section-info-row');intro.append(el('span','','Central MCP tools'),infoTip('Configure servers once and share their tools with selected projects. Commands and filesystem tools run on the main Agentworks host. Tool permissions default to Prompt.','MCP servers details'));root.append(intro);
     const error=el('div','error-text');error.setAttribute('role','alert');
     for(const server of servers){
       const card=el('div','mcp-server-card');card.append(el('strong','',server.name),el('p','field-note',`${server.type==='http'?server.url:server.command} · ${server.enabled?'Enabled':'Disabled'} · ${server.projectIds.length} project(s) · ${(server.permissionRules||[]).length} permission rule(s)`));
@@ -25,8 +26,7 @@ export function setupMcpServers({$,api,el,getProjects}) {
     const command=field('Executable path',saved?.command||'');command.placeholder='/absolute/path/to/server';
     const args=field('Arguments · one per line',(saved?.args||[]).join('\n'),'textarea');
     const cwd=field('Working directory · optional',saved?.cwd||'');
-    const credentials=field('Credential mappings · one NAME=SERVICE_VARIABLE per line',Object.entries(saved?.headersFromEnv||saved?.envFromEnv||{}).map(([k,v])=>`${k}=${v}`).join('\n'),'textarea');
-    form.append(el('p','field-note','For HTTP, NAME is a header such as Authorization. For commands, NAME is an environment variable. SERVICE_VARIABLE names a variable in the main service environment; enter its name here, not its secret value.'));
+    const credLabel=el('label','','Credential mappings · one NAME=SERVICE_VARIABLE per line'),credentials=el('textarea');credLabel.htmlFor='mcp-credentials';credentials.id='mcp-credentials';credentials.value=Object.entries(saved?.headersFromEnv||saved?.envFromEnv||{}).map(([k,v])=>`${k}=${v}`).join('\n');credentials.setAttribute('aria-label','Credential mappings · one NAME=SERVICE_VARIABLE per line');form.append(labelWithInfo(credLabel,'For HTTP, NAME is a header such as Authorization. For commands, NAME is an environment variable. SERVICE_VARIABLE names a variable in the main service environment; enter its name here, not its secret value.','Credential mapping details'),credentials);
     const projects=el('fieldset');projects.append(el('legend','','Projects allowed to use this server'));
     const checks=[];
     for(const project of getProjects().filter(p=>!p.archived)){
@@ -35,7 +35,7 @@ export function setupMcpServers({$,api,el,getProjects}) {
     if(!checks.length)projects.append(el('p','field-note','Create a project first to assign tools.'));
     form.append(projects);
     const permissions=el('fieldset','mcp-permissions');permissions.append(el('legend','','Tool permissions'));
-    permissions.append(el('p','field-note','Regexes match routes such as documentation/search. The first matching rule wins; no match means Prompt. Use ^ and $ for exact matches. Prompt uses the existing permission card and session approvals. Always allow applies to all arguments and future matching tools.'));
+    const permInfo=el('div','section-info-row');permInfo.append(el('span','','First matching regex wins'),infoTip('Regexes match routes such as documentation/search. The first matching rule wins; no match means Prompt. Use ^ and $ for exact matches. Prompt uses the existing permission card and session approvals. Always allow applies to all arguments and future matching tools.','Tool permission rules details'));permissions.append(permInfo);
     const rules=(saved?.permissionRules||[]).map(rule=>({...rule})),ruleList=el('div','mcp-rule-list');
     const previewStatus=el('p','field-note'),previewTable=el('div','mcp-preview');previewStatus.setAttribute('role','status');previewStatus.setAttribute('aria-live','polite');
     let toolNames=null,previewVersion=0,previewTimer;

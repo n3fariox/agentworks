@@ -30,6 +30,7 @@ import {setupTimeoutControls} from './timeout-controls.js';
 import {setupParserScripts} from './parser-scripts.js';
 import {setupMcpServers} from './mcp-servers.js';
 import {setupSecrets,setupSecretsLock,setupSessionSecrets} from './secrets.js';
+import {infoTip,labelWithInfo,setupInfoTips} from './info-tips.js';
 import {setupInputQueue,setupPromptRecovery,BUSY,STARTING} from './input-queue.js';
 import {setupNotifications} from './notifications.js';
 import {setupNotificationTray, isAutoDismissEnabled} from './notification-tray.js';
@@ -163,6 +164,7 @@ const display=setupDisplayPreferences({onChange:()=>{draw();renderComposer();}})
 workLogs=setupWorkLogs({el});workLogs.mount($('display-preferences'),()=>scheduleDraw());
 // U-02: policy lives on the server; the browser only requests permission and shows.
 const notifications=setupNotifications({getSessions:()=>sessions,getActive:()=>active,selectSession,toast});
+setupInfoTips();
 
 async function api(path, options={}) {
   const response=await fetch(appUrl(path),{...options,headers:{'Content-Type':'application/json',...options.headers}});
@@ -1599,9 +1601,8 @@ function renderHostConnection(host){
     try{const updated=await api(`/api/hosts/${host.id}/update-worker`,{method:'POST'});await finish('Updated and connected'+(updated.worker?.version?' — v'+updated.worker.version:'')+'.');}
     catch(e){result.textContent='';error.textContent=e.message;for(const b of actions.querySelectorAll('button'))b.disabled=false;}
   });
-  actions.append(result);box.append(actions,error);
+  actions.append(infoTip(host.managed?'Update worker installs this server’s worker for the host’s OS and CPU beside the current one, then switches to it and reconnects. If the install fails, the host keeps its current worker. Reconnecting interrupts running turns on this host.':'This host runs a worker you set up. Update its Agentworks binary on the host, then reconnect.','Connection details'),result);box.append(actions,error);
   if(host.managed&&host.outdated)box.append(el('p','field-note','This host’s worker was built from a different commit than this server.'));
-  box.append(el('p','field-note',host.managed?'Update worker installs this server’s worker for the host’s OS and CPU beside the current one, then switches to it and reconnects. If the install fails, the host keeps its current worker. Reconnecting interrupts running turns on this host.':'This host runs a worker you set up. Update its Agentworks binary on the host, then reconnect.'));
 }
 $('dismiss-host-settings').onclick=()=>$('host-settings-dialog').close();
 $('host-settings-form').onsubmit=async event=>{
@@ -2098,8 +2099,7 @@ async function openSettings(){
           const option=el('option','',name);option.value=value;mode.append(option);
         }
         mode.value=settings.codexDefaultPermissionMode||'agent-full-access';
-        const note=el('div','field-note',"Applies only to new Codex sessions. Full access allows unrestricted file and network access in the Codex harness. Existing sessions keep their saved mode. If the adapter does not advertise your choice, its current mode is kept and a note appears in Session options. This does not change Agentworks MCP/controller grants or host controls.");
-        body.append(modeLabel,mode,note);
+        body.append(labelWithInfo(modeLabel,"Applies only to new Codex sessions. Full access allows unrestricted file and network access in the Codex harness. Existing sessions keep their saved mode. If the adapter does not advertise your choice, its current mode is kept and a note appears in Session options. This does not change Agentworks MCP/controller grants or host controls.","Codex sandbox and permission details"),mode);
       }
       if(provider.id==='claude-rust'){
         const modeLabel=el('label','','Default permission mode');modeLabel.htmlFor='claude-default-permission-mode';
@@ -2108,8 +2108,7 @@ async function openSettings(){
           const option=el('option','',name);option.value=value;mode.append(option);
         }
         mode.value=settings.claudeDefaultPermissionMode||'auto';
-        const note=el('div','field-note',"Applies only to new Claude sessions. Auto uses Claude’s normal Auto mode. If the adapter does not advertise your choice, its current permission mode is kept and a note appears in Session options. Reconnected sessions keep their saved mode.");
-        body.append(modeLabel,mode,note);
+        body.append(labelWithInfo(modeLabel,"Applies only to new Claude sessions. Auto uses Claude\u2019s normal Auto mode. If the adapter does not advertise your choice, its current permission mode is kept and a note appears in Session options. Reconnected sessions keep their saved mode.","Claude permission details"),mode);
       }
       if(provider.id==='antigravity'){
         const modeLabel=el('label','','Default permission mode');modeLabel.htmlFor='antigravity-default-permission-mode';
@@ -2118,8 +2117,7 @@ async function openSettings(){
           const option=el('option','',name);option.value=value;mode.append(option);
         }
         mode.value=settings.antigravityDefaultPermissionMode||'auto';
-        const note=el('div','field-note',"Applies only to new Antigravity sessions. Auto approves edits and safe commands and asks before irreversible actions. If the adapter does not advertise your choice, its current mode is kept and a note appears in Session options. Reconnected sessions keep their saved mode.");
-        body.append(modeLabel,mode,note);
+        body.append(labelWithInfo(modeLabel,"Applies only to new Antigravity sessions. Auto approves edits and safe commands and asks before irreversible actions. If the adapter does not advertise your choice, its current mode is kept and a note appears in Session options. Reconnected sessions keep their saved mode.","Antigravity permission details"),mode);
       }
       fields.append(section);
     }

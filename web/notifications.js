@@ -261,9 +261,13 @@ export function setupNotifications({getSessions,getActive,selectSession,toast}={
         :`${appLabel} · using browser tab notifications (no active service worker).`;
     });
     if(isAndroidDevice()){
-      const androidHint=document.createElement('p');androidHint.className='field-note';
-      androidHint.textContent='On Android, Chrome routes web alerts through Chrome’s site notification channel. If alerts arrive silenced, check Android Settings → Apps → Chrome → Notifications → Notification categories → Sites for this origin, and ensure Chrome → Site settings → Notifications → Use quieter messaging is off.';
-      fieldset.append(androidHint);
+      const androidRow=document.createElement('div');androidRow.className='section-info-row';
+      const androidLabel=document.createElement('span');androidLabel.textContent='Android Chrome notification channels';
+      const tip=document.createElement('details');tip.className='info-tip';
+      const sum=document.createElement('summary');sum.textContent='i';sum.setAttribute('aria-label','Android notification details');sum.title='Android notification details';
+      const body=document.createElement('div');body.className='info-tip-body';body.textContent='On Android, Chrome routes web alerts through Chrome\u2019s site notification channel. If alerts arrive silenced, check Android Settings \u2192 Apps \u2192 Chrome \u2192 Notifications \u2192 Notification categories \u2192 Sites for this origin, and ensure Chrome \u2192 Site settings \u2192 Notifications \u2192 Use quieter messaging is off.';
+      tip.append(sum,body);androidRow.append(androidLabel,tip);
+      fieldset.append(androidRow);
     }
     if(!settings?.enabled){
       const hint=document.createElement('p');hint.className='field-note';hint.textContent='Turn this on to be told about turn completion, approvals and failures from any session.';fieldset.append(hint);

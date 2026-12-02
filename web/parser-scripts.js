@@ -85,13 +85,13 @@ const TEMPLATES={progress:TEMPLATE,formatter:FORMATTER_TEMPLATE,chat:CHAT_TEMPLA
 export function setupParserScripts({$,api,el}){
   const root=$('parser-script-controls');
   root.innerHTML=`<legend>Starlark hooks</legend>
-    <p class="field-note">Automation files are managed in the Automations tab. Hook scripts register tool-progress, tool-header, inbox, chat-line and GitHub PR observation hooks. These hooks can call agent.set_badge / agent.clear_badge to update stored session badges. Enabled handlers run by priority (higher first, default 0), then filename, then registration order; the first matching handler for each hook wins, except chat line formatters and GitHub hooks, which all apply in that order. The list is shown in that order. Each script can register several kinds. Changes apply to future output and inbox deliveries; tool headers are recomputed for open sessions and visible session badges refresh.</p>
+    <div class="section-info-row"><span>Hook execution order &amp; lifecycle</span><details class="info-tip"><summary aria-label="Starlark hooks details" title="Starlark hooks details">i</summary><div class="info-tip-body">Automation files are managed in the Automations tab. Hook scripts register tool-progress, tool-header, inbox, chat-line and GitHub PR observation hooks. These hooks can call agent.set_badge / agent.clear_badge to update stored session badges. Enabled handlers run by priority (higher first, default 0), then filename, then registration order; the first matching handler for each hook wins, except chat line formatters and GitHub hooks, which all apply in that order. The list is shown in that order. Each script can register several kinds. Changes apply to future output and inbox deliveries; tool headers are recomputed for open sessions and visible session badges refresh.</div></details></div>
     <div class="parser-script-list" role="list" data-list></div>
     <button type="button" class="settings-action parser-script-new" data-new>＋ New script</button>
     <div class="field-note" role="status" data-note></div>
     <div class="parser-script-editor" data-editor hidden>
       <label data-starter-label>Starter<select data-starter><option value="progress">Tool progress</option><option value="formatter">Inbox formatter</option><option value="chat">Chat line formatter · agent</option><option value="chat-user">Chat line formatter · user</option><option value="header">Tool header</option><option value="badges">Session badges</option><option value="github">GitHub PR events</option><option value="both">Progress and inbox formatter</option></select></label>
-      <label>Name<input data-name spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="make_progress.star"></label>
+      <div class="label-with-info"><label for="parser-script-name">Name</label><details class="info-tip"><summary aria-label="Script name and hook rules" title="Script name and hook rules">i</summary><div class="info-tip-body">Names use lowercase letters, digits, - or _ and end in .star. Register a progress or formatter hook. Inside a hook, use agent.set_badge / agent.clear_badge to update session badges. New scripts are enabled when saved.</div></details></div><input id="parser-script-name" data-name spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="make_progress.star">
       <div class="field-note" data-editor-note></div>
       <label>Source<textarea data-source spellcheck="false" autocomplete="off" autocapitalize="off" rows="16"></textarea></label>
       <pre class="parser-script-error" role="alert" data-error hidden></pre>
@@ -174,7 +174,7 @@ export function setupParserScripts({$,api,el}){
     editing=script?.name??null;editor.hidden=false;error.hidden=true;error.textContent='';
     q('[data-starter-label]').hidden=!!script;q('[data-starter]').value='progress';
     name.value=script?.name??'';name.readOnly=!!script;source.value=script?.source??TEMPLATE;
-    q('[data-editor-note]').textContent=script?.builtin?'Saving makes this your version; it stops following Agentworks updates until you restore it.':script?'':'Names use lowercase letters, digits, - or _ and end in .star. Register a progress or formatter hook. Inside a hook, use agent.set_badge / agent.clear_badge to update session badges. New scripts are enabled when saved.';
+    q('[data-editor-note]').textContent=script?.builtin?'Saving makes this your version; it stops following Agentworks updates until you restore it.':'';
     (script?source:name).focus();
   }
   function close(){editing=null;editor.hidden=true;error.hidden=true;}
