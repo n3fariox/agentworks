@@ -51,6 +51,30 @@ async fn resolve(cwd: &FsPath, root: &FsPath, value: &str) -> Result<String, Str
     .await
     .map(|value| value.trim_end().to_owned())
 }
+async fn resolve_head_or_empty(
+    cwd: &FsPath,
+    root: &FsPath,
+) -> Result<(Option<String>, bool), String> {
+    if let Ok(head) = resolve(cwd, root, "HEAD").await {
+        return Ok((Some(head), false));
+    }
+    // Allow an unborn branch (HEAD points to a branch ref without commits) while rejecting broken HEAD.
+    let head_ref = git_context::git_bounded_raw(
+        cwd,
+        root,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        1024,
+    )
+    .await
+    .map_err(str::to_owned)?;
+    let sym = git_context::git_bounded_raw(cwd, root, &["symbolic-ref", "--quiet", "HEAD"], 1024)
+        .await
+        .map_err(str::to_owned)?;
+    if !sym.0 || head_ref.0 {
+        return Err("Git comparison unavailable; check the revision and repository".into());
+    }
+    Ok((None, true))
+}
 fn paths(value: &str) -> Vec<&str> {
     value.split('\0').filter(|p| !p.is_empty()).collect()
 }
@@ -79,11 +103,32 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
     ];
     let mut from = None;
     let mut to = None;
+    let mut rev_from = None;
+    let mut rev_to = None;
     let mut merge_base = None;
     let mut resolved_base = None;
     let mut root_commit = false;
     match mode {
         "unstaged" => {}
+        "staged" => {
+            args.push("--cached");
+            let (head, unborn) = resolve_head_or_empty(cwd, root).await?;
+            from = head;
+            root_commit = unborn;
+        }
+        "combined" => {
+            let (head, unborn) = resolve_head_or_empty(cwd, root).await?;
+            let base_tree = match head {
+                Some(id) => id,
+                None => run(cwd, root, &["hash-object", "-t", "tree", "--stdin"], 1024)
+                    .await?
+                    .trim_end()
+                    .to_owned(),
+            };
+            root_commit = unborn;
+            from = Some(base_tree.clone());
+            rev_from = Some(base_tree);
+        }
         "branch" => {
             let base = resolve(cwd, root, req.base.as_deref().unwrap_or("main")).await?;
             let head = resolve(cwd, root, "HEAD").await?;
@@ -93,8 +138,10 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
                 .to_owned();
             resolved_base = Some(base);
             merge_base = Some(common.clone());
-            from = Some(common);
-            to = Some(head);
+            from = Some(common.clone());
+            to = Some(head.clone());
+            rev_from = Some(common);
+            rev_to = Some(head);
         }
         "commit" => {
             let commit = resolve(cwd, root, req.commit.as_deref().unwrap_or("HEAD")).await?;
@@ -108,11 +155,13 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
             .await?;
             from = parents.split_whitespace().nth(1).map(str::to_owned);
             root_commit = from.is_none();
-            to = Some(commit);
+            to = Some(commit.clone());
+            rev_from = from.clone();
+            rev_to = Some(commit);
         }
         _ => return Err("Unknown diff mode".into()),
     }
-    if root_commit {
+    if root_commit && mode == "commit" {
         args = vec![
             "diff-tree",
             "--root",
@@ -125,10 +174,10 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
             "--ignore-submodules=all",
         ];
     }
-    if let Some(value) = &from {
+    if let Some(value) = &rev_from {
         args.push(value);
     }
-    if let Some(value) = &to {
+    if let Some(value) = &rev_to {
         args.push(value);
     }
     let mut list_args = args.clone();
@@ -153,6 +202,22 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
             Err(message) => patch_unavailable = Some(message),
         }
     }
+    let unstaged = auxiliary(
+        cwd,
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--name-only",
+            "-z",
+            "--",
+        ],
+    )
+    .await;
     let staged = auxiliary(
         cwd,
         root,
@@ -163,6 +228,7 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--ignore-submodules=all",
             "--name-only",
             "-z",
             "--",
@@ -187,12 +253,18 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
         LIST_LIMIT,
     )
     .await;
+    let handling = match mode {
+        "unstaged" => "Unstaged compares the index to the worktree. Staged and untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded.",
+        "staged" => "Staged compares HEAD (or the empty tree before the first commit) to the index. Unstaged and untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded.",
+        "combined" => "Combined compares HEAD (or the empty tree before the first commit) to the worktree, including both staged and unstaged changes. Untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded.",
+        _ => "Branch and commit views compare committed trees. Staged, unstaged and untracked files are excluded. Renames appear as deletion/addition. Submodule contents are excluded.",
+    };
     Ok(
         json!({"mode":mode,"base":req.base,"from":from,"to":to,"mergeBase":merge_base,"resolvedBase":resolved_base,
         "rootCommit":root_commit,"files":files,"file":req.file,"patch":patch,"patchUnavailable":patch_unavailable,
-        "patchLimitBytes":PATCH_LIMIT,"staged":staged,"untracked":untracked,
+        "patchLimitBytes":PATCH_LIMIT,"unstaged":unstaged,"staged":staged,"untracked":untracked,
         "bases":refs.unwrap_or_default().lines().take(500).collect::<Vec<_>>(),
-        "handling":"Unstaged compares the index to the worktree. Staged and untracked files are listed separately and excluded. Branch and commit views compare committed trees. Renames appear as deletion/addition. Submodule contents are excluded."}),
+        "handling":handling}),
     )
 }
 
