@@ -1,7 +1,54 @@
 //! Provider launch configuration, executable discovery, and diagnostic sanitization.
 use agent_client_protocol::AcpAgentConfig;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+/// The files a program name may refer to. On Windows a name without an
+/// extension (`claude`) also matches `claude.exe`, `claude.cmd`, and the rest of
+/// `PATHEXT`, the way `cmd.exe` resolves it.
+fn executable_candidates(program: &Path) -> Vec<PathBuf> {
+    let pathext = cfg!(windows).then(|| {
+        std::env::var("PATHEXT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
+    });
+    candidates_with_extensions(program, pathext.as_deref())
+}
+
+/// `pathext` is `None` off Windows, where names are used exactly as given.
+fn candidates_with_extensions(program: &Path, pathext: Option<&str>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(pathext) = pathext.filter(|_| program.extension().is_none()) {
+        for ext in pathext.split(';').map(str::trim).filter(|e| e.len() > 1) {
+            let mut name = program.as_os_str().to_os_string();
+            name.push(ext.to_ascii_lowercase());
+            candidates.push(name.into());
+        }
+    }
+    // Last on Windows: an extensionless file beside `claude.cmd` is usually the
+    // POSIX shell script npm also installs, which Windows cannot spawn.
+    candidates.push(program.to_path_buf());
+    candidates
+}
+
+/// Resolves `program` like a shell would: a path with directories is checked as
+/// given, a bare name is searched for in each `path` directory. Both honor the
+/// Windows executable extensions.
+pub fn find_executable(program: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        return executable_candidates(program)
+            .into_iter()
+            .find(|candidate| candidate.is_file());
+    }
+    let path = path?;
+    std::env::split_paths(path).find_map(|dir| {
+        executable_candidates(&dir.join(program))
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+    })
+}
 
 /// Adapter identity stays distinct in sessions; each Rust adapter shares its CLI/account.
 pub fn cli_provider(provider: &str) -> &str {
@@ -64,21 +111,13 @@ pub fn opencode_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("AGENTWORKS_OPENCODE_PATH") {
         return Some(PathBuf::from(path)).filter(|p| p.is_file());
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|p| p.join("opencode"))
-            .find(|p| p.is_file())
-    })
+    find_executable(Path::new("opencode"), std::env::var_os("PATH").as_deref())
 }
 pub fn antigravity_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("AGENTWORKS_ANTIGRAVITY_PATH") {
         return Some(PathBuf::from(path)).filter(|p| p.is_file());
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|p| p.join("agy"))
-            .find(|p| p.is_file())
-    })
+    find_executable(Path::new("agy"), std::env::var_os("PATH").as_deref())
 }
 pub fn installed(provider: &str) -> bool {
     if matches!(cli_provider(provider), "codex" | "claude") {
@@ -91,10 +130,11 @@ pub fn installed(provider: &str) -> bool {
             ("CODEX_PATH", "codex")
         };
         let executable = std::env::var_os(var).unwrap_or_else(|| name.into());
-        return std::path::Path::new(&executable).is_file()
-            || std::env::var_os("PATH").is_some_and(|paths| {
-                std::env::split_paths(&paths).any(|p| p.join(&executable).is_file())
-            });
+        let executable = Path::new(&executable);
+        return executable_candidates(executable)
+            .iter()
+            .any(|c| c.is_file())
+            || find_executable(executable, std::env::var_os("PATH").as_deref()).is_some();
     }
     match provider {
         "demo" => true,
@@ -317,6 +357,41 @@ pub fn safe_error(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_names_try_pathext_before_the_bare_script() {
+        assert_eq!(
+            candidates_with_extensions(Path::new("bin/claude"), Some(".EXE;.CMD;")),
+            [
+                PathBuf::from("bin/claude.exe"),
+                PathBuf::from("bin/claude.cmd"),
+                PathBuf::from("bin/claude"),
+            ]
+        );
+        assert_eq!(
+            candidates_with_extensions(Path::new("codex.exe"), Some(".EXE;.CMD")),
+            [PathBuf::from("codex.exe")]
+        );
+        assert_eq!(
+            candidates_with_extensions(Path::new("codex"), None),
+            [PathBuf::from("codex")]
+        );
+    }
+    #[test]
+    fn find_executable_searches_path_and_explicit_paths() {
+        let dir = std::env::temp_dir().join(format!("aw-find-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("aw-test-harness");
+        std::fs::write(&file, "").unwrap();
+        let path = std::env::join_paths([PathBuf::from("/nonexistent"), dir.clone()]).unwrap();
+        assert_eq!(
+            find_executable(Path::new("aw-test-harness"), Some(&path)),
+            Some(file.clone())
+        );
+        assert_eq!(find_executable(&file, None), Some(file.clone()));
+        assert_eq!(find_executable(Path::new("aw-test-harness"), None), None);
+        assert_eq!(find_executable(Path::new("aw-missing"), Some(&path)), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn antigravity_uses_native_acp_and_cached_sign_in() {
         for api_key_mode in [false, true] {

@@ -65,7 +65,7 @@ import {setupTasks} from './tasks.js';
 import {setupAttachments} from './attachments.js';
 import {setupModelProviders} from './model-providers.js';
 import {setupModelCatalog} from './model-catalog.js';
-import {setupDirectoryPicker,setupProjectDirectory,directoryRow} from './directory-picker.js';
+import {setupDirectoryPicker,setupProjectDirectory,directoryRow,TRASH_ICON} from './directory-picker.js';
 import {setupAdditionalDirectories} from './additional-directories.js';
 import {setupCreateSections} from './create-sections.js';
 import {setupCreatePlace} from './create-place.js';
@@ -1548,7 +1548,8 @@ function openHostSettings(host,category='general'){
   $('remove-host').disabled=count>0;
   $('host-remove-note').textContent=count?`Delete this host’s ${count} session${count===1?'':'s'} before removing it.`:host.managed?'Stops the worker and deletes this server’s SSH key for the host. The worker installation and its public key entry stay on the host.':'Stops the worker. Nothing on the host is deleted.';
   $('host-roots').replaceChildren();for(const root of host.roots||[])addHostRoot(root);if(!host.roots?.length)addHostRoot();
-  renderHostTools(host);renderHostConnection(host);
+  $('host-environment').replaceChildren();for(const [name,value] of Object.entries(host.environment||{}))addHostVariable(name,value);
+  $('host-tools').replaceChildren();renderHostTools(host);renderHostConnection(host);
   $('host-settings-error').textContent='';
   selectHostSettings(category);$('host-settings-dialog').showModal();
   (category==='directories'?$('host-roots').querySelector('input'):category==='general'?$('host-edit-name'):null)?.focus();
@@ -1561,20 +1562,49 @@ function addHostRoot(value=''){
   $('host-roots').append(row);return row.querySelector('input');
 }
 $('add-host-root').onclick=()=>addHostRoot().focus();
+// Tool paths are typed here and kept across re-renders after Reconnect.
+const HOST_TOOLS=['claude','codex','opencode','antigravity'];
 function renderHostTools(host){
-  const tools=$('host-tools');tools.replaceChildren();
+  const tools=$('host-tools'),typed=Object.fromEntries([...tools.querySelectorAll('input[data-tool]')].map(input=>[input.dataset.tool,input.value]));
+  tools.replaceChildren();
   tools.append(el('p','field-note',`Tools and sign-ins belong to ${host.destination}. Sign in over SSH as that user, then retry the session.`));
-  for(const provider of ['codex','claude','opencode']){
+  for(const provider of HOST_TOOLS){
     const path=host.worker?.tools?.[provider],item=el('div','host-tool');
     item.append(el('h3','',labels[provider]));
     if(path){
       item.append(el('code','',path));
-      const command=provider==='codex'?' login':' auth login',sign=el('div','field-note','Sign in on the host: ');
-      sign.append(el('code','',`'${path.replaceAll("'", "'\\''")}'${command}`));item.append(sign);
+      if(provider!=='antigravity'){
+        const command=provider==='codex'?' login':' auth login',sign=el('div','field-note','Sign in on the host: ');
+        sign.append(el('code','',`'${path.replaceAll("'", "'\\''")}'${command}`));item.append(sign);
+      }
     }else item.append(el('div','field-note',host.worker?.tools?'Not found by the worker.':host.worker?'Update this worker to discover CLI paths.':'Connect this host to discover CLI paths.'));
+    const input=el('input');input.dataset.tool=provider;input.value=typed[provider]??host.tools?.[provider]??'';
+    input.placeholder='Search PATH';input.autocomplete='off';input.spellcheck=false;input.maxLength=4096;input.setAttribute('aria-label',`${labels[provider]} path on the host`);
+    const field=el('label','host-tool-path','Path on the host');field.append(input);item.append(field);
     tools.append(item);
   }
 }
+function addHostVariable(name='',value=''){
+  const row=el('div','root-item host-variable'),key=el('input'),val=el('input'),remove=el('button','settings-action danger');
+  key.value=name;key.placeholder='NAME';key.setAttribute('aria-label','Variable name');key.autocomplete='off';key.spellcheck=false;key.maxLength=128;
+  val.value=value;val.placeholder='Value';val.setAttribute('aria-label','Variable value');val.autocomplete='off';val.spellcheck=false;val.maxLength=4096;
+  remove.type='button';remove.innerHTML=TRASH_ICON;remove.setAttribute('aria-label','Remove variable');remove.title='Remove variable';remove.onclick=()=>row.remove();
+  row.append(key,val,remove);$('host-environment').append(row);return key;
+}
+$('add-host-variable').onclick=()=>addHostVariable().focus();
+function hostEnvironmentEdit(){
+  const tools={},environment={};
+  for(const input of $('host-tools').querySelectorAll('input[data-tool]'))if(input.value.trim())tools[input.dataset.tool]=input.value.trim();
+  for(const row of $('host-environment').querySelectorAll('.host-variable')){
+    const [key,val]=row.querySelectorAll('input'),name=key.value.trim();
+    if(!name&&!val.value)continue;
+    if(!name)throw new Error('Name every environment variable, or remove the empty one.');
+    if(name in environment)throw new Error(`${name} is set twice.`);
+    environment[name]=val.value;
+  }
+  return {tools,environment};
+}
+const sameMap=(a={},b={})=>{const ka=Object.keys(a),kb=Object.keys(b);return ka.length===kb.length&&ka.every(k=>b[k]===a[k]);};
 function renderHostConnection(host){
   const box=$('host-connection');box.replaceChildren();
   const w=host.worker,facts=el('dl','host-facts');
@@ -1609,6 +1639,10 @@ $('host-settings-form').onsubmit=async event=>{
   event.preventDefault();$('host-settings-error').textContent='';$('save-host-settings').disabled=true;
   const host=editingHostView,edit={name:$('host-edit-name').value.trim(),destination:$('host-edit-destination').value.trim(),...(host.managed?{}:{command:$('host-edit-command').value.trim()})};
   const relink=edit.destination!==host.destination||(!host.managed&&edit.command!==(host.command||''));
+  let environment;
+  try{environment=hostEnvironmentEdit();}catch(error){selectHostSettings('tools');$('host-settings-error').textContent=error.message;$('save-host-settings').disabled=false;return;}
+  const changedEnvironment=!sameMap(environment.tools,host.tools)||!sameMap(environment.environment,host.environment);
+  if(changedEnvironment&&!relink&&!confirm(`Reconnect ${host.name} to apply the new tool paths and environment? Running turns on this host are interrupted; resume them afterwards.`)){$('save-host-settings').disabled=false;return;}
   if(relink&&!confirm(`Reconnect ${host.name} with the new connection settings? Running turns on this host are interrupted; resume them afterwards.`)){$('save-host-settings').disabled=false;return;}
   let step='general';
   try{
@@ -1616,6 +1650,8 @@ $('host-settings-form').onsubmit=async event=>{
     step='directories';
     const roots=[...$('host-roots').querySelectorAll('input')].map(input=>input.value.trim()).filter(Boolean);
     await api(`/api/hosts/${host.id}/roots`,{method:'PUT',body:JSON.stringify({roots})});
+    step='tools';
+    if(changedEnvironment)await api(`/api/hosts/${host.id}/environment`,{method:'PUT',body:JSON.stringify(environment)});
     $('host-settings-dialog').close();await refreshSessions();
   }catch(error){selectHostSettings(step);$('host-settings-error').textContent=error.message;await refreshSessions();}finally{$('save-host-settings').disabled=false;}
 };

@@ -18,6 +18,8 @@ pub fn view(hosts: &Hosts, host: &Host) -> Value {
         "destination": host.destination,
         "command": host.command,
         "roots": host.roots,
+        "tools": host.tools,
+        "environment": host.environment,
         "managed": host.identity_file.is_some(),
         "status": link.status,
         "detail": link.detail,
@@ -548,6 +550,39 @@ pub async fn set_roots(
         .unwrap()
         .set_host_roots(&id, req.roots)
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(view(&app.hosts, &host)))
+}
+#[derive(Deserialize)]
+pub struct HostEnvironment {
+    #[serde(default)]
+    tools: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    environment: std::collections::BTreeMap<String, String>,
+}
+/// Sets the host's harness paths and environment. The worker reads them when
+/// it connects, so a change reconnects, which interrupts running turns.
+pub async fn set_environment(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<HostEnvironment>,
+) -> ApiResult {
+    let (before, host) = {
+        let mut catalog = app.catalog.lock().unwrap();
+        let before = catalog
+            .data
+            .hosts
+            .iter()
+            .find(|h| h.id == id)
+            .map(|h| h.worker_environment())
+            .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Host not found"))?;
+        let host = catalog
+            .set_host_environment(&id, req.tools, req.environment)
+            .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+        (before, host)
+    };
+    if before != host.worker_environment() {
+        app.hosts.start(host.clone());
+    }
     Ok(Json(view(&app.hosts, &host)))
 }
 #[derive(Deserialize)]

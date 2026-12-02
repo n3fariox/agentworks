@@ -4,7 +4,7 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     path::PathBuf,
     process::Stdio,
@@ -45,6 +45,34 @@ pub struct Host {
     /// host's own; `~/` refers to the remote user's home.
     #[serde(default)]
     pub roots: Vec<String>,
+    /// Harness executables by tool (`claude`, `codex`, `opencode`,
+    /// `antigravity`), as paths on the host. Each sets the variable the harness
+    /// reads, so nobody has to know its name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, String>,
+    /// Extra environment for the worker's harnesses, applied over the host's
+    /// own and its mise environment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
+}
+/// The variable each configurable harness tool is located by.
+pub const TOOL_VARIABLES: [(&str, &str); 4] = [
+    ("claude", "CLAUDE_CODE_EXECUTABLE"),
+    ("codex", "CODEX_PATH"),
+    ("opencode", "AGENTWORKS_OPENCODE_PATH"),
+    ("antigravity", "AGENTWORKS_ANTIGRAVITY_PATH"),
+];
+impl Host {
+    /// What the worker applies: the configured variables, then the tool paths.
+    pub fn worker_environment(&self) -> BTreeMap<String, String> {
+        let mut environment = self.environment.clone();
+        for (tool, variable) in TOOL_VARIABLES {
+            if let Some(path) = self.tools.get(tool) {
+                environment.insert(variable.into(), path.clone());
+            }
+        }
+        environment
+    }
 }
 pub const DEFAULT_REMOTE_COMMAND: &str = "agentworks";
 pub const PROTOCOL: u64 = 3;
@@ -343,7 +371,7 @@ impl Hosts {
         };
         if ws
             .send(Message::text(
-                json!({"type":"welcome","protocol":PROTOCOL,"hostId":host.id,"log":crate::log::configured()}).to_string(),
+                json!({"type":"welcome","protocol":PROTOCOL,"hostId":host.id,"log":crate::log::configured(),"environment":host.worker_environment()}).to_string(),
             ))
             .await
             .is_err()
@@ -353,11 +381,21 @@ impl Hosts {
 
         // A replacement must own the host lock before any sessions may use it.
         // The previous worker retains that lock throughout process cleanup.
-        match tokio::time::timeout(HELLO_TIMEOUT, ws.next()).await {
-            Ok(Some(Ok(Message::Text(text))))
-                if serde_json::from_str::<Value>(&text)
-                    .is_ok_and(|v| v["type"] == "ready" && v["protocol"] == PROTOCOL) => {}
-            _ => return "The worker did not confirm exclusive host ownership.".into(),
+        let ready = match tokio::time::timeout(HELLO_TIMEOUT, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(&text)
+                .ok()
+                .filter(|v| v["type"] == "ready" && v["protocol"] == PROTOCOL),
+            _ => None,
+        };
+        let Some(ready) = ready else {
+            return "The worker did not confirm exclusive host ownership.".into();
+        };
+        // Harnesses found with the host's configured environment replace the
+        // ones the hello reported without it.
+        let mut worker = worker;
+        if ready["providers"].is_array() {
+            worker["providers"] = json!(known_providers(&ready));
+            worker["tools"] = ready["tools"].clone();
         }
 
         // One writer owns the socket; sessions and pings queue frames for it.
@@ -1108,6 +1146,17 @@ fn auth_hint(output: &str) -> &'static str {
     }
 }
 
+fn known_providers(message: &Value) -> Vec<&'static str> {
+    message
+        .get("providers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|p| PROVIDERS.iter().copied().find(|known| *known == p))
+        .collect()
+}
+
 /// Validates the worker's hello and keeps only the fields the UI shows.
 fn check_hello(hello: &Value) -> Result<Value, String> {
     if hello.get("type").and_then(Value::as_str) != Some("hello") {
@@ -1128,14 +1177,7 @@ fn check_hello(hello: &Value) -> Result<Value, String> {
             .take(max)
             .collect::<String>()
     };
-    let providers: Vec<&str> = hello
-        .get("providers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter_map(|p| PROVIDERS.iter().copied().find(|known| *known == p))
-        .collect();
+    let providers = known_providers(hello);
     Ok(json!({
         "version": text("version", 40),
         "build": text("build", 80),
@@ -1468,6 +1510,8 @@ mod tests {
             known_hosts_file: None,
             command: "~/bin/agentworks".into(),
             roots: Vec::new(),
+            tools: Default::default(),
+            environment: Default::default(),
         };
         let args = ssh_args(&host);
         let dash = args.iter().position(|a| a == "--").unwrap();

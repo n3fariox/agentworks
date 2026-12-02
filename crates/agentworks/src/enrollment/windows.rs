@@ -240,6 +240,8 @@ mod tests {
             known_hosts_file: None,
             command: String::new(),
             roots: Vec::new(),
+            tools: Default::default(),
+            environment: Default::default(),
         };
         let target = |host: &Host| {
             let cmd = copy(host, Path::new("/b.tgz"), "AppData\\Local\\x\\b.tgz");

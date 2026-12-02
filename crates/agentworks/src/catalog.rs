@@ -630,6 +630,8 @@ impl Catalog {
             known_hosts_file: None,
             command,
             roots: Vec::new(),
+            tools: Default::default(),
+            environment: Default::default(),
         })
     }
     /// Validates a host's editable fields; `id` is the host being edited, whose
@@ -740,6 +742,61 @@ impl Catalog {
         self.save(data).map_err(|_| "Could not save host")?;
         Ok(host)
     }
+    /// Sets the harness tool paths and extra environment a host's worker uses.
+    pub fn set_host_environment(
+        &mut self,
+        id: &str,
+        tools: BTreeMap<String, String>,
+        environment: BTreeMap<String, String>,
+    ) -> Result<Host, String> {
+        let value_ok = |v: &str| v.len() <= 4096 && !v.chars().any(char::is_control);
+        let mut cleaned_tools = BTreeMap::new();
+        for (tool, path) in tools {
+            if !agentworks_runtime::remote::TOOL_VARIABLES
+                .iter()
+                .any(|(known, _)| *known == tool)
+            {
+                return Err(format!("{tool} is not a harness tool"));
+            }
+            let path = path.trim();
+            if path.is_empty() {
+                continue;
+            }
+            if !value_ok(path) {
+                return Err(format!("Use a single-line path for {tool}"));
+            }
+            cleaned_tools.insert(tool, path.to_owned());
+        }
+        let mut cleaned = BTreeMap::new();
+        for (name, value) in environment {
+            let name = name.trim().to_owned();
+            check_host_variable(&name)?;
+            if !value_ok(&value) {
+                return Err(format!("Use a single-line value for {name}"));
+            }
+            if cleaned
+                .keys()
+                .any(|n: &String| n.eq_ignore_ascii_case(&name))
+            {
+                return Err(format!("{name} is set twice"));
+            }
+            cleaned.insert(name, value);
+        }
+        if cleaned.len() > 100 {
+            return Err("Use at most 100 environment variables per host".into());
+        }
+        let mut data = self.data.clone();
+        let host = data
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == id)
+            .ok_or("Host not found")?;
+        host.tools = cleaned_tools;
+        host.environment = cleaned;
+        let host = host.clone();
+        self.save(data).map_err(|_| "Could not save host")?;
+        Ok(host)
+    }
     /// Points a host at a newly installed worker release.
     pub fn set_host_command(&mut self, id: &str, command: &str) -> Result<Host, String> {
         let mut data = self.data.clone();
@@ -804,6 +861,35 @@ fn migrate_default_locations(data: &mut CatalogData) {
             }
         }
     }
+}
+
+/// Host variable names: an environment name the worker and harnesses do not own.
+/// `PATH` is refused because a value would replace, not extend, the host's.
+fn check_host_variable(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let valid = name.len() <= 128
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid {
+        return Err(format!(
+            "{name:?} is not an environment variable name: use letters, digits and _"
+        ));
+    }
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("AGENTWORKS_") || upper == "PATH" {
+        return Err(format!(
+            "{name} is managed by Agentworks; it cannot be set per host"
+        ));
+    }
+    if let Some((tool, _)) = agentworks_runtime::remote::TOOL_VARIABLES
+        .iter()
+        .find(|(_, variable)| *variable == upper)
+    {
+        return Err(format!("Set {name} with the {tool} path instead"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1349,6 +1435,51 @@ mod tests {
         let reopened = Catalog::open(path.clone()).unwrap();
         assert_eq!(reopened.data.hosts[1].name, "Rock 2");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn host_tool_paths_and_environment_are_validated_and_saved() {
+        let path = std::env::temp_dir().join(format!("agentworks-hosts-{}.json", Uuid::new_v4()));
+        let mut catalog = Catalog::open(path.clone()).unwrap();
+        let host = catalog.add_host("Win", "me@win", "").unwrap();
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let set = |catalog: &mut Catalog, tools: &[(&str, &str)], env: &[(&str, &str)]| {
+            catalog.set_host_environment(&host.id, map(tools), map(env))
+        };
+        assert!(set(&mut catalog, &[("vim", "/bin/vim")], &[]).is_err());
+        assert!(set(&mut catalog, &[("claude", "a\nb")], &[]).is_err());
+        for bad in [
+            "PATH",
+            "Path",
+            "AGENTWORKS_PORT",
+            "CODEX_PATH",
+            "1X",
+            "A-B",
+            "",
+        ] {
+            assert!(set(&mut catalog, &[], &[(bad, "v")]).is_err(), "{bad}");
+        }
+        assert!(set(&mut catalog, &[], &[("Foo", "a"), ("FOO", "b")]).is_err());
+        assert!(set(&mut catalog, &[], &[("X", "line\nbreak")]).is_err());
+        let saved = set(
+            &mut catalog,
+            &[("claude", r" C:\npm\claude.cmd "), ("codex", "  ")],
+            &[("HTTPS_PROXY", "http://proxy:3128"), ("lower_ok", "")],
+        )
+        .unwrap();
+        assert_eq!(saved.tools, map(&[("claude", r"C:\npm\claude.cmd")]));
+        let reopened = Catalog::open(path.clone()).unwrap();
+        let environment = reopened.data.hosts[0].worker_environment();
+        assert_eq!(environment["CLAUDE_CODE_EXECUTABLE"], r"C:\npm\claude.cmd");
+        assert_eq!(environment["HTTPS_PROXY"], "http://proxy:3128");
+        assert_eq!(environment["lower_ok"], "");
+        assert!(!environment.contains_key("CODEX_PATH"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

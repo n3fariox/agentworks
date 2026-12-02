@@ -1678,6 +1678,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/hosts/{id}",
             axum::routing::delete(hosts::remove).patch(hosts::update),
         )
+        .route(
+            "/api/hosts/{id}/environment",
+            axum::routing::put(hosts::set_environment),
+        )
         .route("/api/hosts/{id}/reconnect", post(hosts::reconnect))
         .route("/api/hosts/{id}/update-worker", post(enrollment::update))
         .route(

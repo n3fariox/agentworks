@@ -43,6 +43,8 @@ async function fixture(page,{build,r1={}}={}){
     if(path==='/api/sessions'&&method==='POST'){state.created=request.postDataJSON();return route.fulfill({status:409,body:'stop here'});}
     const host=path.match(/^\/api\/hosts\/([^/]+)$/);
     if(host&&method==='DELETE'){state.hosts=state.hosts.filter(h=>h.id!==host[1]);return json({ok:true});}
+    const environment=path.match(/^\/api\/hosts\/([^/]+)\/environment$/);
+    if(environment&&method==='PUT'){const h=state.hosts.find(h=>h.id===environment[1]);Object.assign(h,request.postDataJSON());return json(h);}
     if(host&&method==='PATCH'){const h=state.hosts.find(h=>h.id===host[1]);Object.assign(h,request.postDataJSON());return json(h);}
     return json({});
   });
@@ -209,6 +211,45 @@ test('host settings rename, repoint, browse for roots, flag outdated workers and
   await expect(dialog).toBeHidden();
   expect(s.requests.at(-1)).toEqual({path:'/api/hosts/r2',method:'DELETE',body:null});
   await expect(page.locator('[data-group="host:r2"]')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+for(const mobile of [false,true])test(`host tool paths and environment save and reconnect ${mobile?'mobile':'desktop'}`,async({page})=>{
+  if(mobile)await page.setViewportSize({width:390,height:844});
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  const s=await fixture(page,{r1:{tools:{codex:'C:/tools/codex.exe'},environment:{HTTPS_PROXY:'http://proxy:3128'}}});
+  const confirms=[];page.on('dialog',d=>{confirms.push(d.message());d.accept();});
+  if(mobile)await page.locator('#menu').click();
+  await page.locator('#view-hosts').click();
+  await page.locator('[data-group="host:r1"]').getByRole('button',{name:'Settings for build-box'}).click();
+  const dialog=page.locator('#host-settings-dialog');
+  await dialog.getByRole('tab',{name:'Harness tools'}).click();
+  // Each tool has its own path field; saved paths and variables are shown.
+  await expect(page.getByLabel('Codex path on the host')).toHaveValue('C:/tools/codex.exe');
+  await expect(page.getByLabel('Claude path on the host')).toHaveValue('');
+  await expect(page.getByLabel('Claude path on the host')).toHaveAttribute('placeholder','Search PATH');
+  await expect(page.locator('#host-environment .host-variable')).toHaveCount(1);
+  await expect(page.getByLabel('Variable name')).toHaveValue('HTTPS_PROXY');
+  // Saving without changes does not touch the environment or reconnect.
+  await page.locator('#save-host-settings').click();await expect(dialog).toBeHidden();
+  expect(s.requests.some(r=>r.path.endsWith('/environment'))).toBe(false);
+  expect(confirms).toEqual([]);
+  if(mobile&&!(await page.locator('[data-group="host:r1"]').isVisible()))await page.locator('#menu').click();
+  await page.locator('[data-group="host:r1"]').getByRole('button',{name:'Settings for build-box'}).click();
+  await dialog.getByRole('tab',{name:'Harness tools'}).click();
+  await page.getByLabel('Claude path on the host').fill(' C:/npm/claude.cmd ');
+  await page.getByLabel('Codex path on the host').fill('');
+  await page.locator('#add-host-variable').click();
+  await page.getByLabel('Variable name').last().fill('');await page.getByLabel('Variable value').last().fill('orphan');
+  expect(await dialog.evaluate(e=>e.scrollWidth<=e.clientWidth)).toBe(true);
+  // A value without a name is refused before anything is sent.
+  await page.locator('#save-host-settings').click();
+  await expect(page.locator('#host-settings-error')).toContainText('Name every environment variable');
+  await page.getByLabel('Variable name').last().fill('NODE_OPTIONS');
+  await page.locator('#save-host-settings').click();
+  await expect(dialog).toBeHidden();
+  expect(confirms.at(-1)).toContain('Reconnect build-box');
+  expect(s.requests.at(-1)).toEqual({path:'/api/hosts/r1/environment',method:'PUT',body:{tools:{claude:'C:/npm/claude.cmd'},environment:{HTTPS_PROXY:'http://proxy:3128',NODE_OPTIONS:'orphan'}}});
   expect(errors).toEqual([]);
 });
 

@@ -110,13 +110,22 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     if let Some(filter) = reply["log"].as_str() {
         crate::log::adopt(filter);
     }
+    let configured: HashMap<String, String> = reply["environment"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .collect();
+    let _ = HOST_ENVIRONMENT.set(configured);
+    let base = with_host_environment(base);
+    let providers = available_providers(&base);
     let _ownership = ownership_at(
         &home().join(".cache/agentworks/workers"),
         reply["hostId"].as_str().unwrap_or(""),
     )
     .await?;
     ws.send(Message::text(
-        json!({"type":"ready","protocol":PROTOCOL}).to_string(),
+        json!({"type":"ready","protocol":PROTOCOL,"providers":providers,"tools":discovered_tools(&base)}).to_string(),
     ))
     .await
     .map_err(|e| format!("Could not confirm host ownership: {e}"))?;
@@ -317,7 +326,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     Some("antigravityQuota") => {
                         let out = out.clone();
                         workspace_tasks.spawn(async move {
-                            let env = mise_env(&home()).await.into_iter().collect();
+                            let env = harness_env(&home()).await.into_iter().collect();
                             let result = crate::antigravity::quota(env).await;
                             let mut reply = json!({"type":"reply","request":request["request"]});
                             match result {
@@ -515,7 +524,7 @@ async fn run_process(
     // Environment discovery must not block link pings, other channels or kill.
     let step = Instant::now();
     let env = tokio::select! {
-        env = mise_env(&cwd) => env,
+        env = harness_env(&cwd) => env,
         _ = &mut stopped => return Ok(()),
     };
     tracing::info!(
@@ -540,12 +549,22 @@ async fn run_process(
     } else {
         config
     };
-    let program = resolve(config.command(), &env).ok_or_else(|| {
+    let mut env = env;
+    let wanted = harness_program(provider, &config, &env);
+    let program = resolve(&wanted, &env).ok_or_else(|| {
         format!(
             "{} was not found on this host's PATH (including mise).",
-            config.command().display()
+            wanted.display()
         )
     })?;
+    // The Claude and Codex bridges start the CLI themselves; hand them the file
+    // found here, since a plain spawn on Windows finds only `.exe`, not `.cmd`.
+    if let Some((variable, name)) = cli_variable(provider) {
+        let executable = configured_cli(variable, name, &env);
+        if let Some(found) = resolve(Path::new(&executable), &env) {
+            env.insert(variable.into(), found.to_string_lossy().into_owned());
+        }
+    }
     let mut command = Command::new(program);
     for name in config.removed_environment() {
         command.env_remove(name);
@@ -942,28 +961,52 @@ fn available_providers(env: &HashMap<String, String>) -> Vec<&'static str> {
         .filter(|provider| match crate::provider::cli_provider(provider) {
             "demo" => true,
             "goose" => cfg!(feature = "goose"),
-            "codex" => {
-                let executable = env
-                    .get("CODEX_PATH")
-                    .cloned()
-                    .or_else(|| std::env::var("CODEX_PATH").ok())
-                    .unwrap_or_else(|| "codex".into());
-                resolve(Path::new(&executable), env).is_some()
-            }
-            "claude" => {
-                let executable = env
-                    .get("CLAUDE_CODE_EXECUTABLE")
-                    .cloned()
-                    .or_else(|| std::env::var("CLAUDE_CODE_EXECUTABLE").ok())
-                    .unwrap_or_else(|| "claude".into());
-                resolve(Path::new(&executable), env).is_some()
-            }
             _ => {
-                let config = crate::provider::agent_config(provider, false, false);
-                resolve(config.command(), env).is_some()
+                let program = match cli_variable(provider) {
+                    Some((variable, name)) => configured_cli(variable, name, env).into(),
+                    None => harness_program(
+                        provider,
+                        &crate::provider::agent_config(provider, false, false),
+                        env,
+                    ),
+                };
+                resolve(&program, env).is_some()
             }
         })
         .collect()
+}
+
+/// The variable and default name of the CLI a Claude or Codex bridge starts.
+fn cli_variable(provider: &str) -> Option<(&'static str, &'static str)> {
+    match crate::provider::cli_provider(provider) {
+        "claude" => Some(("CLAUDE_CODE_EXECUTABLE", "claude")),
+        "codex" => Some(("CODEX_PATH", "codex")),
+        _ => None,
+    }
+}
+
+fn configured_cli(variable: &str, name: &str, env: &HashMap<String, String>) -> String {
+    env.get(variable)
+        .cloned()
+        .or_else(|| std::env::var(variable).ok())
+        .unwrap_or_else(|| name.into())
+}
+
+/// The program a provider's ACP agent runs. A host's configured OpenCode or
+/// Antigravity path wins over the one this process found for itself.
+fn harness_program(
+    provider: &str,
+    config: &agent_client_protocol::AcpAgentConfig,
+    env: &HashMap<String, String>,
+) -> PathBuf {
+    let variable = match provider {
+        "opencode" => "AGENTWORKS_OPENCODE_PATH",
+        "antigravity" => "AGENTWORKS_ANTIGRAVITY_PATH",
+        _ => return config.command().to_path_buf(),
+    };
+    env.get(variable)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.command().to_path_buf())
 }
 
 /// Session secrets from the spawn request. Names are validated by the server; this
@@ -982,6 +1025,22 @@ fn secret_environment(request: &Value) -> Vec<(String, String)> {
         })
         .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
         .collect()
+}
+
+/// Environment the host's settings on the server add for harnesses; set once
+/// from the server's welcome.
+static HOST_ENVIRONMENT: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+
+fn with_host_environment(mut env: HashMap<String, String>) -> HashMap<String, String> {
+    if let Some(configured) = HOST_ENVIRONMENT.get() {
+        env.extend(configured.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    env
+}
+
+/// The environment harnesses run with in `dir`: mise's, then the host's settings.
+async fn harness_env(dir: &Path) -> HashMap<String, String> {
+    with_host_environment(mise_env(dir).await)
 }
 
 /// `mise env` for a directory, falling back to the global configuration when
@@ -1028,17 +1087,11 @@ fn find_mise() -> Option<PathBuf> {
 
 /// Finds a bare program name on the PATH that the process will actually get.
 fn resolve(program: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
-    if program.components().count() > 1 {
-        return program.is_file().then(|| program.to_path_buf());
-    }
     let path = env
         .get("PATH")
-        .cloned()
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    crate::provider::find_executable(program, path.as_deref())
 }
 
 fn check_dir(path: &str) -> Result<String, String> {
@@ -1099,6 +1152,28 @@ mod tests {
         assert!(providers.contains(&"codex-rust"));
         assert!(providers.contains(&"codex"));
         assert_eq!(providers.contains(&"goose"), cfg!(feature = "goose"));
+    }
+    #[test]
+    fn configured_opencode_path_is_found_and_spawned() {
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let env = HashMap::from([
+            ("PATH".into(), "/nonexistent".into()),
+            ("AGENTWORKS_OPENCODE_PATH".into(), exe.clone()),
+        ]);
+        assert!(available_providers(&env).contains(&"opencode"));
+        let config = crate::provider::agent_config("opencode", false, false);
+        assert_eq!(
+            harness_program("opencode", &config, &env),
+            PathBuf::from(&exe)
+        );
+        let without = HashMap::from([("PATH".into(), "/nonexistent".into())]);
+        assert_eq!(
+            harness_program("opencode", &config, &without),
+            config.command()
+        );
     }
     #[test]
     fn native_claude_serves_both_claude_ids() {
