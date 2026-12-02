@@ -5,7 +5,7 @@ import {hostEnrollment} from './host-enrollment.js';
 import {appUrl, socketUrl, localState as localStorage, sessionState as sessionStorage} from './hosting.js';
 import {setupInboxDelivery} from './inbox-delivery.js';
 import {setupDiff} from './diff.js';
-import {setupWorktreeControls,setupPolicyEditor,setupGitSettings} from './worktree-controls.js';
+import {setupWorktreeControls,setupPolicyEditor,setupGitSettings,setupRepoConfig} from './worktree-controls.js';
 import {setupGithub} from './github.js';
 import {setupGitContext} from './git-context.js';
 import {setupWorktreeOwnership} from './worktree-ownership.js';
@@ -1883,8 +1883,8 @@ function setupSettingsTabs(dialog){
   return select;
 }
 const selectSettingsCategory=setupSettingsTabs($('settings-dialog'));
-const gitSettings=setupGitSettings({$,api,picker:directoryPicker,getHosts:()=>hosts,getLocations:()=>locations,getActive:()=>active});
-$('project-git-settings').onclick=async()=>{const cwd=$('project-directory').value.trim(),host=$('project-directory-host').value||'local';await openSettings();selectSettingsCategory('git');await gitSettings.repository(cwd,host);};
+const gitSettings=setupGitSettings({$});
+const repoConfig=setupRepoConfig({$,api});
 $('add-root').onclick=()=>addRoot().focus();
 let routingModelProfiles=[];
 // Model pickers in settings that re-render from the model cache.
@@ -2206,7 +2206,7 @@ setupCommunication({api,getActive:()=>active,getSessions:()=>sessions,selectSess
 setupInboxDelivery({api,getActive:()=>active,toast,uuid});
 
 const github=setupGithub({api,getActive:()=>active});
-setupGitContext({api,getActive:()=>active});
+setupGitContext({api,getActive:()=>active,getHosts:()=>hosts,openRepoConfig:options=>repoConfig.open(options)});
 const worktreeOwnership=setupWorktreeOwnership({api,toast});
 setupControllers({api,toast,getProject:()=>editingProject});
 

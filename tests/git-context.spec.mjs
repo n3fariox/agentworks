@@ -107,10 +107,12 @@ for(const mobile of [false,true])test(`Workspace dialog ${mobile?'mobile':'deskt
   if(mobile)await page.locator('#session-more').click();
   await page.locator('#session-workspace').click();await expect(page.locator('#workspace-info-status')).toHaveText('Not a Git worktree');
   await expect(page.locator('#workspace-info-fields')).toContainText('<img src=x onerror=alert(1)>');expect(await page.locator('#workspace-info-fields img').count()).toBe(0);
+  await expect(page.locator('#workspace-info-actions')).toBeHidden();
   await page.locator('#dismiss-workspace-info').click();
   await page.route('**/api/sessions/*/workspace',route=>route.fulfill({status:503,body:'Git unavailable'}));
   if(mobile)await page.locator('#session-more').click();
   await page.locator('#session-workspace').click();await expect(page.locator('#workspace-info-status')).toHaveText('Workspace context unavailable');
+  await expect(page.locator('#workspace-info-actions')).toBeHidden();
   await page.locator('#dismiss-workspace-info').click();expect(errors).toEqual([]);
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);await remove(s);
 });

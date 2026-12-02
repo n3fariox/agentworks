@@ -23,61 +23,58 @@ test.afterAll(async()=>{if(server&&server.exitCode===null){const exited=once(ser
 
 for(const mobile of [false,true])test(`Git defaults and explicit repository save ${mobile?'mobile':'desktop'}`,async({page})=>{
   const initial=await api('/api/settings');await api('/api/settings','PUT',{...initial,git:{copy:'plain',share:[],runHooks:false}});
-  const errors=[];page.on('pageerror',error=>errors.push(error.message));
-  if(mobile)await page.setViewportSize({width:390,height:844});
-  await page.goto('/');await page.locator('#nav-settings').click();await page.locator('#settings-tab-git').click();
-  await expect(page.locator('#settings-panel-git')).toBeVisible();
-  await page.locator('#git-copy').selectOption('prefer-cow');await page.locator('#git-run-hooks').check();
-  await expect(page.locator('#git-local-submodules')).toBeChecked();await page.locator('#git-local-submodules').uncheck();
-  await page.locator('#git-repo-cwd').fill(dir+'/re');
-  await expect(page.locator('#git-repo-paths option')).toHaveAttribute('value',repo);
-  await page.locator('#git-repo-cwd').fill(dir+'/');await page.locator('#git-repo-browse').click();
-  await expect(page.locator('#directory-picker-dialog')).toBeVisible();
-  await page.locator('#directory-picker-list').getByRole('button',{name:'repo',exact:true}).click();
-  await page.locator('#directory-picker-select').click();
-  await expect(page.locator('#directory-picker-dialog')).toBeHidden();
-  await expect(page.locator('#git-repo-cwd')).toHaveValue(repo);
-  await expect(page.locator('#git-repo-editor')).toBeVisible();
-  const text=`version = 1\n[future]\nlabel = "${mobile?'mobile':'desktop'}"\n[git.worktrees]\ncopy = "require-cow"\nlocal_submodules = true\n`;
-  await page.locator('#git-repo-text').fill(text);await page.locator('#git-repo-save').click();await expect(page.locator('#git-repo-status')).toContainText('Saved');
-  expect(await readFile(join(repo,'.agentworks/config.toml'),'utf8')).toBe(text);
-  expect((await api('/api/settings')).git.runHooks).toBe(false,'Repository save must not also save global defaults');
-  await page.locator('#save-settings').click();await expect(page.locator('#settings-dialog')).toBeHidden();
-  expect((await api('/api/settings')).git).toMatchObject({copy:'prefer-cow',runHooks:true,localSubmodules:false});
-  await page.locator('#nav-settings').click();await page.locator('#settings-tab-git').click();await expect(page.locator('#git-copy')).toHaveValue('prefer-cow');
-  await page.locator('#git-repo-cwd').fill(repo);await page.locator('#git-repo-load').click();await expect(page.locator('#git-repo-editor')).toBeVisible();await expect(page.locator('#git-repo-text')).toHaveValue(text);await expect(page.locator('#git-repo-effective')).toContainText('require-cow');await expect(page.locator('#git-repo-effective')).toContainText('submodules from the main checkout');await expect(page.locator('#git-local-submodules')).not.toBeChecked();
-  const external=text+'\n# concurrent edit\n';await writeFile(join(repo,'.agentworks/config.toml'),external);
-  await page.locator('#git-repo-text').fill(text+'\n# stale edit\n');await page.locator('#git-repo-save').click();await expect(page.locator('#git-repo-status')).toContainText('changed');
-  expect(await readFile(join(repo,'.agentworks/config.toml'),'utf8')).toBe(external);
-  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(errors).toEqual([]);
-});
-
-test('repository completion follows the selected host and ignores a late previous-host listing',async({page})=>{
-  let releaseLocal,startedLocal;
-  const pendingLocal=new Promise(resolve=>{releaseLocal=resolve;}),started=new Promise(resolve=>{startedLocal=resolve;});
-  await page.route('**/api/catalog',async route=>{
-    const response=await route.fetch(),catalog=await response.json();
-    catalog.hosts.push({id:'completion-remote',name:'Completion remote',kind:'remote',status:'connected',roots:['/remote']});
-    await route.fulfill({response,json:catalog});
-  });
-  await page.route('**/api/directories?**',async route=>{
-    const url=new URL(route.request().url());
-    if(url.searchParams.get('hostId')==='completion-remote')return route.fulfill({json:{path:'/remote',root:'/remote',parent:null,entries:[{name:'repo',path:'/remote/repo'}]}});
-    if(url.searchParams.get('path')===dir+'/slow/'){
-      startedLocal();await pendingLocal;
-      return route.fulfill({json:{path:dir+'/slow',root:dir,parent:dir,entries:[{name:'stale',path:dir+'/slow/stale'}]}});
-    }
-    return route.continue();
-  });
+  await rm(join(repo,'.agentworks'),{recursive:true,force:true});
+  const s=await api('/api/sessions','POST',{provider:'demo',cwd:repo,title:'Git settings test'});
   try{
-    await page.goto('/');await page.locator('#nav-settings').click();await page.locator('#settings-tab-git').click();
-    await page.locator('#git-repo-cwd').fill(dir+'/slow/re');await started;
-    await page.locator('#git-repo-host').selectOption('completion-remote');
-    await expect(page.locator('#git-repo-cwd')).toHaveValue('');
-    await page.locator('#git-repo-cwd').fill('/remote/re');
-    await expect(page.locator('#git-repo-paths option')).toHaveAttribute('value','/remote/repo');
-    const late=page.waitForResponse(response=>new URL(response.url()).searchParams.get('path')===dir+'/slow/');
-    releaseLocal();await late;
-    await expect(page.locator('#git-repo-paths option')).toHaveAttribute('value','/remote/repo');
-  }finally{releaseLocal();}
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    if(mobile)await page.setViewportSize({width:390,height:844});
+    await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),s.id);
+    await page.goto('/');await expect(page.locator('#session-state')).toHaveText('Ready');
+    if(mobile)await page.locator('#session-more').click();
+    await page.locator('#session-workspace').click();
+    await expect(page.locator('#workspace-info-dialog')).toBeVisible();
+    await expect(page.locator('#workspace-info-fields')).toContainText('no .agentworks/config.toml');
+    await expect(page.locator('#workspace-info-actions')).toBeVisible();
+    await page.locator('#workspace-repo-config').click();
+    await expect(page.locator('#workspace-info-dialog')).toBeHidden();
+    await expect(page.locator('#repo-config-dialog')).toBeVisible();
+    await expect(page.locator('#repo-config-editor')).toBeVisible();
+    await expect(page.locator('#repo-config-status')).toContainText('No .agentworks/config.toml exists yet');
+    const text=`version = 1\n[future]\nlabel = "${mobile?'mobile':'desktop'}"\n[git.worktrees]\ncopy = "require-cow"\nlocal_submodules = true\n`;
+    await page.locator('#repo-config-text').fill(text);await page.locator('#save-repo-config').click();
+    await expect(page.locator('#repo-config-status')).toContainText('Saved');
+    await expect(page.locator('#repo-config-effective')).toContainText('require-cow');
+    await expect(page.locator('#repo-config-effective')).toContainText('From main checkout');
+    expect(await readFile(join(repo,'.agentworks/config.toml'),'utf8')).toBe(text);
+    expect((await api('/api/settings')).git.runHooks).toBe(false,'Repository save must not also save global defaults');
+    const external=text+'\n# concurrent edit\n';await writeFile(join(repo,'.agentworks/config.toml'),external);
+    await page.locator('#repo-config-text').fill(text+'\n# stale edit\n');await page.locator('#save-repo-config').click();
+    await expect(page.locator('#repo-config-error')).toContainText('changed');
+    expect(await readFile(join(repo,'.agentworks/config.toml'),'utf8')).toBe(external);
+    await page.locator('#cancel-repo-config').click();await expect(page.locator('#repo-config-dialog')).toBeHidden();
+
+    if(mobile)await page.locator('#session-home').click();
+    await page.locator('#nav-settings').click();await page.locator('#settings-tab-git').click();
+    await expect(page.locator('#settings-panel-git')).toBeVisible();
+    await expect(page.locator('#git-repo-cwd')).toHaveCount(0);
+    await page.locator('#git-copy').selectOption('prefer-cow');await page.locator('#git-run-hooks').check();
+    await expect(page.locator('#git-local-submodules')).toBeChecked();await page.locator('#git-local-submodules').uncheck();
+    await page.locator('#save-settings').click();await expect(page.locator('#settings-dialog')).toBeHidden();
+    expect((await api('/api/settings')).git).toMatchObject({copy:'prefer-cow',runHooks:true,localSubmodules:false});
+
+    await page.locator('#nav-settings').click();await page.locator('#settings-tab-git').click();
+    await expect(page.locator('#git-copy')).toHaveValue('prefer-cow');
+    await expect(page.locator('#git-local-submodules')).not.toBeChecked();
+    await page.locator('#dismiss-settings').click();
+
+    if(mobile){await page.locator('#sessions .session-item').first().click();await page.locator('#session-more').click();}
+    await page.locator('#session-workspace').click();
+    await expect(page.locator('#workspace-info-fields')).toContainText('.agentworks/config.toml (require-cow');
+    await page.locator('#workspace-repo-config').click();
+    await expect(page.locator('#repo-config-text')).toHaveValue(external);
+    await expect(page.locator('#repo-config-effective')).toContainText('require-cow');
+    await expect(page.locator('#repo-config-effective')).toContainText('From main checkout');
+    await page.locator('#dismiss-repo-config').click();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(errors).toEqual([]);
+  }finally{await api(`/api/sessions/${s.id}`,'DELETE');}
 });

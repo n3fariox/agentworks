@@ -160,3 +160,36 @@ body.menu-open main>header,body:is([data-workspace-view=sessions],[data-workspac
 @media(min-width:651px){body:not([data-workspace-view=files]):not([data-workspace-view=host-terminal]) main>header{display:none}}
 .session-location{width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#777f8c}
 #session-location-title{font-weight:550;color:var(--text)}
+#git-share{width:100%;box-sizing:border-box;background:#111417;border-radius:7px;padding:10px 12px;color:var(--text);resize:vertical}
+.workspace-info-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:18px;padding-top:16px;border-top:1px solid var(--border);flex-wrap:wrap}
+.workspace-info-actions .field-note{margin:0;flex:1 1 220px}
+.repo-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:5px;font-size:10px;font-weight:500;border:1px solid #3c404a;background:#1f2228;color:#aeb5c2}
+.repo-badge.custom{background:#292338;border-color:#544675;color:#d6c8ff}
+.repo-badge.host{background:#1a242b;border-color:#324a59;color:#9dc8e4}
+#repo-config-dialog{width:min(760px,calc(100vw - 24px));max-height:90dvh;padding:0;overflow:hidden}
+#repo-config-form{display:flex;flex-direction:column;max-height:90dvh;min-height:0}
+.repo-modal-header{padding:22px 26px 16px;border-bottom:1px solid var(--border);flex:none}
+.repo-modal-header h2{margin:0;font-size:22px}
+.repo-modal-meta{margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.repo-modal-path{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:#c9bfe8;overflow-wrap:anywhere}
+.repo-modal-body{padding:20px 26px;display:grid;gap:14px;overflow-y:auto;min-height:0;overscroll-behavior:contain}
+.repo-modal-body .field-note{margin:0}
+.repo-effective-card{border:1px solid #343842;border-radius:9px;background:#14161a;padding:12px 14px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 18px}
+.repo-effective-item small{display:block;font-size:11px;color:var(--muted);margin-bottom:3px}
+.repo-effective-item strong{font-size:12px;font-weight:600;color:var(--text)}
+.repo-source-tag{margin-left:6px;font-size:10px;color:#b9adff;font-weight:500}
+.repo-source-tag.inherited{color:#8a909b}
+.repo-editor-textarea{width:100%;box-sizing:border-box;min-height:220px;padding:12px 14px;border-radius:8px;border:1px solid #3a3d45;background:#101215;color:var(--text);font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}
+#repo-config-editor label{margin:0 0 7px}
+#repo-config-editor .field-note{margin-top:8px}
+.repo-modal-footer{padding:16px 26px 20px;border-top:1px solid var(--border);background:#1a1c20;display:flex;align-items:center;justify-content:space-between;gap:12px;flex:none}
+@media(max-width:650px){
+  #repo-config-dialog{max-height:94dvh}
+  #repo-config-form{max-height:94dvh}
+  .repo-modal-header{padding:16px 18px 14px}
+  .repo-modal-body{padding:18px}
+  .repo-effective-card{grid-template-columns:minmax(0,1fr)}
+  .repo-editor-textarea{font-size:16px;min-height:180px}
+  .repo-modal-footer{padding:12px 18px}
+  .repo-modal-footer button,.workspace-info-actions button{min-height:44px}
+}

@@ -102,79 +102,106 @@ export function setupPolicyEditor({$,api}) {
   };
 }
 
-// The global form saves defaults; the repository editor has its own explicit save.
-export function setupGitSettings({$,api,picker,getHosts,getLocations,getActive}) {
-  let loaded=null,generation=0,completionGeneration=0,completionTimer;
-  const input=$('git-repo-cwd'),suggestions=$('git-repo-paths');
-  const invalidate=()=>{generation++;loaded=null;$('git-repo-editor').hidden=true;$('git-repo-status').textContent='';};
-  function clearSuggestions(){completionGeneration++;clearTimeout(completionTimer);suggestions.replaceChildren();}
-  function showSuggestions(paths){
-    suggestions.replaceChildren(...[...new Set(paths)].filter(Boolean).slice(0,100).map(path=>new Option(path,path)));
-  }
-  async function complete(){
-    const current=++completionGeneration,hostId=$('git-repo-host').value,value=input.value.trim();
-    const known=getLocations().filter(location=>(location.hostId||'local')===hostId).map(location=>location.path).filter(path=>path?.startsWith(value));
-    showSuggestions(known);
-    const slash=Math.max(value.lastIndexOf('/'),value.lastIndexOf('\\'));
-    const parent=slash>=0?value.slice(0,slash+1):'';
-    const query=new URLSearchParams({...(hostId!=='local'?{hostId}:{}),...(parent?{path:parent}:{}),...(value.slice(slash+1).startsWith('.')?{hidden:'true'}:{})});
-    try{
-      const listing=await api(`/api/directories?${query}`);
-      if(current!==completionGeneration)return;
-      showSuggestions([...known,...listing.entries.map(entry=>entry.path)]);
-    }catch{
-      if(current!==completionGeneration)return;
-      // A partially typed parent may not exist yet or may be above an allowed root.
-      try{
-        const listing=await api(`/api/directories?${new URLSearchParams(hostId!=='local'?{hostId}:{})}`);
-        if(current===completionGeneration)showSuggestions([...known,...listing.entries.map(entry=>entry.path)]);
-      }catch{/* Browsing/loading still provides actionable host/path errors. */}
-    }
-  }
-  function scheduleCompletion(){clearSuggestions();completionTimer=setTimeout(complete,150);}
-  input.addEventListener('input',()=>{invalidate();scheduleCompletion();});
-  input.addEventListener('focus',()=>{clearSuggestions();complete();});
-  $('git-repo-host').addEventListener('change',()=>{input.value='';invalidate();clearSuggestions();complete();});
-  $('git-repo-browse').onclick=async()=>{
-    const current=generation,hostId=$('git-repo-host').value,host=getHosts().find(host=>host.id===hostId);
-    const path=await picker.pick({hostId,hostName:host?.name||'Local',start:input.value.trim()});
-    if(!path||current!==generation)return;
-    input.value=path;invalidate();clearSuggestions();await load();
-  };
-  async function load(){
-    const current=++generation;loaded=null;$('git-repo-editor').hidden=true;$('git-repo-status').textContent='Loading repository configuration…';
-    const hostId=$('git-repo-host').value,cwd=$('git-repo-cwd').value.trim();
-    try{
-      const result=await api('/api/git/config',{method:'POST',body:JSON.stringify({hostId,cwd})});
-      if(current!==generation)return;
-      loaded={...result,hostId,cwd};$('git-repo-text').value=result.text||'version = 1\n\n[git.worktrees]\ncopy = "prefer-cow"\n';
-      $('git-repo-editor').hidden=false;
-      $('git-repo-effective').textContent=`Saved effective settings: ${result.effective.copy}; shared directories: ${result.effective.share.join(', ')||'none'}; submodules ${result.effective.localSubmodules===false?'cloned from remotes':'from the main checkout'}; hooks ${result.effective.runHooks?'enabled':'disabled'}.`;
-      $('git-repo-status').textContent=result.path;
-    }catch(error){if(current===generation)$('git-repo-status').textContent=error.message;}
-  }
-  $('git-repo-load').onclick=load;
-  $('git-repo-save').onclick=async()=>{
-    if(!loaded)return;
-    const selected=loaded,current=generation,text=$('git-repo-text').value;
-    $('git-repo-save').disabled=true;$('git-repo-status').textContent='Saving repository configuration…';
-    try{
-      const result=await api('/api/git/config',{method:'POST',body:JSON.stringify({hostId:selected.hostId,cwd:selected.cwd,text,fingerprint:selected.fingerprint})});
-      if(current!==generation)return;
-      loaded={...result,hostId:selected.hostId,cwd:selected.cwd};
-      $('git-repo-status').textContent=`Saved ${result.path}. Applies to newly created session worktrees.`;
-      $('git-repo-effective').textContent=`Saved effective settings: ${result.effective.copy}; shared directories: ${result.effective.share.join(', ')||'none'}; submodules ${result.effective.localSubmodules===false?'cloned from remotes':'from the main checkout'}; hooks ${result.effective.runHooks?'enabled':'disabled'}.`;
-    }catch(error){if(current===generation)$('git-repo-status').textContent=error.message;}
-    finally{$('git-repo-save').disabled=false;}
-  };
+// Global Git defaults in Settings; per-repository .agentworks/config.toml has its own modal.
+export function setupGitSettings({$}) {
   return {
     populate(settings){
-      $('git-copy').value=settings?.copy||'plain';$('git-share').value=(settings?.share||[]).join('\n');$('git-run-hooks').checked=!!settings?.runHooks;$('git-local-submodules').checked=settings?.localSubmodules!==false;
-      const active=getActive();$('git-repo-host').replaceChildren(new Option('Local','local'));
-      for(const host of getHosts().filter(h=>h.id!=='local'))$('git-repo-host').append(new Option(host.name,host.id));
-      $('git-repo-host').value=active?.hostId||'local';$('git-repo-cwd').value=active?.cwd||'';invalidate();clearSuggestions();complete();
+      $('git-copy').value=settings?.copy||'plain';
+      $('git-share').value=(settings?.share||[]).join('\n');
+      $('git-run-hooks').checked=!!settings?.runHooks;
+      $('git-local-submodules').checked=settings?.localSubmodules!==false;
     },
-    value(){return {copy:$('git-copy').value,share:$('git-share').value.split('\n').map(s=>s.trim()).filter(Boolean),runHooks:$('git-run-hooks').checked,localSubmodules:$('git-local-submodules').checked};},
-    repository(cwd,hostId='local'){$('git-repo-cwd').value=cwd;$('git-repo-host').value=hostId;invalidate();clearSuggestions();complete();if(cwd)return load();},
+    value(){
+      return {
+        copy:$('git-copy').value,
+        share:$('git-share').value.split('\n').map(s=>s.trim()).filter(Boolean),
+        runHooks:$('git-run-hooks').checked,
+        localSubmodules:$('git-local-submodules').checked,
+      };
+    },
+  };
+}
+
+function repoBasename(path) {
+  return (path||'').split(/[\\/]/).filter(Boolean).pop()||'Repository';
+}
+
+function renderEffectiveItem(label, value, source, inherited) {
+  const item=document.createElement('div');item.className='repo-effective-item';
+  const small=document.createElement('small');small.textContent=label;
+  const strong=document.createElement('strong');strong.textContent=value+' ';
+  const tag=document.createElement('span');tag.className=inherited?'repo-source-tag inherited':'repo-source-tag';tag.textContent=source;
+  strong.append(tag);item.append(small,strong);
+  return item;
+}
+
+export function setupRepoConfig({$,api}) {
+  const dialog=$('repo-config-dialog');
+  let loaded=null,generation=0;
+  function renderEffective(result){
+    const eff=result.effective||{},wt=result.git?.worktrees||{},hooks=result.git?.hooks||{};
+    const enterCount=(hooks.enter||[]).length,exitCount=(hooks.exit||[]).length;
+    const hookCount=enterCount||exitCount?`${enterCount} enter, ${exitCount} exit`:'None configured';
+    const hookSource=enterCount||exitCount?(eff.runHooks?'this file (enabled globally)':'this file (disabled globally)'):'this file';
+    $('repo-config-effective').replaceChildren(
+      renderEffectiveItem('New worktree contents',eff.copy||'plain',wt.copy?'this file':'global default',!wt.copy),
+      renderEffectiveItem('Shared build directories',(eff.share||[]).join(', ')||'none',Array.isArray(wt.share)?'this file':'global default',!Array.isArray(wt.share)),
+      renderEffectiveItem('Local submodules',eff.localSubmodules===false?'Clone from remotes':'From main checkout',wt.local_submodules!=null?'this file':'global default',wt.local_submodules==null),
+      renderEffectiveItem('Worktree hooks',hookCount,hookSource,!(enterCount||exitCount)),
+    );
+  }
+  function close(){generation++;loaded=null;if(dialog.open)dialog.close();}
+  $('dismiss-repo-config').onclick=close;
+  $('cancel-repo-config').onclick=close;
+  dialog.addEventListener('close',()=>{generation++;loaded=null;});
+  $('repo-config-form').onsubmit=async event=>{
+    event.preventDefault();
+    if(!loaded)return;
+    const selected=loaded,current=generation,text=$('repo-config-text').value;
+    $('save-repo-config').disabled=true;$('repo-config-error').textContent='';$('repo-config-status').textContent='Saving repository configuration…';
+    try{
+      const result=await api('/api/git/config',{method:'POST',body:JSON.stringify({hostId:selected.hostId,cwd:selected.cwd,text,fingerprint:selected.fingerprint})});
+      if(current!==generation||!dialog.open)return;
+      loaded={...result,hostId:selected.hostId,cwd:selected.cwd};
+      renderEffective(result);
+      $('repo-config-path').textContent=result.path;
+      $('repo-config-status').textContent=`Saved ${result.path}. Applies to newly created session worktrees.`;
+    }catch(error){
+      if(current===generation&&dialog.open)$('repo-config-error').textContent=error.message;
+    }finally{
+      if(current===generation)$('save-repo-config').disabled=false;
+    }
+  };
+  return {
+    async open({cwd,hostId='local',hostName='Local',repoName=''}){
+      const current=++generation;loaded=null;
+      $('repo-config-host').textContent=hostName||'Local';
+      $('repo-config-name').textContent=repoName||repoBasename(cwd);
+      $('repo-config-path').textContent='Loading…';
+      $('repo-config-effective').replaceChildren();
+      $('repo-config-text').value='';
+      $('repo-config-editor').hidden=true;
+      $('repo-config-status').textContent='';
+      $('repo-config-error').textContent='';
+      $('save-repo-config').disabled=true;
+      if(!dialog.open)dialog.showModal();
+      try{
+        const result=await api('/api/git/config',{method:'POST',body:JSON.stringify({hostId,cwd})});
+        if(current!==generation||!dialog.open)return;
+        loaded={...result,hostId,cwd};
+        $('repo-config-name').textContent=repoName||repoBasename(result.repository);
+        $('repo-config-path').textContent=result.path;
+        $('repo-config-text').value=result.text||'version = 1\n\n[git.worktrees]\ncopy = "prefer-cow"\n';
+        $('repo-config-editor').hidden=false;
+        renderEffective(result);
+        $('repo-config-status').textContent=result.text?'':'No .agentworks/config.toml exists yet. Saving creates it in the main checkout.';
+        $('save-repo-config').disabled=false;
+      }catch(error){
+        if(current===generation&&dialog.open){
+          $('repo-config-path').textContent=cwd;
+          $('repo-config-error').textContent=error.message;
+        }
+      }
+    },
   };
 }

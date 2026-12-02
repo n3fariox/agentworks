@@ -4,7 +4,7 @@
 
 ## Settings and repository configuration
 
-**Settings → Git** controls how newly created session worktrees are populated:
+**Settings → Git** sets the global defaults for how newly created session worktrees are populated:
 
 - **Ordinary checkout** (default): use Git normally.
 - **Prefer copy-on-write**: share unchanged file blocks when the filesystem supports reflinks; otherwise use ordinary checkout.
@@ -12,7 +12,7 @@
 
 Shared build directories are an explicit list of relative ignored directories, one per line. They are copied only on the CoW path. **Initialize submodules from the main checkout** (default on) clones each top-level submodule of a new or restored worktree from the main checkout's copy in `.git/modules`, without network access or credentials. Object files are hard-linked, so this is fast and uses little extra disk. The clone's `origin` is then reset to the submodule's real URL. Anything the local copy lacks (a recorded commit it hasn't fetched, a submodule the main checkout never initialized, nested submodules) is fetched from the remote afterwards. Turn it off to clone every submodule from its remote. Until the next fetch, the clone's remote-tracking branches mirror the main checkout's local branches. **Enable repository worktree hooks** enables commands for newly created session-owned worktrees; it defaults off. Existing sessions retain their captured hook definitions and enablement.
 
-**Project settings → Git settings…** opens the same category with the project's directory and host. The repository editor can also load any allowed repository location. Type a path for folder suggestions from the selected host, or use **Browse…** to select a folder and load its configuration automatically. It reads and saves one `.agentworks/config.toml` in the repository's main checkout, including when opened from a linked worktree. Global **Save settings** saves defaults; **Save repository configuration** explicitly writes the file. Saving either does not implicitly save the other. The repository save rejects a stale fingerprint instead of overwriting a concurrently edited file.
+Per-repository overrides live in `.agentworks/config.toml` inside the repository's main checkout (shared across all worktrees and projects using that repository). Open **Workspace → Edit `.agentworks/config.toml`…** from any session in that repository to view effective settings (showing whether each value comes from global defaults or `.agentworks/config.toml`) and edit the file directly. Global **Save settings** saves only global defaults; **Save `.agentworks/config.toml`** explicitly writes the repository file, and rejects a stale fingerprint instead of overwriting a concurrently edited file.
 
 ```toml
 version = 1
