@@ -134,6 +134,47 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
         )
     }
 
+    fn register_schedule<'v>(
+        #[starlark(require = pos)] function: Value<'v>,
+        #[starlark(require = named)] at: &str,
+        #[starlark(require = named)] time_zone: &str,
+        #[starlark(require = named)] days: UnpackList<i32>,
+        #[starlark(require = named)] host: &str,
+        #[starlark(require = named)] account: &str,
+        #[starlark(require = named, default = "*")] repo: &str,
+        #[starlark(require = named, default = "default")] name: &str,
+        #[starlark(require = named, default = "skip")] missed: &str,
+        #[starlark(require = named, default = false)] refresh_github_if_stale: bool,
+        #[starlark(require = named)] settings: Value<'v>,
+        #[starlark(require = named)] instructions: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        anyhow::ensure!(
+            !name.is_empty()
+                && name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            "invalid trigger name"
+        );
+        anyhow::ensure!(
+            !days.items.is_empty() && days.items.iter().all(|d| (1..=7).contains(d)),
+            "days must select ISO weekdays 1..7"
+        );
+        anyhow::ensure!(
+            [host, account, repo, time_zone]
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 256),
+            "invalid schedule scope"
+        );
+        anyhow::ensure!(matches!(missed, "skip" | "runOnce"), "missed must be skip or runOnce");
+        let descriptor = serde_json::json!({"kind":"schedule","name":name,"host":host,"repo":repo,"account":account,
+            "schedule":{"at":at,"timeZone":time_zone,"days":days.items,"missed":missed},
+            "refreshGithubIfStale":refresh_github_if_stale,"settings":settings.to_json_value()?,"instructions":instructions})
+        .to_string();
+        register(eval, function, "schedule_trigger", None, &descriptor, "", None)
+    }
+
     fn register_github_trigger<'v>(
         #[starlark(require = pos)] function: Value<'v>,
         #[starlark(require = named)] host: &str,
@@ -391,7 +432,7 @@ impl Engine {
                 "progress" => Capability::Parser,
                 "tool_header" => Capability::ToolHeader,
                 "github" => Capability::Github,
-                "github_trigger" => Capability::Workflow,
+                "github_trigger" | "schedule_trigger" => Capability::Workflow,
                 _ if message_type.starts_with("chat.") => Capability::ChatFormatter,
                 _ => Capability::MessageFormatter,
             };
@@ -448,7 +489,7 @@ impl Engine {
                 text_pattern: regex.filter(|_| kind != "progress"),
                 message_type: (kind == "formatter").then(|| message_type.to_owned()),
                 github_events: events.clone(),
-                automation_trigger: if kind == "github_trigger" {
+                automation_trigger: if matches!(kind, "github_trigger" | "schedule_trigger") {
                     Some(
                         serde_json::from_str(label)
                             .map_err(|e| fail(DiagnosticKind::Install, format!("invalid trigger: {e}")))?,
@@ -464,13 +505,14 @@ impl Engine {
                     "tool_header" => "tool_header",
                     "github" => "github",
                     "github_trigger" => "github_trigger",
+                    "schedule_trigger" => "schedule_trigger",
                     _ => "formatter",
                 },
                 pattern: pattern.map(str::to_owned),
                 message_type: (kind == "formatter").then(|| message_type.to_owned()),
                 display_name: (kind == "progress").then(|| label.to_owned()),
                 events,
-                trigger: if kind == "github_trigger" {
+                trigger: if matches!(kind, "github_trigger" | "schedule_trigger") {
                     serde_json::from_str(label).ok()
                 } else {
                     None

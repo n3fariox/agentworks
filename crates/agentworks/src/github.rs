@@ -10,6 +10,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
+pub(crate) use browser::automation_pulls;
 pub use browser::{pulls, save_polling};
 pub(crate) use review_requests::review_requests;
 use serde::{Deserialize, Serialize};
@@ -1351,6 +1352,22 @@ mod tests {
 
 #[cfg(test)]
 impl Hub {
+    pub(crate) async fn with_cache_locked<T>(
+        &self,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let _guard = self.state.lock().await;
+        work.await
+    }
+    pub(crate) async fn seed_browser(&self, host: &str, account: &str, rows: Value) {
+        self.state.lock().await.browser.insert(
+            format!("{host}:{}", account.to_ascii_lowercase()),
+            (
+                Instant::now(),
+                json!({"rows":rows,"complete":true,"fetchedAt":now()}),
+            ),
+        );
+    }
     /// Holds every read for this account back, as a rate limit would.
     pub(crate) async fn seed_failure(&self, account: &str, message: &str) {
         self.state

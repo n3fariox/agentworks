@@ -53,6 +53,9 @@ pub(super) fn is_generated(form: &Form, source: &str) -> bool {
                 .is_ok_and(|s| s == source))
 }
 fn generate_from(form: &Form, template: &str) -> Result<String, String> {
+    if form.steps.iter().any(|s| matches!(s, Step::Message { .. })) {
+        return Err("Use send_message in the automation source for GitHub message effects".into());
+    }
     let (_, prompt) = Workflow {
         version: 1,
         trigger: Trigger::Manual,
@@ -60,11 +63,7 @@ fn generate_from(form: &Form, template: &str) -> Result<String, String> {
     }
     .compile()
     .map_err(str::to_owned)?;
-    let texts: Vec<_> = form
-        .steps
-        .iter()
-        .map(|Step::Agent { text }| text.trim())
-        .collect();
+    let texts: Vec<_> = form.steps.iter().map(|step| step.text().trim()).collect();
     let mut scope = GithubReview {
         host: form.host.clone(),
         owner: form
@@ -159,6 +158,11 @@ pub async fn get(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
             ));
         }
     };
+    if descriptor["kind"] == "schedule" {
+        return Ok(Json(
+            json!({"name":bound.script,"source":source,"form":null,"generated":false,"schedule":descriptor["schedule"],"settings":descriptor["settings"]}),
+        ));
+    }
     let form = from_descriptor(&descriptor)?;
     let generated = is_generated(&form, &source);
     Ok(Json(
@@ -205,27 +209,27 @@ pub(super) fn apply(
     source: &str,
 ) -> Result<(), (StatusCode, String)> {
     let descriptor = descriptor(app, &name, source)?;
-    let form = from_descriptor(&descriptor)?;
-    input.name = form
-        .settings
+    let settings: Settings =
+        serde_json::from_value(descriptor["settings"].clone()).map_err(storage)?;
+    input.name = settings
         .title
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| name.trim_end_matches(".star").into());
-    input.provider = form.settings.provider;
-    input.cwd = form.settings.cwd;
-    input.model = form.settings.model;
-    input.model_provider = form.settings.model_provider;
-    input.project_id = Some(form.settings.project_id);
-    input.host_id = Some(form.settings.host_id);
+    input.provider = settings.provider;
+    input.cwd = settings.cwd;
+    input.model = settings.model;
+    input.model_provider = settings.model_provider;
+    input.project_id = Some(settings.project_id);
+    input.host_id = Some(settings.host_id);
     input.prompt = descriptor["instructions"].as_str().unwrap().into();
     input.workflow = Some(Workflow {
         version: 1,
-        trigger: Trigger::Script(super::scripts::ScriptTrigger {
+        trigger: Trigger::Script(ScriptTrigger {
             handler: descriptor["name"].as_str().unwrap().into(),
-            ..binding(&name)
+            ..binding(name)
         }),
-        steps: form.steps,
+        steps: steps(&descriptor),
     });
     Ok(())
 }
@@ -236,6 +240,12 @@ mod tests {
     fn form(cwd: &str) -> Form {
         serde_json::from_value(json!({"host":"github.com","repo":"team/repo","account":"fixture","assigned":false,"reviewRequested":true,"settings":{"provider":"demo","cwd":cwd,"projectId":"p","hostId":"local","title":"Quotes \" None True False"},"steps":[{"kind":"agent","text":"Read \"quoted\" values and None True False.\nKeep \\ paths."},{"kind":"agent","text":"Report findings."}]})).unwrap()
     }
+    #[test]
+    fn obsolete_refresh_setting_is_rejected() {
+        let value = json!({"provider":"demo","cwd":"/projects/service","projectId":"p","hostId":"local","refreshPrsIfStale":true});
+        assert!(serde_json::from_value::<scripts::Settings>(value).is_err());
+    }
+
     #[test]
     fn files_from_the_template_before_pushes_still_count_as_generated() {
         let mut form = form("/projects/service");
@@ -376,6 +386,11 @@ pub async fn inspect(State(app): State<App>, Json(input): Json<Inspect>) -> ApiR
         ));
     }
     let descriptor = descriptor(&app, &name, &input.source)?;
+    if descriptor["kind"] == "schedule" {
+        return Ok(Json(
+            json!({"name":name,"source":input.source,"form":null,"generated":false,"schedule":descriptor["schedule"],"settings":descriptor["settings"]}),
+        ));
+    }
     let form = from_descriptor(&descriptor)?;
     Ok(Json(
         json!({"name":name,"source":input.source,"form":form_view(&form),"generated":false}),

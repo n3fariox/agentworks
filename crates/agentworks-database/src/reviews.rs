@@ -34,6 +34,17 @@ impl Reviews<'_> {
     }
 }
 impl Store {
+    pub fn queue_script_occurrence(
+        &self,
+        id: &str,
+        automation: &str,
+        revision: u64,
+        payload: &Value,
+        at: u64,
+    ) -> Result<bool> {
+        let inserted = self.connection.execute("INSERT INTO automation_events(id,automation_id,revision,payload,created) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",params![id,automation,revision as i64,payload.to_string(),at as i64])?;
+        Ok(inserted > 0)
+    }
     pub fn record_review_poll(
         &self,
         id: &str,

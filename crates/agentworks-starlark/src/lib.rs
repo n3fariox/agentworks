@@ -19,3 +19,6 @@ pub const GITHUB_REVIEW_SCRIPT: &str = include_str!("../scripts/github_review.st
 /// The template before push events. Form-generated files saved from it are
 /// still recognised as generated, so the form can upgrade them.
 pub const GITHUB_REVIEW_SCRIPT_V1: &str = include_str!("../scripts/github_review_v1.star");
+
+/// Time-based PR status sweep, configured and imported through Automations.
+pub const PR_STATUS_DAILY_SCRIPT: &str = include_str!("../scripts/pr_status_daily.star");

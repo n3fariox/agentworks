@@ -22,6 +22,9 @@ pub use agentworks_session::origins::AutomationOrigin as Origin;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Definition {
+    /// Source-derived timing for a Starlark schedule registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_schedule: Option<Schedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,7 +138,21 @@ pub enum Missed {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Step {
-    Agent { text: String },
+    Agent {
+        text: String,
+    },
+    /// Queue one prompt on an existing session; `orchestrator` resolves at dispatch.
+    Message {
+        recipient: String,
+        text: String,
+    },
+}
+impl Step {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Agent { text } | Self::Message { text, .. } => text,
+        }
+    }
 }
 pub const MAX_STEPS: usize = 20;
 const MAX_PROMPT: usize = 32768;
@@ -146,25 +163,43 @@ impl Workflow {
         if self.version != 1 {
             return Err("Unsupported workflow version");
         }
-        for Step::Agent { text } in &mut self.steps {
+        for step in &mut self.steps {
+            let (Step::Agent { text } | Step::Message { text, .. }) = step;
             *text = text.trim().to_string();
+            if let Step::Message { recipient, .. } = step {
+                *recipient = recipient.trim().to_string();
+                if recipient != "orchestrator"
+                    && uuid::Uuid::parse_str(mail::session_ref(recipient)).is_err()
+                {
+                    return Err(
+                        "Recipient must be orchestrator, a session UUID, or an agentworks session URI",
+                    );
+                }
+            }
         }
         if self.steps.is_empty()
             || self.steps.len() > MAX_STEPS
-            || self
-                .steps
-                .iter()
-                .any(|Step::Agent { text }| text.is_empty())
+            || self.steps.iter().any(|step| step.text().is_empty())
         {
             return Err("Add 1 to 20 steps, each with instructions");
         }
+        if self.steps.iter().any(|s| matches!(s, Step::Message { .. })) {
+            if !matches!(self.steps.as_slice(), [Step::Message { recipient, .. }] if !recipient.trim().is_empty() && recipient.len() <= 256)
+                || matches!(self.trigger, Trigger::Script(_))
+            {
+                return Err(
+                    "Message delivery requires exactly one message step and a manual or timed trigger",
+                );
+            }
+        }
         let prompt = match self.steps.as_slice() {
-            [Step::Agent { text }] => text.clone(),
+            [Step::Agent { text } | Step::Message { text, .. }] => text.clone(),
             steps => {
                 let mut prompt = String::from(
                     "Complete these steps in order. Finish each step before starting the next, and stop and report if a step cannot be completed.\n",
                 );
-                for (index, Step::Agent { text }) in steps.iter().enumerate() {
+                for (index, step) in steps.iter().enumerate() {
+                    let text = step.text();
                     prompt.push_str(&format!("\nStep {}:\n{}\n", index + 1, text));
                 }
                 prompt
@@ -369,11 +404,13 @@ pub fn due(plan: &Plan, missed: Missed, cursor: i64, now: i64) -> Option<Due> {
 impl Definition {
     /// The trigger when it is timed (weekly or one-time), which gives the
     /// definition a scheduler cursor.
-    pub fn timed(&self) -> Option<&Trigger> {
-        self.workflow
-            .as_ref()
-            .map(|w| &w.trigger)
-            .filter(|t| matches!(t, Trigger::Schedule(_) | Trigger::Once(_)))
+    pub fn timed(&self) -> Option<Trigger> {
+        let trigger = &self.workflow.as_ref()?.trigger;
+        match trigger {
+            Trigger::Schedule(_) | Trigger::Once(_) => Some(trigger.clone()),
+            Trigger::Script(_) => self.script_schedule.clone().map(Trigger::Schedule),
+            _ => None,
+        }
     }
 }
 #[derive(Deserialize)]
@@ -504,6 +541,7 @@ async fn definition(
     }
     let host = input.host_id.as_deref().unwrap_or("local");
     let mut script_hash = None;
+    let mut script_schedule = None;
     if let Some(Workflow {
         trigger: Trigger::Script(binding),
         ..
@@ -522,6 +560,7 @@ async fn definition(
         }
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
         script_hash = Some(resolved.script.hash.clone());
+        script_schedule = resolved.schedule.clone();
         if input.enabled {
             let recipes = if let Some(source) = &source {
                 scripts::resolve_all_source(&app.scripts.engine(), binding, source)
@@ -601,6 +640,7 @@ async fn definition(
     }
     Ok((
         Definition {
+            script_schedule,
             id,
             name: name.into(),
             provider: input.provider,
@@ -853,9 +893,27 @@ async fn start(
         .unwrap()
         .run_session(&id, &request_id)
         .map_err(storage)?;
-    if let Some(session_id) = previous {
+    let pending_delivery = app
+        .store
+        .lock()
+        .unwrap()
+        .automation_delivery_pending(&id, &request_id)
+        .map_err(storage)?;
+    if app
+        .store
+        .lock()
+        .unwrap()
+        .automation_delivery_failed(&id, &request_id)
+        .map_err(storage)?
+    {
+        return Err(fail(
+            StatusCode::GONE,
+            "This message delivery failed; use a new request ID for a new run",
+        ));
+    }
+    if let Some(session_id) = previous.as_ref().filter(|_| !pending_delivery) {
         let sessions = app.sessions.lock().unwrap();
-        let session = sessions.get(&session_id).ok_or_else(|| {
+        let session = sessions.get(session_id).ok_or_else(|| {
             fail(
                 StatusCode::GONE,
                 "This run's session was deleted; use a new request ID for a new run",
@@ -871,7 +929,38 @@ async fn start(
         .map_err(storage)?
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Automation not found"))?;
     if !def.enabled {
+        app.store
+            .lock()
+            .unwrap()
+            .fail_automation_delivery(&id, &request_id)
+            .map_err(storage)?;
         return Err(fail(StatusCode::CONFLICT, "This automation is paused"));
+    }
+    if pending_delivery
+        && !matches!(
+            def.workflow.as_ref().and_then(|w| w.steps.first()),
+            Some(Step::Message { .. })
+        )
+    {
+        app.store
+            .lock()
+            .unwrap()
+            .fail_automation_delivery(&id, &request_id)
+            .map_err(storage)?;
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "The pending message's delivery configuration changed",
+        ));
+    }
+    if let Some(error) = &def.script_error {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            format!("Invalid automation script: {error}"),
+        ));
+    }
+    if def.script_schedule.is_some() {
+        let (event, duplicate) = github_review::queue_scheduled(app, &def, &request_id)?;
+        return Ok(Json(json!({"eventId":event,"duplicate":duplicate})));
     }
     if matches!(
         def.workflow.as_ref().map(|w| &w.trigger),
@@ -880,6 +969,60 @@ async fn start(
         return Err(fail(
             StatusCode::CONFLICT,
             "GitHub review automations run from observed PR requests",
+        ));
+    }
+    if let Some(Step::Message { recipient, text }) =
+        def.workflow.as_ref().and_then(|w| w.steps.first())
+    {
+        let target = match delivery_target(app, &def, previous.as_deref().unwrap_or(recipient)) {
+            Ok(target) => target,
+            Err(error) => {
+                app.store
+                    .lock()
+                    .unwrap()
+                    .fail_automation_delivery(&id, &request_id)
+                    .map_err(storage)?;
+                return Err(error);
+            }
+        };
+        let request = delivery_request(&def.id, &request_id);
+        // Bind the recipient before enqueue, so a crash and slot replacement cannot
+        // deliver this occurrence to a second session.
+        app.store
+            .lock()
+            .unwrap()
+            .record_automation_delivery(
+                &def.id,
+                &request_id,
+                &target.id,
+                &def.name,
+                &target.provider,
+                now() as i64,
+            )
+            .map_err(storage)?;
+        let queued = match crate::input_queue::enqueue_locked(app, &target.id, text, &request, true)
+        {
+            Ok(Json(queued)) => queued,
+            Err(error) => {
+                // Storage/service failures can be retried with the pinned target.
+                // Invalid targets, conflicting input and other client failures cannot.
+                if error.0.is_client_error() {
+                    app.store
+                        .lock()
+                        .unwrap()
+                        .fail_automation_delivery(&id, &request_id)
+                        .map_err(storage)?;
+                }
+                return Err(error);
+            }
+        };
+        app.store
+            .lock()
+            .unwrap()
+            .finish_automation_delivery(&def.id, &request_id)
+            .map_err(storage)?;
+        return Ok(Json(
+            json!({"session":target.meta(),"duplicate":queued["duplicate"] == true,"delivery":queued}),
         ));
     }
     // A bound profile replaces the host environment as the credential source,
@@ -961,6 +1104,39 @@ async fn start(
     .await?;
     Ok(Json(json!({"session":session,"duplicate":false})))
 }
+/// Stable across retries without exceeding the input queue's request-ID limit.
+fn delivery_request(id: &str, request: &str) -> String {
+    agentworks_starlark::engine::content_hash(&format!("automation:{id}:{request}"))
+}
+pub(super) fn delivery_target(
+    app: &App,
+    def: &Definition,
+    recipient: &str,
+) -> mail::Result<std::sync::Arc<crate::Session>> {
+    let target = if recipient == "orchestrator" {
+        mail::orchestrator(app)
+            .ok_or_else(|| fail(StatusCode::CONFLICT, "There is no live orchestrator"))?
+    } else {
+        crate::session(app, mail::session_ref(recipient))?
+    };
+    let orchestrates = def
+        .created_by
+        .as_ref()
+        .and_then(|author| app.sessions.lock().unwrap().get(&author.id).cloned())
+        .is_some_and(|s| mail::orchestrates(app, &s));
+    let target_orchestrates = mail::orchestrates(app, &target);
+    let data = target.data.lock().unwrap();
+    if data.lifecycle.archived
+        || (!target_orchestrates && !orchestrates && data.project_id != def.project_id)
+    {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Delivery target is archived or outside the automation's project",
+        ));
+    }
+    drop(data);
+    Ok(target)
+}
 /// Dispatches due scheduled occurrences through the same path as Run now.
 pub async fn scheduler(app: App) {
     tokio::spawn(github_review::scheduler(app.clone()));
@@ -1030,6 +1206,17 @@ async fn dispatch(
         .unwrap()
         .run_session(id, &request)?
         .is_some();
+    let started = started
+        && !app
+            .store
+            .lock()
+            .unwrap()
+            .automation_delivery_failed(id, &request)?
+        && !app
+            .store
+            .lock()
+            .unwrap()
+            .automation_delivery_pending(id, &request)?;
     let (outcome, detail) = match due {
         // Started before a crash or lost write; record it without restarting.
         _ if started => ("started", None),
@@ -1119,14 +1306,19 @@ fn author_permits(app: &App, def: &Definition) -> Result<(), String> {
             .map(mail::Actor::of),
     }
     .ok_or("The agent that created this automation no longer exists or was revoked")?;
-    if actor.project.is_none() || actor.project != def.project_id {
+    if !mail::actor_orchestrates(app, &actor)
+        && (actor.project.is_none() || actor.project != def.project_id)
+    {
         return Err("The agent that created this automation is no longer in its project".into());
     }
     for capability in ["manage_automations", "start_sessions"].into_iter().chain(
-        matches!(
+        (matches!(
             def.workflow.as_ref().map(|w| &w.trigger),
             Some(Trigger::Script(_))
-        )
+        ) || def
+            .workflow
+            .as_ref()
+            .is_some_and(|w| matches!(w.steps.first(), Some(Step::Message { .. }))))
         .then_some("prompt_sessions"),
     ) {
         mail::require_actor(app, &actor, capability).map_err(|_| {
@@ -1149,13 +1341,20 @@ struct AgentSave {
     automation_id: Option<String>,
     #[serde(default)]
     revision: Option<u64>,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     provider: String,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     model_provider: Option<String>,
+    #[serde(default)]
     cwd: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    script_name: Option<String>,
     #[serde(default = "enabled")]
     enabled: bool,
     #[serde(default)]
@@ -1234,10 +1433,41 @@ pub async fn agent(
             None => None,
         },
     };
+    let mutation_project = if scope.is_none()
+        && !matches!(
+            operation,
+            "list_automations" | "get_automation" | "list_automation_runs"
+        ) {
+        match &filter {
+            Some(project) => Some(project.clone()),
+            None => {
+                // A deleted definition can still have an identical request replayed.
+                // Recover its original scope before looking up the current definition.
+                let recorded = app
+                    .store
+                    .lock()
+                    .unwrap()
+                    .automation_request(&a.id, args["requestId"].as_str().unwrap_or_default())
+                    .map_err(storage)?
+                    .and_then(|(_, payload, _)| {
+                        serde_json::from_str::<serde_json::Value>(&payload).ok()
+                    })
+                    .and_then(|payload| payload["project"].as_str().map(str::to_owned));
+                match recorded {
+                    Some(project) => Some(project),
+                    None => args["automationId"]
+                        .as_str()
+                        .map(|id| existing(app, id))
+                        .transpose()?
+                        .and_then(|d| d.project_id),
+                }
+            }
+        }
+    } else {
+        scope.clone()
+    };
     let mut args = args;
-    if scope.is_none()
-        && let Some(o) = args.as_object_mut()
-    {
+    if let Some(o) = args.as_object_mut() {
         o.remove("project");
     }
     let slugs: std::collections::HashMap<String, String> = app
@@ -1301,10 +1531,10 @@ pub async fn agent(
         }
         _ => {}
     }
-    let Some(project) = scope else {
+    let Some(project) = mutation_project else {
         return Err(fail(
             StatusCode::FORBIDDEN,
-            "The orchestrator reads and runs automations; ask a session in the project to change them",
+            "Choose a project for the automation",
         ));
     };
     mail::require_actor(app, a, "manage_automations")?;
@@ -1315,7 +1545,8 @@ pub async fn agent(
     agent_request_id(&request)?;
     let _guard = app.run_lock.lock().await;
     let _workspace = app.workspace_lock.lock().await;
-    let payload = args.to_string();
+    let payload_args = json!({"project":project,"args":args});
+    let payload = payload_args.to_string();
     let previous = app
         .store
         .lock()
@@ -1324,7 +1555,8 @@ pub async fn agent(
         .map_err(storage)?;
     if let Some((op, saved, result)) = previous {
         let same = op == operation
-            && serde_json::from_str::<serde_json::Value>(&saved).is_ok_and(|v| v == args);
+            && serde_json::from_str::<serde_json::Value>(&saved)
+                .is_ok_and(|v| v == payload_args || v == args);
         if !same {
             return Err(fail(
                 StatusCode::CONFLICT,
@@ -1388,9 +1620,26 @@ pub async fn agent(
                 }
                 None
             };
+            if let Some(source) = &req.source {
+                let (descriptor, _) = scripts::manifest(
+                    &app.scripts.engine(),
+                    req.script_name.as_deref().unwrap_or("automation.star"),
+                    source,
+                )
+                .map_err(|e| invalid(&e))?;
+                let settings: scripts::Settings =
+                    serde_json::from_value(descriptor["settings"].clone())
+                        .map_err(|e| invalid(&e.to_string()))?;
+                let host = a.session.as_ref().map_or("local", |s| s.host_id.as_str());
+                if settings.project_id != project || settings.host_id != host {
+                    return Err(invalid(
+                        "Script settings must use the selected project and caller's host",
+                    ));
+                }
+            }
             let input = Input {
-                source: None,
-                script_name: None,
+                source: req.source,
+                script_name: req.script_name,
                 name: req.name,
                 provider: req.provider,
                 model: req.model,
@@ -1485,6 +1734,367 @@ mod tests {
             trigger: Trigger::Manual,
             steps,
         }
+    }
+    #[test]
+    fn message_recipes_validate_and_preserve_recipient() {
+        let message = || Step::Message {
+            recipient: "orchestrator".into(),
+            text: " Status report ".into(),
+        };
+        assert!(
+            recipe(vec![Step::Message {
+                recipient: "orchestrato".into(),
+                text: "Status?".into()
+            }])
+            .compile()
+            .is_err()
+        );
+        let (workflow, prompt) = recipe(vec![message()]).compile().unwrap();
+        assert_eq!(prompt, "Status report");
+        assert!(
+            matches!(&workflow.steps[0], Step::Message { recipient, .. } if recipient == "orchestrator")
+        );
+        assert!(
+            recipe(vec![message(), agent("Other work")])
+                .compile()
+                .is_err()
+        );
+        assert!(
+            recipe(vec![Step::Message {
+                recipient: "".into(),
+                text: "Hi".into()
+            }])
+            .compile()
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn message_delivery_is_durable_deduplicated_scoped_and_follows_the_slot() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        crate::input_queue::initialize(&f.app).unwrap();
+        let mut def: Definition = serde_json::from_value(json!({"id":"messages","name":"Morning status","provider":"unavailable","cwd":"/","locationId":"l","hostId":"local","projectId":"p","prompt":"Status?","enabled":true,"created":1,"updated":1,"workflow":{"version":1,"trigger":{"kind":"manual"},"steps":[{"kind":"message","recipient":"orchestrator","text":"Status?"}]}})).unwrap();
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation(&def, None, None)
+            .unwrap();
+        // No slot is a reported failure, and no new session is created.
+        assert!(
+            start(&f.app, def.id.clone(), "first".into(), None, "Test")
+                .await
+                .is_err()
+        );
+        f.app.catalog.lock().unwrap().data.orchestrator = Some(f.s.id.clone());
+        f.s.data.lock().unwrap().project_id = None;
+        let count = f.app.sessions.lock().unwrap().len();
+        let Json(first) = start(&f.app, def.id.clone(), "first".into(), None, "Test")
+            .await
+            .unwrap();
+        assert_eq!(first["session"]["id"], f.s.id);
+        assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
+        assert_eq!(f.app.sessions.lock().unwrap().len(), count);
+        let Json(again) = start(&f.app, def.id.clone(), "first".into(), None, "Test")
+            .await
+            .unwrap();
+        assert_eq!(again["duplicate"], true);
+        assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
+        // Recover a crash after enqueue but before the run ledger commit.
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .test_connection()
+            .execute(
+                "DELETE FROM automation_runs WHERE automation_id='messages'",
+                [],
+            )
+            .unwrap();
+        let _ = start(&f.app, def.id.clone(), "first".into(), None, "Test")
+            .await
+            .unwrap();
+        assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
+        assert_eq!(
+            f.app
+                .store
+                .lock()
+                .unwrap()
+                .automation_runs(&def.id)
+                .unwrap()[0]["status"],
+            "delivered"
+        );
+        // A replaced slot is resolved on the next occurrence, not pinned to the old session.
+        let Json(other) = create_session(
+            State(f.app.clone()),
+            Json(Create {
+                provider: "demo".into(),
+                cwd: f.s.cwd().to_string_lossy().into_owned(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let other_id = other["id"].as_str().unwrap();
+        f.app.catalog.lock().unwrap().data.orchestrator = Some(other_id.into());
+        let Json(next) = start(&f.app, def.id.clone(), "next".into(), None, "Test")
+            .await
+            .unwrap();
+        assert_eq!(next["session"]["id"], other_id);
+        // Timed dispatch uses the same delivery path and occurrence ledger.
+        let slot = "2026-12-02T08:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        def.workflow.as_mut().unwrap().trigger = Trigger::Schedule(Schedule {
+            time_zone: "UTC".into(),
+            at: "08:00".into(),
+            days: vec![1, 2, 3, 4, 5],
+            missed: Missed::Skip,
+        });
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation(&def, Some(slot - 60_000), None)
+            .unwrap();
+        dispatch(&f.app, &def.id, slot).await.unwrap();
+        dispatch(&f.app, &def.id, slot + 1000).await.unwrap();
+        let target = crate::session(&f.app, other_id).unwrap();
+        assert_eq!(target.data.lock().unwrap().input_queue.items.len(), 2);
+        let runs = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_runs(&def.id)
+            .unwrap();
+        assert_eq!(runs.iter().filter(|r| r["scheduledFor"] == slot).count(), 1);
+        // A crash before enqueue keeps its recipient binding and can resume.
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .record_automation_delivery(&def.id, "pending", other_id, &def.name, "demo", 1)
+            .unwrap();
+        let _ = start(&f.app, def.id.clone(), "pending".into(), None, "Test")
+            .await
+            .unwrap();
+        assert_eq!(target.data.lock().unwrap().input_queue.items.len(), 3);
+        // A permanently invalid pinned target must not remain pending or redirect.
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .record_automation_delivery(&def.id, "invalid-target", &f.s.id, &def.name, "demo", 1)
+            .unwrap();
+        assert!(
+            start(
+                &f.app,
+                def.id.clone(),
+                "invalid-target".into(),
+                None,
+                "Test"
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            f.app
+                .store
+                .lock()
+                .unwrap()
+                .automation_delivery_failed(&def.id, "invalid-target")
+                .unwrap()
+        );
+        assert!(
+            !f.app
+                .store
+                .lock()
+                .unwrap()
+                .automation_delivery_pending(&def.id, "invalid-target")
+                .unwrap()
+        );
+        assert_eq!(
+            start(
+                &f.app,
+                def.id.clone(),
+                "invalid-target".into(),
+                None,
+                "Test"
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::GONE
+        );
+        // Invalid scheduled scripts record a skipped slot rather than queueing work.
+        def.script_schedule = match &def.workflow.as_ref().unwrap().trigger {
+            Trigger::Schedule(s) => Some(s.clone()),
+            _ => unreachable!(),
+        };
+        def.script_error = Some("Project is unavailable".into());
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation(&def, Some(slot - 60_000), None)
+            .unwrap();
+        let next_slot = slot + 86_400_000;
+        dispatch(&f.app, &def.id, next_slot).await.unwrap();
+        let runs = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_runs(&def.id)
+            .unwrap();
+        let skipped = runs
+            .iter()
+            .find(|r| r["scheduledFor"] == next_slot)
+            .unwrap();
+        assert_eq!(skipped["status"], "skipped");
+        assert!(
+            skipped["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Project is unavailable")
+        );
+        // Ordinary targets must belong to the automation's project.
+        assert!(delivery_target(&f.app, &def, &f.s.id).is_err());
+        f.s.data.lock().unwrap().project_id = Some("p".into());
+        assert!(
+            delivery_target(&f.app, &def, &format!("agentworks://sessions/{}", f.s.id)).is_ok()
+        );
+        f.s.data.lock().unwrap().lifecycle.archived = true;
+        assert!(delivery_target(&f.app, &def, &f.s.id).is_err());
+        def.created_by = Some(Author {
+            id: other_id.into(),
+            title: "Orchestrator".into(),
+        });
+        assert!(author_permits(&f.app, &def).is_err()); // no startSessions grant
+    }
+
+    #[tokio::test]
+    async fn orchestrator_manages_project_automations_with_live_authority() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        f.app
+            .catalog
+            .lock()
+            .unwrap()
+            .data
+            .projects
+            .push(serde_json::from_value(json!({"id":"p","name":"Project"})).unwrap());
+        f.app.catalog.lock().unwrap().data.orchestrator = Some(f.s.id.clone());
+        f.s.data.lock().unwrap().project_id = None;
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_access(&f.s.id, &mail::Role::Coordinator.access())
+            .unwrap();
+        let actor = mail::Actor::of(&f.s);
+        let args = json!({"requestId":"create","project":"p","name":"Morning","provider":"demo","cwd":f.s.cwd(),"prompt":"Status"});
+        let made = super::agent(&f.app, &actor, "create_automation", args.clone())
+            .await
+            .unwrap();
+        let id = made["id"].as_str().unwrap();
+        assert_eq!(
+            super::agent(&f.app, &actor, "create_automation", args.clone())
+                .await
+                .unwrap()["duplicate"],
+            true
+        );
+        f.app
+            .catalog
+            .lock()
+            .unwrap()
+            .data
+            .projects
+            .push(serde_json::from_value(json!({"id":"q","name":"Other"})).unwrap());
+        // The same request keeps its canonical project payload after slot replacement.
+        f.app.catalog.lock().unwrap().data.orchestrator = None;
+        f.s.data.lock().unwrap().project_id = Some("p".into());
+        let mut grants = mail::Role::Coordinator.access();
+        grants.manage_automations = true;
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_access(&f.s.id, &grants)
+            .unwrap();
+        let former = mail::Actor::of(&f.s);
+        assert_eq!(
+            super::agent(&f.app, &former, "create_automation", args.clone())
+                .await
+                .unwrap()["duplicate"],
+            true
+        );
+        f.app.catalog.lock().unwrap().data.orchestrator = Some(f.s.id.clone());
+        f.s.data.lock().unwrap().project_id = None;
+        let mut other_project = args;
+        other_project["project"] = json!("q");
+        assert_eq!(
+            super::agent(&f.app, &actor, "create_automation", other_project)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        let def = existing(&f.app, id).unwrap();
+        assert!(author_permits(&f.app, &def).is_ok());
+        super::agent(&f.app, &actor, "update_automation", json!({"requestId":"edit","automationId":id,"revision":def.revision,"name":"Edited","provider":"demo","cwd":f.s.cwd(),"prompt":"Progress?"})).await.unwrap();
+        super::agent(
+            &f.app,
+            &actor,
+            "set_automation_enabled",
+            json!({"requestId":"pause","automationId":id,"enabled":false}),
+        )
+        .await
+        .unwrap();
+        super::agent(
+            &f.app,
+            &actor,
+            "delete_automation",
+            json!({"requestId":"delete","automationId":id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            super::agent(
+                &f.app,
+                &actor,
+                "delete_automation",
+                json!({"requestId":"delete","automationId":id})
+            )
+            .await
+            .unwrap()["duplicate"],
+            true
+        );
+        let source = format!(
+            r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "send_message")
+def notify(ctx: WorkflowContext, event: Event) -> list[Action]:
+    return [send_message("orchestrator", event.data["pr"]["url"])]
+agent.register_github_trigger(notify, host="github.com", repo="team/repo", account="fixture", events=["pr.review_requested"], settings={{"provider":"demo","cwd":{},"projectId":"p","hostId":"local","title":"Notify"}}, instructions="Notify orchestrator")
+"#,
+            json!(f.s.cwd().to_string_lossy())
+        );
+        let imported = super::agent(&f.app, &actor, "create_automation", json!({"requestId":"import","project":"p","enabled":false,"source":source,"scriptName":"notify.star"})).await.unwrap();
+        assert_eq!(imported["name"], "Notify");
+        assert!(super::agent(&f.app, &actor, "create_automation", json!({"requestId":"wrong-scope","project":"p","enabled":false,"source":source.replace("\"projectId\":\"p\"", "\"projectId\":\"elsewhere\"")})).await.is_err());
+        // Clearing the slot removes its cross-project management authority.
+        f.app.catalog.lock().unwrap().data.orchestrator = None;
+        assert!(
+            super::agent(
+                &f.app,
+                &actor,
+                "create_automation",
+                json!({"requestId":"lost","project":"p"})
+            )
+            .await
+            .is_err()
+        );
+        assert!(author_permits(&f.app, &def).is_err());
     }
     #[test]
     fn single_step_prompt_is_verbatim() {

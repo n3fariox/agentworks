@@ -14,6 +14,8 @@ WorkflowContext = record(
     sessions = field(list, []),
     parameters = field(dict, {}),
     instructions = field(str, ""),
+    # Shared PR membership snapshot for this registration's repository/account.
+    prs = field(dict, {}),
 )
 
 # An event delivered by the host: "start", "action_completed" or "action_denied".
@@ -74,6 +76,10 @@ def sessions_for_pr(sessions: list, pr: dict, archived: bool = False) -> list:
 
 def queue_input(session: dict, prompt: str, key: str = "queue") -> Action:
     return Action(kind = "queue_input", key = key, target = session["id"], prompt = prompt)
+
+def send_message(recipient: str, text: str, key: str = "message") -> Action:
+    """Queue a prompt on a session ID/URI or the current 'orchestrator'."""
+    return Action(kind = "queue_input", key = key, target = recipient, prompt = text)
 
 def skip(reason: str) -> Action:
     return Action(kind = "skip", key = "skip", detail = reason)

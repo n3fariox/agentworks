@@ -366,3 +366,74 @@ test('automation imports and source edits own entries while hook settings cannot
   page.once('dialog',dialog=>dialog.accept());await page.locator('#delete-automation').click();await expect(page.locator('#automation-dialog')).toBeHidden();await expect(page.locator('.automation-item')).toHaveCount(0);
   expect((await api('/api/automations')).some(d=>d.id===def.id)).toBe(false);expect((await call(`/api/automations/${def.id}/script`)).status).toBe(404);expect(await api(`/api/automations/${def.id}/runs`)).toEqual([]);
 });
+
+
+test('message delivery editor preserves the existing recipient and queues once',async({page})=>{
+  const recipient=await api('/api/sessions',{provider:'demo',cwd:fixture,title:'Status recipient'});
+  await page.goto(base);await page.locator('#nav-automations').click();await page.locator('#new-automation').click();
+  await page.locator('#automation-name').fill('Ask for status');await page.locator('#automation-provider').selectOption('demo');await page.locator('#automation-directory').fill(fixture);
+  await page.locator('#automation-delivery').selectOption('message');await page.locator('#automation-recipient').fill(recipient.id);
+  await expect(page.locator('#add-automation-step')).toBeDisabled();
+  await page.getByLabel('Step 1 instructions').fill('Who are we waiting on?');await page.locator('#save-automation').click();
+  await expect(page.locator('#automation-dialog')).toBeHidden();await expect(page.locator('#automation-detail')).toContainText('Send to '+recipient.id);
+  const def=(await api('/api/automations')).find(d=>d.name==='Ask for status');
+  await page.locator('#automation-detail').getByRole('button',{name:'Edit'}).click();
+  await expect(page.locator('#automation-delivery')).toHaveValue('message');await expect(page.locator('#automation-recipient')).toHaveValue(recipient.id);
+  await page.locator('#save-automation').click();await expect(page.locator('#automation-dialog')).toBeHidden();
+  const first=await api(`/api/automations/${def.id}/run`,{requestId:'status'}),again=await api(`/api/automations/${def.id}/run`,{requestId:'status'});
+  expect(first.session.id).toBe(recipient.id);expect(again.duplicate).toBe(true);
+  const runs=await api(`/api/automations/${def.id}/runs`);expect(runs).toHaveLength(1);expect(runs[0].status).toBe('delivered');
+  await api('/api/automations/'+def.id,undefined,'DELETE');await api('/api/sessions/'+recipient.id,undefined,'DELETE');
+});
+
+
+test('time-based Starlark source imports, keeps its schedule, and runs without a GitHub event',async({page})=>{
+  const project=await api('/api/projects',{name:'Morning sweep'});
+  await stopServer();const path=join(fixture,'catalog.json'),catalog=JSON.parse(await readFile(path,'utf8'));
+  catalog.github={...(catalog.github||{}),connections:[{host:'github.com',login:'fixture',enabled:true}]};await writeFile(path,JSON.stringify(catalog));await startServer();
+  const orchestrator=await api('/api/orchestrator',{provider:'demo',requestId:'morning-orchestrator'});
+  const template=await readFile(resolve('crates/agentworks-starlark/scripts/pr_status_daily.star'),'utf8');
+  const source=template.replace('"codex"','"demo"').replace('"/path/to/repo"',JSON.stringify(fixture)).replace('YOUR_PROJECT_ID',project.id).replace('YOUR_GITHUB_LOGIN','fixture');
+  await page.goto('/?view=automations');await page.locator('#nav-automations').click();
+  await page.locator('#import-automation-file').setInputFiles({name:'morning.star',mimeType:'text/plain',buffer:Buffer.from(source)});
+  await expect(page.locator('#automation-trigger')).toHaveValue('scheduledScript');await expect(page.locator('#automation-source-code')).toHaveValue(source);
+  await expect(page.locator('#automation-github-form')).toBeHidden();await expect(page.locator('#automation-enabled')).not.toBeChecked();
+  await page.locator('#save-automation').click();await expect(page.locator('#automation-dialog')).toBeHidden();
+  let def=(await api('/api/automations')).find(d=>d.name==='Morning PR status');
+  expect(def.scriptSchedule).toMatchObject({at:'08:00',timeZone:'America/Chicago',days:[1,2,3,4,5]});expect(def.nextRun).toBeNull();
+  await page.locator('#automation-detail').getByRole('button',{name:'Edit',exact:true}).click();await expect(page.locator('#automation-source-code')).toHaveValue(source);
+  await page.locator('#automation-enabled').check();await page.locator('#save-automation').click();await expect(page.locator('#automation-dialog')).toBeHidden();
+  await expect(page.locator('#automation-detail .automation-badge')).toContainText('Next run');await expect(page.locator('#run-automation')).toBeVisible();
+  await page.locator('#run-automation').click();
+  await expect.poll(async()=>(await api(`/api/automations/${def.id}/runs`)).filter(r=>r.status==='completed').length,{timeout:15000}).toBe(1);
+  const snapshot=await api(`/api/sessions/${orchestrator.id}`);
+  expect(JSON.stringify(snapshot.session.inputQueue)).toContain('Morning PR status could not run'); // fake gh: unavailable cache is reported
+  expect((await api(`/api/automations/${def.id}/script`)).source).toBe(source);
+  await api('/api/automations/'+def.id,undefined,'DELETE');
+  await expect.poll(async()=>(await api(`/api/sessions/${orchestrator.id}`)).session.status).toBe('idle');await api('/api/orchestrator',undefined,'DELETE');
+});
+
+
+test('new scheduled Starlark editor provides a usable source template',async({page})=>{
+  const project=await api('/api/projects',{name:'Scheduled template'});
+  await page.goto('/?view=automations');await page.locator('#nav-automations').click();
+  await page.locator('#new-automation').click();
+  await page.locator('#automation-name').fill('Template sweep');
+  await page.locator('#automation-provider').selectOption('demo');
+  await page.locator('#automation-project').selectOption(project.id);
+  await page.locator('#automation-directory').fill(fixture);
+  await page.locator('#automation-trigger').selectOption('scheduledScript');
+  await expect(page.locator('#automation-source-code')).toHaveValue(/agent\.register_schedule/);
+  await expect(page.locator('#automation-provider')).toBeDisabled();
+  await expect(page.locator('#automation-name')).not.toBeEditable();
+  await expect(page.locator('#add-automation-step')).toBeDisabled();
+  const source=await page.locator('#automation-source-code').inputValue();
+  await page.locator('#automation-source-code').fill(source.replace('YOUR_GITHUB_LOGIN','fixture'));
+  await page.locator('#automation-enabled').uncheck();
+  await page.locator('#save-automation').click();
+  await expect(page.locator('#automation-dialog')).toBeHidden();
+  const def=(await api('/api/automations')).find(d=>d.name==='Template sweep');
+  expect(def.scriptSchedule).toMatchObject({at:'08:00',days:[1,2,3,4,5]});
+  expect((await api(`/api/automations/${def.id}/script`)).source).toContain('refresh_github_if_stale = True');
+  await api('/api/automations/'+def.id,undefined,'DELETE');
+});

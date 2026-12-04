@@ -153,19 +153,19 @@ fn tools(a: &mail::Access, session: bool, tasks_enabled: bool, orchestrates: boo
         tools.push(tool("run_automation","Run an existing automation in this project. Reuse requestId on retry. No grant is inherited by the run.",json!({"automationId":{"type":"string"},"requestId":{"type":"string","maxLength":50}}),&["automationId","requestId"]));
     }
     if a.manage_automations {
-        let workflow = json!({"type":"object","description":"Recipe: {version:1, trigger:{kind:'manual'} or {kind:'schedule',timeZone:'Europe/Berlin',at:'09:30',days:[1..7 ISO weekdays],missed:'skip'|'runOnce'} or {kind:'once',timeZone,at:'YYYY-MM-DDTHH:MM' local, 1 minute to 1 year ahead,missed,afterRun:'complete' (pause, keep) |'delete'} or {kind:'script',script:'github_review.star',handler:'default',parameters:{host:'github.com',repo:'owner/repo',account:'login'}} (requires an enabled main-host account; unattended dispatch also requires promptSessions; ambiguous session matches are skipped), steps:[{kind:'agent',text}] (1-20, run in order in one turn)}. See docs/SCHEDULED-AUTOMATIONS.md."});
+        let workflow = json!({"type":"object","description":"Recipe: {version:1, trigger:{kind:'manual'} or {kind:'schedule',timeZone:'Europe/Berlin',at:'09:30',days:[1..7 ISO weekdays],missed:'skip'|'runOnce'} or {kind:'once',timeZone,at:'YYYY-MM-DDTHH:MM' local, 1 minute to 1 year ahead,missed,afterRun:'complete' (pause, keep) |'delete'} or {kind:'script',script:'github_review.star',handler:'default',parameters:{host:'github.com',repo:'owner/repo',account:'login'}} (requires an enabled main-host account; unattended dispatch also requires promptSessions; ambiguous session matches are skipped), steps:[{kind:'agent',text}] or one {kind:'message',recipient:'orchestrator' or session ID/URI,text} to queue input on an existing session (1-20, run in order in one turn)}. See docs/SCHEDULED-AUTOMATIONS.md."});
         let fields = |update: bool| {
             let mut provider_choices: Vec<&str> = agentworks_runtime::remote::PROVIDERS.to_vec();
             provider_choices.push("auto");
-            let mut p = json!({"requestId":{"type":"string","maxLength":100},"name":{"type":"string","maxLength":80},"provider":{"type":"string","enum":provider_choices},"model":{"type":"string"},"modelProvider":{"type":"string"},"cwd":{"type":"string","description":"Run directory on your host; must be inside its allowed roots."},"enabled":{"type":"boolean","default":true},"prompt":{"type":"string","description":"Single instruction; use workflow for steps or a schedule."},"workflow":workflow.clone()});
+            let mut p = json!({"requestId":{"type":"string","maxLength":100},"name":{"type":"string","maxLength":80},"provider":{"type":"string","enum":provider_choices},"model":{"type":"string"},"modelProvider":{"type":"string"},"cwd":{"type":"string","description":"Run directory on your host; must be inside its allowed roots."},"enabled":{"type":"boolean","default":true},"source":{"type":"string","description":"Self-contained Starlark automation source. Use agent.register_schedule for time-based handlers; configuration comes from registered settings."},"scriptName":{"type":"string"},"prompt":{"type":"string","description":"Single instruction; use workflow for steps or a schedule."},"workflow":workflow.clone()});
             if update {
                 p["automationId"] = json!({"type":"string"});
                 p["revision"] = json!({"type":"integer","description":"Revision from get_automation; a stale revision is rejected."});
             }
             p
         };
-        tools.push(tool("create_automation", "Create an automation in this project on your host. Requires manageAutomations and startSessions. Scheduled runs act on your authority and are skipped if you lose those grants or leave the project. Runs inherit no grants. Reuse requestId only for an identical retry.", fields(false), &["requestId","name","provider","cwd"]));
-        tools.push(tool("update_automation", "Replace an agent-created automation's definition. Pass the current revision. Reuse requestId only for an identical retry.", fields(true), &["requestId","automationId","revision","name","provider","cwd"]));
+        tools.push(tool("create_automation", "Create an automation in this project on your host. Supply source (self-contained Starlark), or name/provider/cwd with prompt or workflow. Requires manageAutomations and startSessions. Scheduled runs act on your current authority. Orchestrator management access follows the live slot; its execution grants are still required. Other authors must keep their grants and project membership. Runs inherit no grants. Reuse requestId only for an identical retry.", fields(false), &["requestId"]));
+        tools.push(tool("update_automation", "Replace an agent-created automation's definition. Pass the current revision. Reuse requestId only for an identical retry.", fields(true), &["requestId","automationId","revision"]));
         tools.push(tool("set_automation_enabled", "Pause (enabled=false) any project automation, or resume an agent-created one. Resuming never runs occurrences missed while paused.", json!({"requestId":{"type":"string","maxLength":100},"automationId":{"type":"string"},"enabled":{"type":"boolean"}}), &["requestId","automationId","enabled"]));
         tools.push(tool(
             "delete_automation",
@@ -189,6 +189,10 @@ fn scope_everywhere(tools: &mut [Value]) {
         "update_task",
         "delete_task",
         "list_automations",
+        "create_automation",
+        "update_automation",
+        "set_automation_enabled",
+        "delete_automation",
     ];
     for t in tools.iter_mut() {
         let name = t["name"].as_str().unwrap_or_default().to_owned();
@@ -201,8 +205,11 @@ fn scope_everywhere(tools: &mut [Value]) {
             t["description"] = json!(d);
         }
         if NAMED.contains(&name.as_str()) {
-            let required = name != "get_task" && name != "update_task" && name != "delete_task";
-            t["inputSchema"]["properties"]["project"] = json!({"type":"string","description":if required {"Project slug or ID from list_projects."} else {"Project slug or ID; optional when taskId is a task URI."}});
+            let required = matches!(
+                name.as_str(),
+                "list_tasks" | "create_task" | "create_automation"
+            );
+            t["inputSchema"]["properties"]["project"] = json!({"type":"string","description":if required {"Project slug or ID from list_projects."} else {"Project slug or ID; optional for updates/deletion when the target identifies its project."}});
             if required
                 && name != "list_automations"
                 && let Some(r) = t["inputSchema"]["required"].as_array_mut()

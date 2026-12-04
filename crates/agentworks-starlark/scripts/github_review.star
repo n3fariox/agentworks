@@ -2,6 +2,8 @@ load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "parame
 
 def review_requested(ctx: WorkflowContext, event: Event) -> list[Action]:
     pr = event.data["pr"]
+    if pr.get("draft"):
+        return [skip("Draft PR updates are ignored")]
     matches = sessions_for_pr(ctx.sessions, pr, archived = False)
     if event.kind == "pr.pushed":
         author = (pr.get("author") or "").lower()

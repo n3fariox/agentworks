@@ -193,12 +193,16 @@ impl Actor {
 /// Grants are reread on every call, so revocation applies to existing connections.
 pub fn actor_access(app: &App, a: &Actor) -> Result<Access> {
     if a.session.is_some() {
-        return app
+        let mut access = app
             .store
             .lock()
             .unwrap()
             .access(&a.id)
-            .map(imply_coordinator_archive);
+            .map(imply_coordinator_archive)?;
+        if actor_orchestrates(app, a) {
+            access.manage_automations = true;
+        }
+        return Ok(access);
     }
     let id =
         a.id.strip_prefix(crate::controllers::ACTOR_PREFIX)

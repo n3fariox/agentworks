@@ -193,3 +193,5 @@ body.menu-open main>header,body:is([data-workspace-view=sessions],[data-workspac
   .repo-modal-footer{padding:12px 18px}
   .repo-modal-footer button,.workspace-info-actions button{min-height:44px}
 }
+
+.run-status.delivered{background:#202e27;color:#a6d4b2}.run-status.delivery_pending{background:#292334;color:#d6c6ff}.run-status.delivery_failed{background:#302026;color:#e6a7af}
