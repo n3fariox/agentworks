@@ -1,3 +1,13 @@
+import {localState} from './hosting.js';
+
+const defaultFontSize=14,minFontSize=8,maxFontSize=32;
+let fontSize=defaultFontSize;
+try{
+  const saved=Number(localState.getItem('agentworks-terminal-font-size'));
+  if(Number.isInteger(saved)&&saved>=minFontSize&&saved<=maxFontSize)fontSize=saved;
+}catch{}
+const zoomViews=new Set();
+
 // The browser can disconnect freely; the service owns the shell and emulator.
 // Presentation frames repaint physical rows, so xterm cannot infer soft wraps.
 // Some sign-in CLIs also hard-wrap URLs with a one/two-cell inset. Only join
@@ -34,6 +44,23 @@ export function setupTerminal({$,api,getActive,socketUrl,tabs=true,onSelect=()=>
   let current=null, terminal=null, socket=null, timer=null, observer=null, generation=0, ready=false, exited=false;
   const selected=new Map();
   let renderQueue=[],writing=false,alternate=false,historyStart=0,historyEpoch=null;
+  const zoom=document.createElement('div');zoom.className='terminal-zoom';zoom.setAttribute('role','group');zoom.setAttribute('aria-label','Terminal zoom');
+  zoom.innerHTML='<button type="button" class="text-button" aria-label="Zoom out terminal" title="Zoom out terminal">−</button><button type="button" class="text-button" aria-label="Reset terminal zoom" title="Reset terminal zoom to 100%"></button><button type="button" class="text-button" aria-label="Zoom in terminal" title="Zoom in terminal">+</button>';
+  $('terminal-status').after(zoom);
+  const [zoomOut,zoomReset,zoomIn]=zoom.children;
+  function updateZoom(){
+    zoomOut.disabled=fontSize===minFontSize;zoomIn.disabled=fontSize===maxFontSize;
+    zoomReset.textContent=Math.round(fontSize/defaultFontSize*100)+'%';
+    $('terminal-cell-measure').style.fontSize=fontSize+'px';
+    if(terminal){terminal.options.fontSize=fontSize;requestAnimationFrame(fit);}
+  }
+  function setZoom(size){
+    fontSize=Math.max(minFontSize,Math.min(maxFontSize,size));
+    try{localState.setItem('agentworks-terminal-font-size',String(fontSize));}catch{}
+    for(const update of zoomViews)update();
+  }
+  zoomOut.onclick=()=>setZoom(fontSize-1);zoomIn.onclick=()=>setZoom(fontSize+1);zoomReset.onclick=()=>setZoom(defaultFontSize);
+  zoomViews.add(updateZoom);updateZoom();
   function send(value){if(socket?.readyState===WebSocket.OPEN)socket.send(JSON.stringify(value));}
   function status(text){$('terminal-status').textContent=text;}
   function dispose(){generation++;clearTimeout(timer);timer=null;observer?.disconnect();observer=null;if(socket){socket.onclose=null;socket.close();socket=null;}terminal?.dispose();terminal=null;ready=false;exited=false;if($('terminal-stop'))$('terminal-stop').disabled=true;renderQueue=[];writing=false;alternate=false;historyStart=0;historyEpoch=null;}
@@ -106,7 +133,7 @@ export function setupTerminal({$,api,getActive,socketUrl,tabs=true,onSelect=()=>
       if(opened.available===false){status('No saved terminal for this archived session');return;}
       if(gen!==generation)return;
       $('terminal-surface').replaceChildren();$('terminal-surface').classList.remove('terminal-readonly');
-      terminal=new Terminal({fontFamily:'ui-monospace, SFMono-Regular, Menlo, monospace',fontSize:14,lineHeight:1.2,scrollback:10000,cursorBlink:true,theme:{background:'#101218',foreground:'#e2e8f0'}});
+      terminal=new Terminal({fontFamily:'ui-monospace, SFMono-Regular, Menlo, monospace',fontSize,lineHeight:1.2,scrollback:10000,cursorBlink:true,theme:{background:'#101218',foreground:'#e2e8f0'}});
       terminal.open($('terminal-surface'));
       const view=terminal;
       const openUrl=(event,url)=>{if(!view.hasSelection())window.open(url,'_blank','noopener,noreferrer');};
