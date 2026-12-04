@@ -540,6 +540,9 @@ async fn tick(app: &App) -> Result<()> {
             Err(e) => errors.push(e),
             Ok(recipes) => {
                 for recipe in recipes {
+                    if recipe.schedule.is_some() {
+                        continue;
+                    }
                     let name = trigger_name(&recipe).to_owned();
                     // Membership and pushes fail independently: pushes need no search.
                     let membership = if recipe.scope.assigned || recipe.scope.review_requested {
@@ -609,6 +612,22 @@ async fn tick(app: &App) -> Result<()> {
                 }
             }
         }
+        // Read every undecided event's cache before taking lifecycle locks.
+        // Even cache-only reads can wait behind a dashboard network refresh.
+        // Prepared actions replay their saved decision without touching GitHub.
+        let pending = app
+            .store
+            .lock()
+            .unwrap()
+            .pending_review_events(&def.id, def.revision)?;
+        let mut contexts = HashMap::new();
+        if author_permits(app, &def).is_ok() {
+            for (id, payload) in &pending {
+                if !app.store.lock().unwrap().review_prepared(id)? {
+                    contexts.insert(id.clone(), event_pr_context(app, &def, payload, true).await);
+                }
+            }
+        }
         let _communication = app.communication_lock.lock().await;
         let _run = app.run_lock.lock().await;
         if crate::service_restart::allow_start(app).is_err() {
@@ -628,12 +647,21 @@ async fn tick(app: &App) -> Result<()> {
             now() as i64,
             (!errors.is_empty()).then(|| errors.join("; ")).as_deref(),
         )?;
-        let pending = app
-            .store
-            .lock()
-            .unwrap()
-            .pending_review_events(&def.id, def.revision)?;
-        for (id, payload) in pending {
+        for (id, mut payload) in pending {
+            match contexts.remove(&id) {
+                Some(Ok(context)) => payload["prContext"] = context,
+                Some(Err(error)) => {
+                    finish(
+                        app,
+                        &id,
+                        "skipped",
+                        &format!("PR snapshot failed: {error}"),
+                        None,
+                    )?;
+                    continue;
+                }
+                None => {}
+            }
             dispatch(app, &def, &id, &payload).await?;
         }
     }
@@ -645,7 +673,39 @@ fn finish(app: &App, id: &str, status: &str, detail: &str, target: Option<&str>)
         .unwrap()
         .finish_review_event(id, status, detail, target)
 }
-async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Result<()> {
+/// Enqueue an occurrence with pinned code before advancing the time cursor.
+/// A crash between those writes repeats the same ID, never the script's effects.
+pub(super) fn queue_scheduled(
+    app: &App,
+    def: &Definition,
+    request: &str,
+) -> mail::Result<(String, bool)> {
+    let recipe = scripts::resolve(
+        &app.store.lock().unwrap(),
+        &app.scripts.engine(),
+        trigger(def).ok_or_else(|| invalid("Missing script binding"))?,
+    )
+    .map_err(|e| invalid(&e))?;
+    if recipe.schedule.is_none() {
+        return Err(invalid("This script has no time-based trigger"));
+    }
+    let hash = agentworks_starlark::engine::content_hash(&format!(
+        "{}:{}:{request}",
+        def.id, def.revision
+    ));
+    let id = format!("time-{}", &hash[..32]);
+    let payload = json!({"kind":"schedule","scheduledFor":request.strip_prefix("schedule:").and_then(|s|s.parse::<i64>().ok()),
+        "subscription":recipe.scope,"recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name(&recipe)}});
+    let inserted = app
+        .store
+        .lock()
+        .unwrap()
+        .queue_script_occurrence(&id, &def.id, def.revision, &payload, now())
+        .map_err(storage)?;
+    Ok((id, !inserted))
+}
+
+fn event_recipe(app: &App, def: &Definition, payload: &Value) -> Result<scripts::Resolved> {
     let source = payload["recipe"]["source"]
         .as_str()
         .ok_or("Missing pinned script source")?;
@@ -657,24 +717,107 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
     if payload["recipe"]["hash"] != recipe.script.hash {
         return Err("Pinned script hash does not match source".into());
     }
-    let pr = &payload["pr"];
-    // Read-only snapshot. Effects are authorized against live sessions later.
-    let rows = crate::github::matching_sessions(
+    Ok(recipe)
+}
+async fn event_pr_context(
+    app: &App,
+    def: &Definition,
+    payload: &Value,
+    allow_refresh: bool,
+) -> Result<Value> {
+    let recipe = event_recipe(app, def, payload)?;
+    let refresh = recipe.schedule.is_some()
+        && recipe.script.automation_trigger.as_ref().unwrap()["refreshGithubIfStale"] == true;
+    let scope = &recipe.scope;
+    crate::github::automation_pulls(
         app,
-        &crate::github::SessionQuery {
-            host: pr["host"].as_str().ok_or("Missing PR host")?.into(),
-            owner: pr["owner"].as_str().ok_or("Missing PR owner")?.into(),
-            repo: pr["repo"].as_str().ok_or("Missing PR repository")?.into(),
-            number: pr["number"].as_u64().ok_or("Missing PR number")?,
-        },
+        &scope.host,
+        &scope.login,
+        &scope.owner,
+        &scope.repo,
+        allow_refresh && refresh,
     )
-    .map_err(|(_, e)| e)?;
-    let sessions:Vec<_>=rows.into_iter().filter(|r|r["session"]["projectId"].as_str()==def.project_id.as_deref()).map(|r|{
+    .await
+    .map_err(|(_, message)| message.into())
+}
+fn scheduled_sessions(app: &App, def: &Definition, prs: &mut Value) -> Result<Vec<Value>> {
+    let everywhere = def
+        .created_by
+        .as_ref()
+        .and_then(|author| app.sessions.lock().unwrap().get(&author.id).cloned())
+        .is_some_and(|session| mail::orchestrates(app, &session));
+    let mut sessions = std::collections::BTreeMap::<String, Value>::new();
+    for row in prs["rows"].as_array_mut().into_iter().flatten() {
+        let repository = &row["repository"];
+        let identity = json!({"host":repository["host"],"owner":repository["owner"],"repo":repository["name"],"number":row["pr"]["number"]});
+        let query = crate::github::SessionQuery {
+            host: identity["host"].as_str().ok_or("Missing PR host")?.into(),
+            owner: identity["owner"].as_str().ok_or("Missing PR owner")?.into(),
+            repo: identity["repo"]
+                .as_str()
+                .ok_or("Missing PR repository")?
+                .into(),
+            number: identity["number"].as_u64().ok_or("Missing PR number")?,
+        };
+        let matches = crate::github::matching_sessions(app, &query).map_err(|(_, e)| e)?;
+        let mut refs = Vec::new();
+        for found in matches {
+            let session = &found["session"];
+            if session["archived"] == true
+                || (!everywhere && session["projectId"].as_str() != def.project_id.as_deref())
+            {
+                continue;
+            }
+            let id = session["id"].as_str().ok_or("Missing session ID")?;
+            refs.push(json!({"id":id,"uri":mail::session_uri(id)}));
+            let entry = sessions.entry(id.into()).or_insert_with(|| json!({"id":id,"uri":mail::session_uri(id),"title":session["title"],"archived":false,"status":session["status"],"projectId":session["projectId"],"hostId":session["hostId"],"pullRequests":[]}));
+            entry["pullRequests"]
+                .as_array_mut()
+                .unwrap()
+                .push(identity.clone());
+        }
+        row["sessions"] = json!(refs);
+    }
+    let sessions: Vec<_> = sessions.into_values().collect();
+    if serde_json::to_vec(&sessions)?.len() > 8 * 1024 {
+        prs["complete"] = json!(false);
+        prs["sessionsComplete"] = json!(false);
+        for row in prs["rows"].as_array_mut().into_iter().flatten() {
+            row["sessions"] = json!([]);
+        }
+        return Ok(Vec::new());
+    }
+    prs["sessionsComplete"] = json!(true);
+    Ok(sessions)
+}
+
+async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Result<()> {
+    let recipe = event_recipe(app, def, payload)?;
+    let mut prs = match payload.get("prContext") {
+        Some(context) => context.clone(),
+        None => return Err("Missing PR snapshot prepared outside lifecycle locks".into()),
+    };
+    let sessions = if payload["kind"] == "schedule" {
+        scheduled_sessions(app, def, &mut prs)?
+    } else {
+        let pr = &payload["pr"];
+        let rows = crate::github::matching_sessions(
+            app,
+            &crate::github::SessionQuery {
+                host: pr["host"].as_str().ok_or("Missing PR host")?.into(),
+                owner: pr["owner"].as_str().ok_or("Missing PR owner")?.into(),
+                repo: pr["repo"].as_str().ok_or("Missing PR repository")?.into(),
+                number: pr["number"].as_u64().ok_or("Missing PR number")?,
+            },
+        )
+        .map_err(|(_, e)| e)?;
+        let sessions:Vec<_>=rows.into_iter().filter(|r|r["session"]["projectId"].as_str()==def.project_id.as_deref()).map(|r|{
         let s=&r["session"];
         json!({"id":s["id"],"title":s["title"],"archived":s["archived"],"status":s["status"],"provider":s["provider"],"cwd":s["cwd"],"hostId":s["hostId"],"projectId":s["projectId"],"pullRequests":[{"host":pr["host"],"owner":pr["owner"],"repo":pr["repo"],"number":pr["number"]}]})
     }).collect();
-    let ctx = json!({"workflow":id,"owner":def.created_by.as_ref().map(|a|a.id.as_str()).unwrap_or("human"),"state":{},"parameters":trigger(def).unwrap().parameters,"instructions":def.prompt,"settings":{"provider":def.provider,"cwd":def.cwd,"projectId":def.project_id,"hostId":def.host_id,"model":def.model,"modelProvider":def.model_provider,"title":def.name},"sessions":sessions});
-    let mut ctx = ctx;
+        sessions
+    };
+    let mut ctx = json!({"workflow":id,"owner":def.created_by.as_ref().map(|a|a.id.as_str()).unwrap_or("human"),"state":{},"parameters":trigger(def).unwrap().parameters,"instructions":def.prompt,"settings":{"provider":def.provider,"cwd":def.cwd,"projectId":def.project_id,"hostId":def.host_id,"model":def.model,"modelProvider":def.model_provider,"title":def.name},"sessions":sessions,"prs":prs});
     let descriptor = recipe.script.automation_trigger.as_ref().unwrap();
     if descriptor["settings"].is_object() {
         ctx["settings"] = descriptor["settings"].clone();
@@ -690,7 +833,11 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
         } else {
             "pr.assigned_to_me"
         });
-    let mut data = json!({"pr":payload["pr"],"assigned":payload["assigned"],"reviewRequested":payload["reviewRequested"],"initial":payload["initial"],"subscription":payload["subscription"]});
+    let mut data = if kind == "schedule" {
+        json!({"scheduledFor":payload["scheduledFor"]})
+    } else {
+        json!({"pr":payload["pr"],"assigned":payload["assigned"],"reviewRequested":payload["reviewRequested"],"initial":payload["initial"],"subscription":payload["subscription"]})
+    };
     if kind == "pr.pushed" {
         data["before"] = payload["before"].clone();
         data["checkedOut"] = payload["checkedOut"].clone();
@@ -698,6 +845,7 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
         data["pushReviewed"] = json!(true);
     }
     let event = json!({"id":id,"kind":kind,"data":data});
+    let pr_context = ctx["prs"].clone();
     let engine = app.scripts.engine();
     let script = recipe.script.clone();
     let (value, _) = tokio::task::spawn_blocking(move || engine.call(&script, &ctx, &event))
@@ -724,14 +872,24 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
         }
     }
     // Validate every proposed effect before accepting any of them.
-    for effect in &effects {
+    for effect in &mut effects {
         validate_effect(app, def, effect)?;
+        if effect.kind == "queue_input" {
+            // Persist the resolved recipient with the decision before any effect.
+            // A retry must never redirect an already queued message to a replacement slot.
+            effect.target = Some(
+                super::delivery_target(app, def, effect.target.as_deref().unwrap())
+                    .map_err(|(_, e)| e)?
+                    .id
+                    .clone(),
+            );
+        }
     }
     let actions = effects
         .iter()
         .map(|effect| Ok((effect.key.clone(), serde_json::to_string(effect)?)))
         .collect::<Result<Vec<_>>>()?;
-    let decision = json!({"script":recipe.script.name,"hash":recipe.script.hash,"state":value["state"],"actions":effects});
+    let decision = json!({"script":recipe.script.name,"hash":recipe.script.hash,"state":value["state"],"prContext":pr_context,"actions":effects});
     app.store
         .lock()
         .unwrap()
@@ -743,12 +901,8 @@ fn validate_effect(
     effect: &scripts::Effect,
 ) -> std::result::Result<(), String> {
     if effect.kind == "queue_input" {
-        let target = crate::session(app, effect.target.as_deref().ok_or("Missing target")?)
+        super::delivery_target(app, def, effect.target.as_deref().ok_or("Missing target")?)
             .map_err(|(_, e)| e)?;
-        let data = target.data.lock().unwrap();
-        if data.lifecycle.archived || data.project_id != def.project_id {
-            return Err("The selected session was archived or moved to another project".into());
-        }
     }
     if effect.kind == "start_session" {
         let settings: scripts::Settings =
@@ -882,6 +1036,7 @@ async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Res
         target.as_deref(),
     )
 }
+#[derive(Debug)]
 struct EffectFailure {
     reason: String,
     retry: bool,
@@ -908,17 +1063,12 @@ async fn perform(
 ) -> std::result::Result<String, EffectFailure> {
     let request = format!("github:{id}:{key}");
     if effect.kind == "queue_input" {
-        let target = effect.target.as_deref().ok_or("Missing target")?;
-        let s = crate::session(app, target).map_err(|(status, reason)| EffectFailure {
-            reason,
-            retry: status.is_server_error(),
-        })?;
-        {
-            let d = s.data.lock().unwrap();
-            if d.lifecycle.archived || d.project_id != def.project_id {
-                return Err("The selected session was archived or moved to another project".into());
-            }
-        }
+        let s = super::delivery_target(app, def, effect.target.as_deref().ok_or("Missing target")?)
+            .map_err(|(status, reason)| EffectFailure {
+                reason,
+                retry: status.is_server_error(),
+            })?;
+        let target = s.id.as_str();
         let _ = crate::input_queue::enqueue_locked(
             app,
             target,
@@ -1162,7 +1312,9 @@ mod tests {
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
         f.s.data.lock().unwrap().status = "idle".into();
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
         let runs = f
             .app
@@ -1189,7 +1341,9 @@ mod tests {
                 [&id],
             )
             .unwrap();
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
         observe_app(&f.app, &def, &json!({}), 3);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"b".repeat(40)), 4);
@@ -1199,7 +1353,9 @@ mod tests {
             d.status = "running".into();
             d.input_queue.ready = false;
         }
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         let d = f.s.data.lock().unwrap();
         assert_eq!(d.input_queue.items.len(), 2);
         drop(d);
@@ -1235,7 +1391,9 @@ mod tests {
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         let runs = f
             .app
             .store
@@ -1265,7 +1423,9 @@ mod tests {
         observe_app(&f.app, &def, &json!({}), 3);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 4);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
     }
     #[tokio::test]
@@ -1286,7 +1446,9 @@ mod tests {
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, false, true, &sha), 2);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         let runs = f
             .app
             .store
@@ -1328,13 +1490,17 @@ mod tests {
                 [&id],
             )
             .unwrap();
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.app.sessions.lock().unwrap().len(), n);
         // Another PR starts while this review is still alive.
         observe_app(&f.app, &def, &json!({}), 3);
         observe_app(&f.app, &def, &snapshot(18, true, false, &sha), 4);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.app.sessions.lock().unwrap().len(), n + 1);
         assert!(
             f.app
@@ -1461,7 +1627,9 @@ mod tests {
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         let runs = f
             .app
             .store
@@ -1487,7 +1655,9 @@ mod tests {
         observe_app(&f.app, &def, &json!({}), 3);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"b".repeat(40)), 4);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
     }
     #[tokio::test]
@@ -1528,6 +1698,18 @@ mod tests {
                 .contains("project deleted")
         );
     }
+    async fn dispatch_with_snapshot(
+        app: &App,
+        def: &Definition,
+        id: &str,
+        payload: &Value,
+    ) -> Result<()> {
+        let mut payload = payload.clone();
+        if payload.get("prContext").is_none() && !app.store.lock().unwrap().review_prepared(id)? {
+            payload["prContext"] = event_pr_context(app, def, &payload, false).await?;
+        }
+        dispatch(app, def, id, &payload).await
+    }
     fn custom_source(body: &str, events: &str) -> String {
         format!(
             r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "parameter", "sessions_for_pr", "queue_input", "start_session", "skip")
@@ -1562,6 +1744,241 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
             .unwrap();
     }
     #[tokio::test]
+    async fn prepared_snapshot_dispatch_does_not_wait_for_the_github_hub() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let def = configure(&f);
+        observe_app(&f.app, &def, &json!({}), 1);
+        observe_app(&f.app, &def, &snapshot(17, true, true, "a"), 2);
+        let (id, mut payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        payload["prContext"] = event_pr_context(&f.app, &def, &payload, false)
+            .await
+            .unwrap();
+        let _communication = f.app.communication_lock.lock().await;
+        let _run = f.app.run_lock.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            f.app
+                .github
+                .with_cache_locked(dispatch(&f.app, &def, &id, &payload)),
+        )
+        .await
+        .expect("dispatch waited on GitHub while holding lifecycle locks")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn weekday_script_scans_cached_prs_and_messages_the_orchestrator_once() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        configure(&f);
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .delete_automation("review", None)
+            .unwrap();
+        attach(&f.app, &f.s.id, 17);
+        let Json(orchestrator) = create_session(
+            State(f.app.clone()),
+            Json(Create {
+                provider: "demo".into(),
+                cwd: f.s.cwd().to_string_lossy().into_owned(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let orchestrator = crate::session(&f.app, orchestrator["id"].as_str().unwrap()).unwrap();
+        f.app.catalog.lock().unwrap().data.orchestrator = Some(orchestrator.id.clone());
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_access(&orchestrator.id, &mail::Role::Coordinator.access())
+            .unwrap();
+        // Another repository and project, discovered through the orchestrator's scope.
+        f.app
+            .catalog
+            .lock()
+            .unwrap()
+            .data
+            .projects
+            .push(serde_json::from_value(json!({"id":"q","name":"Other project"})).unwrap());
+        let Json(second) = create_session(
+            State(f.app.clone()),
+            Json(Create {
+                provider: "demo".into(),
+                cwd: f.s.cwd().to_string_lossy().into_owned(),
+                project_id: Some("q".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let second_id = second["id"].as_str().unwrap();
+        f.app.catalog.lock().unwrap().data.github.links.insert(
+            second_id.into(),
+            vec![crate::github::Link {
+                host: "github.com".into(),
+                owner: "team".into(),
+                repo: "other".into(),
+                number: 18,
+                kind: "pullRequest".into(),
+            }],
+        );
+        let source = agentworks_starlark::PR_STATUS_DAILY_SCRIPT
+            .replace("\"codex\"", "\"demo\"")
+            .replace(
+                "\"/path/to/repo\"",
+                &json!(f.s.cwd().to_string_lossy()).to_string(),
+            )
+            .replace("YOUR_PROJECT_ID", "p")
+            .replace("YOUR_GITHUB_LOGIN", "fixture")
+            .replace("America/Chicago", "UTC");
+        let actor = mail::Actor::of(&orchestrator);
+        let made = crate::automations::agent(&f.app,&actor,"create_automation",json!({"requestId":"morning","project":"p","source":source,"scriptName":"morning.star"})).await.unwrap();
+        let id = made["id"].as_str().unwrap();
+        assert_eq!(made["scriptSchedule"]["at"], "08:00");
+        assert!(made["nextRun"].is_number());
+        let row = |repo, number| json!({"repository":{"host":"github.com","owner":"team","name":repo},"pr":{"number":number,"state":"OPEN","url":format!("https://github.com/team/{repo}/pull/{number}"),"title":"Example PR"},"authored":true,"assigned":false,"reviewRequested":false});
+        f.app
+            .github
+            .seed_browser(
+                "github.com",
+                "fixture",
+                json!([row("repo", 17), row("other", 18)]),
+            )
+            .await;
+        let slot = "2026-12-02T08:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .arm_schedule(id, slot - 60_000)
+            .unwrap();
+        super::super::dispatch(&f.app, id, slot).await.unwrap();
+        super::super::dispatch(&f.app, id, slot + 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            events(&f.app.store.lock().unwrap().test_connection()).len(),
+            1
+        );
+        tick(&f.app).await.unwrap();
+        tick(&f.app).await.unwrap();
+        let data = orchestrator.data.lock().unwrap();
+        assert_eq!(data.input_queue.items.len(), 1);
+        let prompt = &data.input_queue.items[0].text;
+        assert!(prompt.contains("/repo/pull/17") && prompt.contains("/other/pull/18"));
+        assert!(prompt.contains(&f.s.id) && prompt.contains(second_id));
+        drop(data);
+        let runs = f.app.store.lock().unwrap().automation_runs(id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], "completed");
+        assert_eq!(runs[0]["scheduledFor"], slot);
+        // Manual runs use the same event ledger and replay request IDs.
+        let first = crate::automations::start(&f.app, id.into(), "manual".into(), None, "Test")
+            .await
+            .unwrap()
+            .0;
+        let again = crate::automations::start(&f.app, id.into(), "manual".into(), None, "Test")
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(first["eventId"], again["eventId"]);
+        assert_eq!(again["duplicate"], true);
+        let mut changed = f.app.store.lock().unwrap().automation(id).unwrap().unwrap();
+        changed.revision += 1;
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation(&changed, None, None)
+            .unwrap();
+        let revised = crate::automations::start(&f.app, id.into(), "manual".into(), None, "Test")
+            .await
+            .unwrap()
+            .0;
+        assert_ne!(first["eventId"], revised["eventId"]);
+        assert_eq!(revised["duplicate"], false);
+    }
+
+    #[tokio::test]
+    async fn script_receives_and_persists_the_pr_snapshot_used_for_its_decision() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let def = configure(&f);
+        attach(&f.app, &f.s.id, 17);
+        save_recipe(
+            &f.app,
+            &custom_source(
+                "    if ctx.prs[\"stale\"]:\n        return [skip(\"PR cache is stale\")]\n    return [queue_input(ctx.sessions[0], \"Cached PRs: \" + str(len(ctx.prs[\"rows\"])))]",
+                "[\"pr.review_requested\"]",
+            ),
+        );
+        observe_app(&f.app, &def, &json!({}), 1);
+        observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
+        let (id, mut payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        payload["prContext"] = json!({"rows":[{"pr":{"number":17}}],"fetchedAt":123,"stale":false,"complete":true,"error":null});
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.s.data.lock().unwrap().input_queue.items[0].text,
+            "Cached PRs: 1"
+        );
+        let action: String = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .test_connection()
+            .query_row(
+                "SELECT action FROM automation_events WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let decision: Value = serde_json::from_str(&action).unwrap();
+        assert_eq!(decision["prContext"], payload["prContext"]);
+        // Replaying an accepted decision cannot substitute a later cache snapshot.
+        payload["prContext"]["stale"] = json!(true);
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
+        assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn script_messages_queue_on_the_current_orchestrator() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let def = configure(&f);
+        let Json(created) = create_session(
+            State(f.app.clone()),
+            Json(Create {
+                provider: "demo".into(),
+                cwd: def.cwd.clone(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let target_id = created["id"].as_str().unwrap();
+        f.app.catalog.lock().unwrap().data.orchestrator = Some(target_id.into());
+        let effect: scripts::Effect = serde_json::from_value(json!({"kind":"queue_input","key":"notify","target":"orchestrator","prompt":"PR needs a status report"})).unwrap();
+        validate_effect(&f.app, &def, &effect).unwrap();
+        perform(&f.app, &def, "event", "notify", &effect)
+            .await
+            .unwrap();
+        perform(&f.app, &def, "event", "notify", &effect)
+            .await
+            .unwrap();
+        let target = crate::session(&f.app, target_id).unwrap();
+        assert_eq!(target.data.lock().unwrap().input_queue.items.len(), 1);
+    }
+
+    #[tokio::test]
     async fn script_owns_registration_routing_composition_and_pinned_replay() {
         let f = crate::github_tracking::tests::Fixture::new().await;
         let def = configure(&f);
@@ -1584,7 +2001,9 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
                 "[\"pr.review_requested\"]",
             ),
         );
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(
             f.s.data
                 .lock()
@@ -1618,12 +2037,16 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
                 [&id],
             )
             .unwrap();
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 2);
         observe_app(&f.app, &def, &json!({}), 4);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"b".repeat(40)), 5);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 2);
         assert!(
             f.app
@@ -1650,7 +2073,9 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert!(f.s.data.lock().unwrap().input_queue.items.is_empty());
         assert_eq!(f.app.sessions.lock().unwrap().len(), 1);
         let runs = f
@@ -1707,7 +2132,9 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &sha), 2);
         let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         let run = f
             .app
             .store
@@ -1920,7 +2347,9 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         assert_eq!(payload["pr"]["headSha"], json!(b));
         assert_eq!(payload["pr"]["author"], "octocat");
         f.s.data.lock().unwrap().status = "idle".into();
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         let prompt = f.s.data.lock().unwrap().input_queue.items[0].text.clone();
         assert!(prompt.starts_with("GitHub PR push: https://github.com/team/repo/pull/17"));
         assert!(prompt.contains(&a) && prompt.contains(&b));
@@ -1939,7 +2368,9 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         let (id, payload) = pushes(&f).remove(1);
         assert_eq!(payload["checkedOut"], json!([me]));
         assert_eq!(payload["pr"]["author"], "octocat");
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
         let runs = f
             .app
@@ -1975,7 +2406,9 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         let (id, payload) = pushes(&f).remove(0);
         assert_eq!(payload["checkedOut"], json!([author]));
         f.s.data.lock().unwrap().status = "idle".into();
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         let queued = |id: &str| {
             crate::session(&f.app, id)
                 .unwrap()
@@ -2055,7 +2488,9 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
         };
         // The only matching session pushed: nothing is queued.
         let payload = event("alone", json!([author]));
-        dispatch(&f.app, &def, "alone", &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, "alone", &payload)
+            .await
+            .unwrap();
         assert_eq!(queued(&author), 0);
         let runs = f
             .app
@@ -2085,7 +2520,9 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
             }],
         );
         let payload = event("both", json!([author]));
-        dispatch(&f.app, &def, "both", &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, "both", &payload)
+            .await
+            .unwrap();
         assert_eq!((queued(&author), queued(&reviewer)), (0, 1));
     }
     #[tokio::test]
@@ -2215,7 +2652,9 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
         poll(&f, &def, Some(&none), 2).await;
         let (id, payload) = pushes(&f).remove(0);
         f.s.data.lock().unwrap().status = "idle".into();
-        dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &payload)
+            .await
+            .unwrap();
         // Then re-requests review of that same head, while the cached search
         // still reports the head before the push: it reviews b, already sent,
         // so it is skipped.
@@ -2227,7 +2666,9 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
             (json!("pr.review_requested"), json!(true))
         );
         assert_eq!(request["pr"]["headSha"], json!(b));
-        dispatch(&f.app, &def, &id, &request).await.unwrap();
+        dispatch_with_snapshot(&f.app, &def, &id, &request)
+            .await
+            .unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
         // A push and a request in the same poll: one occurrence, reviewing the
         // newer head tracking saw rather than the cached search's.

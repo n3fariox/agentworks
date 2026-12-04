@@ -13,7 +13,7 @@ const port=process.env.AGENTWORKS_ORCHESTRATOR_PORT||'4377',base=`http://127.0.0
 let server;
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function api(path,body,method=body===undefined?'GET':'POST',code=200){const r=await fetch(base+path,{method,headers:{Origin:base,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const text=await r.text();assert.equal(r.status,code,text);return code===200?JSON.parse(text):text;}
-async function start(){server=spawn(resolve('target/debug/agentworks'),[],{env:{...process.env,AGENTWORKS_BIND:'127.0.0.1',AGENTWORKS_PORT:port,AGENTWORKS_CATALOG_PATH:dir+'/catalog.json',AGENTWORKS_DB_PATH:dir+'/sessions.sqlite3',AGENTWORKS_DEMO_STATE_DIR:dir+'/demo',AGENTWORKS_ROOTS:dir+'/root',AGENTWORKS_ORCHESTRATOR_DIR:dir+'/orchestrator'},stdio:['ignore','inherit','inherit']});for(let i=0;i<80;i++){try{if((await fetch(base+'/api/status')).ok)return;}catch{}await delay(100);}throw new Error('Startup failed');}
+async function start(){server=spawn(process.env.AGENTWORKS_BIN||resolve('target/debug/agentworks'),[],{env:{...process.env,AGENTWORKS_BIND:'127.0.0.1',AGENTWORKS_PORT:port,AGENTWORKS_CATALOG_PATH:dir+'/catalog.json',AGENTWORKS_DB_PATH:dir+'/sessions.sqlite3',AGENTWORKS_DEMO_STATE_DIR:dir+'/demo',AGENTWORKS_ROOTS:dir+'/root',AGENTWORKS_ORCHESTRATOR_DIR:dir+'/orchestrator'},stdio:['ignore','inherit','inherit']});for(let i=0;i<80;i++){try{if((await fetch(base+'/api/status')).ok)return;}catch{}await delay(100);}throw new Error('Startup failed');}
 async function stop(){const exit=once(server,'exit');server.kill('SIGINT');await exit;server=null;}
 async function idle(id){for(let i=0;i<200;i++){const s=await api(`/api/sessions/${id}`);if(s.session.status==='idle')return s;assert.notEqual(s.session.status,'error',JSON.stringify(s));await delay(100);}const last=await api(`/api/sessions/${id}`);throw new Error('Idle timed out '+id+' '+last.session.status+' '+JSON.stringify(last.events.slice(-6).map(e=>[e.kind,JSON.stringify(e.data).slice(0,200)])));}
 async function call(id,name,args={}){await idle(id);const old=await api(`/api/sessions/${id}`);await api(`/api/sessions/${id}/prompt`,{text:`mcp ${name} ${JSON.stringify(args)}`,requestId:crypto.randomUUID()});const s=await idle(id);const result=s.events.filter(e=>e.seq>old.seq&&e.kind==='acp'&&e.data.sessionUpdate==='tool_call_update').at(-1)?.data.rawOutput;assert(result,'Missing MCP result '+name+' '+JSON.stringify(s.events.filter(e=>e.seq>old.seq).map(e=>[e.kind,JSON.stringify(e.data).slice(0,300)])));return result;}
@@ -54,7 +54,7 @@ try{
   await api(`/api/sessions/${o.id}/project`,{projectId:alpha.id},'POST',409);
 
   const tools=names(await call(o.id,'tools/list'));
-  for(const t of ['list_projects','start_session','prompt_session','send_message'])assert(tools.includes(t),t);
+  for(const t of ['list_projects','start_session','prompt_session','send_message','create_automation','update_automation','set_automation_enabled','delete_automation'])assert(tools.includes(t),t);
   const listed=value(await call(o.id,'list_projects')).projects;
   assert.deepEqual(listed.map(p=>p.slug).sort(),[alpha.slug,beta.slug].sort());
   // Tool text speaks of every project, and project-scoped tools take a project.
@@ -70,7 +70,7 @@ try{
   assert(JSON.stringify(value(await call(o.id,'get_task',{taskId:uri}))).includes('Route me'));
   denied(await call(o.id,'list_tasks',{}),400);
 
-  // Automations: listed and run in every project, never ungrouped ones; not edited.
+  // Automations: read, run and managed in any project; never ungrouped ones.
   const job=await api('/api/automations',{name:'Alpha job',provider:'demo',cwd:roots[0],projectId:alpha.id,prompt:'hello'});
   const loose=await api('/api/automations',{name:'Loose job',provider:'demo',cwd:roots[0],projectId:null,prompt:'hello'});
   const autos=value(await call(o.id,'list_automations')).automations;
@@ -79,6 +79,15 @@ try{
   value(await call(o.id,'get_automation',{automationId:job.id}));
   denied(await call(o.id,'run_automation',{automationId:loose.id,requestId:'loose'}));
   denied(await call(o.id,'start_session',{provider:'demo',cwd:roots[0],project:beta.slug,inheritResumePolicy:true,requestId:'resume'}),400);
+
+  // The slot creates and manages definitions by project; ordinary coordinators still need a grant.
+  const managed=value(await call(o.id,'create_automation',{project:beta.slug,requestId:'managed',name:'Morning status',provider:'demo',cwd:roots[0],workflow:{version:1,trigger:{kind:'manual'},steps:[{kind:'message',recipient:'orchestrator',text:'/status'}]}}));
+  assert.equal(managed.projectId,beta.id);
+  const updated=value(await call(o.id,'update_automation',{automationId:managed.id,revision:managed.revision,requestId:'managed-edit',name:'Status follow-up',provider:'demo',cwd:roots[0],prompt:'/status'}));
+  assert.equal(updated.name,'Status follow-up');
+  value(await call(o.id,'set_automation_enabled',{automationId:managed.id,enabled:false,requestId:'managed-pause'}));
+  value(await call(o.id,'delete_automation',{automationId:managed.id,requestId:'managed-delete'}));
+  denied(await call(coord.id,'create_automation',{requestId:'no-management',name:'Denied',provider:'demo',cwd:roots[0],prompt:'x'}));
 
   const seen=value(await call(o.id,'list_sessions'));assert(seen.orchestrates);
   assert(seen.sessions.some(s=>s.id===scratch.id&&s.projectId===null),'ungrouped sessions are listed too');
@@ -149,13 +158,13 @@ try{
     await page.click('#new-orchestrator');await page.waitForSelector('#create-dialog[open]');await delay(300);
     await page.screenshot({path:`${process.env.SCREENSHOT}/orchestrator-new-dialog.png`});await browser.close();
   }
-  // A root above the orchestrator directory: nobody may work there, and no slot starts.
+  // Settings refuse a root above the orchestrator directory before it can expose the slot.
   const settings=await api('/api/settings');
-  await api('/api/settings',{...settings,roots:[dir]},'PUT');
+  await api('/api/settings',{...settings,roots:[dir]},'PUT',400);
   await api('/api/sessions',{provider:'demo',cwd:home,title:'Under a root',projectId:alpha.id},'POST',403);
   await api('/api/sessions',{provider:'demo',cwd:home+'/below',title:'Below, under a root',projectId:alpha.id},'POST',403);
   denied(await call(coord.id,'start_session',{provider:'demo',cwd:home,requestId:'under-root'}));
-  await api('/api/orchestrator',{provider:'demo',requestId:'covered'},'POST',409);
+  assert(!(await api('/api/settings')).roots.includes(dir),'invalid root was saved');
   await api('/api/settings',{...settings,roots:[resolve(dir,'root')]},'PUT');
   // "Always" routing never picks the orchestrator's own harness.
   await api('/api/settings',{...settings,roots:[resolve(dir,'root')],sessionRouting:{...(settings.sessionRouting||{}),mode:'always'}},'PUT');
@@ -163,5 +172,5 @@ try{
   const routed=await api('/api/orchestrator',{provider:'demo',requestId:'always'});
   assert.equal(routed.provider,'demo');assert(!routed.routing,'slot session was routed');
   await idle(routed.id);await api('/api/orchestrator',undefined,'DELETE');
-  console.log('PASS: orchestrator slot create/fork/clear, slot-only directory, guards, mid-turn lock, cross-project and ungrouped reach, grant-gated visibility, directory outside roots, routing skipped for the slot');
+  console.log('PASS: orchestrator slot create/fork/clear, slot-only directory, guards, mid-turn lock, cross-project and ungrouped reach, automation management, grant-gated visibility, directory outside roots, routing skipped for the slot');
 }finally{if(server)await stop();await removeFixture(dir);}

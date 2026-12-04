@@ -306,7 +306,7 @@ impl Store {
         }
         if state.automation.is_some() {
             transaction.execute(
-                "UPDATE automation_runs SET status=?2 WHERE session_id=?1 AND status<>?2",
+                "UPDATE automation_runs SET status=?2 WHERE session_id=?1 AND status<>?2 AND status NOT IN ('delivered','delivery_pending','delivery_failed')",
                 params![id, run_status(state)],
             )?;
         }
@@ -591,7 +591,7 @@ impl Store {
     pub fn automation_runs(&self, id: &str) -> Result<Vec<Value>> {
         let mut stmt=self.connection.prepare("SELECT r.id,r.session_id,r.name,r.provider,r.created,r.status,s.slot,s.detail FROM automation_runs r LEFT JOIN automation_slots s ON s.automation_id=r.automation_id AND s.request_id=r.request_id WHERE r.automation_id=?1 AND NOT EXISTS(SELECT 1 FROM automation_events e WHERE e.automation_id=r.automation_id AND r.request_id LIKE 'github:'||e.id||':%')
           UNION ALL SELECT 'slot:'||slot,NULL,NULL,NULL,created,outcome,slot,detail FROM automation_slots WHERE automation_id=?1 AND outcome<>'started'
-          UNION ALL SELECT 'event:'||id,target,NULL,NULL,created,status,NULL,'PR#'||json_extract(payload,'$.number')||': '||COALESCE(detail,'Awaiting dispatch') FROM automation_events WHERE automation_id=?1
+          UNION ALL SELECT 'event:'||id,target,NULL,NULL,created,status,json_extract(payload,'$.scheduledFor'),CASE WHEN json_extract(payload,'$.kind')='schedule' THEN 'Scheduled script: ' ELSE 'PR#'||json_extract(payload,'$.number')||': ' END||COALESCE(detail,'Awaiting dispatch') FROM automation_events WHERE automation_id=?1
           ORDER BY 5 DESC LIMIT 100")?;
         Ok(stmt.query_map([id],|r|Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"sessionId":r.get::<_,Option<String>>(1)?,"name":r.get::<_,Option<String>>(2)?,"provider":r.get::<_,Option<String>>(3)?,"created":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"scheduledFor":r.get::<_,Option<i64>>(6)?,"detail":r.get::<_,Option<String>>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -610,6 +610,33 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?)
+    }
+    /// Delivery is complete when input is durably queued, independently of the recipient's turn.
+    pub fn record_automation_delivery(
+        &self,
+        id: &str,
+        request: &str,
+        session: &str,
+        name: &str,
+        provider: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.connection.execute("INSERT INTO automation_runs(id,automation_id,request_id,session_id,name,provider,created,status) VALUES (?1,?2,?3,?4,?5,?6,?7,'delivery_pending') ON CONFLICT(automation_id,request_id) DO NOTHING", params![format!("delivery:{id}:{request}"), id, request, session, name, provider, now])?;
+        Ok(())
+    }
+    pub fn automation_delivery_pending(&self, id: &str, request: &str) -> Result<bool> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id=?1 AND request_id=?2 AND status='delivery_pending')", params![id, request], |r| r.get(0))?)
+    }
+    pub fn finish_automation_delivery(&self, id: &str, request: &str) -> Result<()> {
+        self.connection.execute("UPDATE automation_runs SET status='delivered' WHERE automation_id=?1 AND request_id=?2 AND status='delivery_pending'", params![id, request])?;
+        Ok(())
+    }
+    pub fn fail_automation_delivery(&self, id: &str, request: &str) -> Result<()> {
+        self.connection.execute("UPDATE automation_runs SET status='delivery_failed' WHERE automation_id=?1 AND request_id=?2 AND status='delivery_pending'", params![id, request])?;
+        Ok(())
+    }
+    pub fn automation_delivery_failed(&self, id: &str, request: &str) -> Result<bool> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id=?1 AND request_id=?2 AND status='delivery_failed')", params![id, request], |r| r.get(0))?)
     }
     pub fn run_session(&self, id: &str, request_id: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
@@ -938,6 +965,8 @@ struct AutomationFields {
     #[serde(default)]
     revision: u64,
     workflow: Option<WorkflowFields>,
+    #[serde(default, rename = "scriptSchedule")]
+    script_schedule: Option<Value>,
 }
 #[derive(Deserialize)]
 struct WorkflowFields {
@@ -964,7 +993,8 @@ impl AutomationWrite {
     fn encode(document: &str) -> Result<Self> {
         let fields: AutomationFields = serde_json::from_str(document)?;
         let trigger = fields.workflow.map(|w| w.trigger);
-        let timed = matches!(trigger, Some(TriggerFields::Schedule | TriggerFields::Once));
+        let timed = matches!(trigger, Some(TriggerFields::Schedule | TriggerFields::Once))
+            || fields.script_schedule.is_some();
         let script = match trigger {
             Some(TriggerFields::Script { script }) => Some(script),
             _ => None,

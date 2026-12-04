@@ -205,11 +205,147 @@ async fn search(client: &octocrab::Octocrab, connection: &Connection) -> Result<
     });
     Ok(json!({"rows":rows,"complete":complete,"fetchedAt":now()}))
 }
+/// Read the shared membership cache, optionally refreshing due accounts. The
+/// dashboard and automations share cache entries, request serialization and backoff.
 pub async fn pulls(State(app): State<App>) -> ApiResult {
+    pull_snapshot(&app, None, true).await.map(Json)
+}
+
+pub(crate) async fn automation_pulls(
+    app: &App,
+    host: &str,
+    account: &str,
+    owner: &str,
+    repo: &str,
+    refresh_if_stale: bool,
+) -> Result<Value, (StatusCode, String)> {
+    let snapshot = pull_snapshot(app, Some((host, account)), refresh_if_stale).await?;
+    let selected = &snapshot["hosts"][0];
+    let cache = &selected["cache"][0];
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    let mut truncated = false;
+    for row in selected["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["repository"]["owner"]
+                .as_str()
+                .is_some_and(|s| owner == "*" || s.eq_ignore_ascii_case(owner))
+                && row["repository"]["name"]
+                    .as_str()
+                    .is_some_and(|s| repo == "*" || s.eq_ignore_ascii_case(repo))
+        })
+    {
+        // Keep the script context within its existing input budget. Detailed
+        // checks and presentation badges stay in the shared cache.
+        let mut pr = serde_json::Map::new();
+        for field in [
+            "number",
+            "url",
+            "title",
+            "author",
+            "state",
+            "draft",
+            "headSha",
+            "headBranch",
+            "baseBranch",
+            "updatedAt",
+            "reviewDecision",
+            "reviewSummary",
+        ] {
+            pr.insert(field.into(), row["pr"][field].clone());
+        }
+        pr.insert("checks".into(), json!({"state":row["pr"]["checks"]["state"],"complete":row["pr"]["checks"]["complete"]}));
+        let summary = json!({"repository":row["repository"],"pr":pr,"authored":row["authored"],"assigned":row["assigned"],"reviewRequested":row["reviewRequested"],"fetchedAt":row["fetchedAt"],"stale":row["stale"]});
+        bytes += summary.to_string().len();
+        if bytes > 16 * 1024 {
+            truncated = true;
+            break;
+        }
+        rows.push(summary);
+    }
+    Ok(
+        json!({"host":host,"account":account,"repository":format!("{owner}/{repo}"),"rows":rows,
+        "fetchedAt":cache["fetchedAt"],"stale":cache["stale"] != false,"complete":cache["complete"] == true && !truncated,"truncated":truncated,
+        "retryAt":cache["retryAt"],"error":if selected.is_null(){json!("The selected GitHub account is disabled or unavailable")}else{cache["error"].clone()}}),
+    )
+}
+
+async fn refresh_membership(
+    hub: &mut HubState,
+    connection: &Connection,
+    ttl: u64,
+    interval: u64,
+    refresh_if_stale: bool,
+    fetch: impl std::future::Future<Output = Result<Value, Failure>>,
+) -> Result<(Option<String>, u64), (StatusCode, String)> {
+    let key = account_key(connection);
+    let due = hub
+        .browser
+        .get(&key)
+        .is_none_or(|(at, _)| at.elapsed().as_millis() >= ttl as u128);
+    let mut error = hub.failures.get(&key).map(|(_, message)| message.clone());
+    let mut retry_at = hub.failures.get(&key).map_or(0, |(until, _)| *until);
+    if refresh_if_stale && due {
+        if let Some((until, message)) = hub.failures.get(&key).filter(|(until, _)| *until > now()) {
+            error = Some(message.clone());
+            retry_at = *until;
+        } else {
+            let fetched = tokio::time::timeout(Duration::from_secs(50), fetch)
+                .await
+                .unwrap_or_else(|_| Err("GitHub PR list refresh timed out".into()));
+            match fetched {
+                Ok(value) => {
+                    error = None;
+                    retry_at = 0;
+                    hub.failures.remove(&key);
+                    if hub.browser.len() >= 40 && !hub.browser.contains_key(&key) {
+                        hub.browser.clear();
+                    }
+                    for row in value["rows"].as_array().into_iter().flatten() {
+                        let repo: Repository = serde_json::from_value(row["repository"].clone())
+                            .map_err(|_| {
+                                fail(
+                                    StatusCode::BAD_GATEWAY,
+                                    "GitHub returned an invalid repository",
+                                )
+                            })?;
+                        remember_prs(
+                            hub,
+                            &repo,
+                            &connection.login,
+                            &json!({"resources":[row["pr"]]}),
+                        );
+                    }
+                    hub.browser.insert(key, (Instant::now(), value));
+                }
+                Err(failure) => {
+                    error = Some(failure.message.clone());
+                    retry_at = failure.retry_at.max(now() + interval);
+                    hub.failures.insert(key, (retry_at, failure.message));
+                }
+            }
+        }
+    }
+    Ok((error, retry_at))
+}
+
+async fn pull_snapshot(
+    app: &App,
+    scope: Option<(&str, &str)>,
+    refresh_if_stale: bool,
+) -> Result<Value, (StatusCode, String)> {
     let config = app.catalog.lock().unwrap().data.github.clone();
     let mut hub = app.github.state.lock().await;
     let mut hosts: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
-    for connection in config.connections.iter().filter(|c| c.enabled) {
+    for connection in config.connections.iter().filter(|c| {
+        c.enabled
+            && scope.is_none_or(|(host, account)| {
+                c.host.eq_ignore_ascii_case(host) && c.login.eq_ignore_ascii_case(account)
+            })
+    }) {
         let interval = config
             .poll_intervals
             .get(&connection.host)
@@ -234,62 +370,20 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
             fresh_for(&app, &connection.host, &connection.login, listed)
         };
         let ttl = fresh(&hub);
-        let due = hub
-            .browser
-            .get(&key)
-            .is_none_or(|(at, _)| at.elapsed().as_millis() >= ttl as u128);
-        let mut error = hub.failures.get(&key).map(|(_, message)| message.clone());
-        let mut retry_at = 0;
-        if due {
-            if let Some((until, message)) =
-                hub.failures.get(&key).filter(|(until, _)| *until > now())
-            {
-                error = Some(message.clone());
-                retry_at = *until;
-            } else {
-                let fetched = tokio::time::timeout(Duration::from_secs(50), async {
-                    let client = client(connection).await?;
-                    search(&client, connection).await
-                })
-                .await
-                .unwrap_or_else(|_| Err("GitHub PR list refresh timed out".into()));
-                match fetched {
-                    Ok(value) => {
-                        error = None;
-                        hub.failures.remove(&key);
-                        if hub.browser.len() >= 40 && !hub.browser.contains_key(&key) {
-                            hub.browser.clear();
-                        }
-                        for row in value["rows"].as_array().into_iter().flatten() {
-                            let repo: Repository = serde_json::from_value(
-                                row["repository"].clone(),
-                            )
-                            .map_err(|_| {
-                                fail(
-                                    StatusCode::BAD_GATEWAY,
-                                    "GitHub returned an invalid repository",
-                                )
-                            })?;
-                            remember_prs(
-                                &mut hub,
-                                &repo,
-                                &connection.login,
-                                &json!({"resources":[row["pr"]]}),
-                            );
-                        }
-                        hub.browser.insert(key.clone(), (Instant::now(), value));
-                    }
-                    Err(failure) => {
-                        error = Some(failure.message.clone());
-                        retry_at = failure.retry_at.max(now() + interval);
-                        hub.failures
-                            .insert(key.clone(), (retry_at, failure.message));
-                    }
-                }
-            }
-        }
+        let (error, retry_at) = refresh_membership(
+            &mut hub,
+            connection,
+            ttl,
+            interval,
+            refresh_if_stale,
+            async {
+                let client = client(connection).await?;
+                search(&client, connection).await
+            },
+        )
+        .await?;
         let ttl = fresh(&hub);
-        let host=hosts.entry(connection.host.clone()).or_insert_with(||json!({"host":connection.host,"intervalMs":ttl,"live":false,"accounts":[],"rows":[],"messages":[],"nextPollAt":u64::MAX}));
+        let host=hosts.entry(connection.host.clone()).or_insert_with(||json!({"host":connection.host,"intervalMs":ttl,"live":false,"accounts":[],"cache":[],"rows":[],"messages":[],"nextPollAt":u64::MAX}));
         if live {
             host["live"] = json!(true);
         }
@@ -313,6 +407,12 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
             next = next.min(now() + 15_000);
         }
         host["nextPollAt"] = json!(host["nextPollAt"].as_u64().unwrap_or(next).min(next));
+        if scope.is_some() {
+            host["cache"].as_array_mut().unwrap().push(json!({"login":connection.login,
+                "fetchedAt":cached.map(|(_, value)| &value["fetchedAt"]),
+                "stale":error.is_some() || cached.is_none_or(|(at, _)| at.elapsed().as_millis() >= ttl as u128),
+                "complete":cached.is_some_and(|(_, value)| value["complete"] == true),"error":error,"retryAt":retry_at}));
+        }
         if let Some((at, value)) = cached {
             if value["complete"] != true {
                 host["messages"].as_array_mut().unwrap().push(json!({"login":connection.login,"message":"Showing up to 500 PRs per category (created, assigned, review requested); more results exist"}));
@@ -331,7 +431,13 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
                     continue;
                 }
                 let mut badge = crate::session_badges::pr_badge(&row["pr"], false);
-                let stale = error.is_some() || at.elapsed().as_millis() >= 2 * ttl as u128;
+                let stale = error.is_some()
+                    || at.elapsed().as_millis()
+                        >= if scope.is_some() {
+                            ttl as u128
+                        } else {
+                            2 * ttl as u128
+                        };
                 if stale {
                     badge.tone = "neutral".into();
                     badge
@@ -383,10 +489,10 @@ pub async fn pulls(State(app): State<App>) -> ApiResult {
         }
         host["rows"] = json!(unique.into_values().collect::<Vec<_>>());
     }
-    Ok(Json(
+    Ok(
         json!({"hosts":hosts.into_values().collect::<Vec<_>>(),"defaultIntervalMs":DEFAULT_POLL_MS,"credentialHost":"local",
             "octobot":octobot::alerts(&app),"octobotEnabled":config.octobot.iter().any(|s| s.enabled)}),
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -401,6 +507,134 @@ mod tests {
         };
         pr
     }
+    #[tokio::test]
+    async fn automation_refresh_is_opt_in_reuses_fresh_cache_and_respects_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let connection = Connection {
+            host: "github.com".into(),
+            login: "fixture".into(),
+            enabled: true,
+        };
+        let key = account_key(&connection);
+        let mut hub = HubState::default();
+        let fetch = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"rows":[],"complete":true,"fetchedAt":now()}))
+        };
+        refresh_membership(&mut hub, &connection, 60_000, 60_000, false, fetch())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!hub.browser.contains_key(&key));
+        refresh_membership(&mut hub, &connection, 60_000, 60_000, true, fetch())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1); // cold cache
+        refresh_membership(&mut hub, &connection, 60_000, 60_000, true, fetch())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1); // shared fresh cache
+        hub.browser.get_mut(&key).unwrap().0 = Instant::now() - Duration::from_secs(120);
+        refresh_membership(&mut hub, &connection, 60_000, 60_000, false, fetch())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1); // stale, opt-out
+        refresh_membership(&mut hub, &connection, 60_000, 60_000, true, fetch())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2); // stale, opt-in
+        hub.browser.get_mut(&key).unwrap().0 = Instant::now() - Duration::from_secs(120);
+        let fetched_at = hub.browser[&key].1["fetchedAt"].clone();
+        let (error, retry_at) =
+            refresh_membership(&mut hub, &connection, 60_000, 60_000, true, async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("Rate limited".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(error.as_deref(), Some("Rate limited"));
+        assert!(retry_at > now());
+        assert_eq!(hub.browser[&key].1["fetchedAt"], fetched_at);
+        refresh_membership(&mut hub, &connection, 60_000, 60_000, true, fetch())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3); // backoff prevents another poll
+    }
+
+    #[tokio::test]
+    async fn automation_snapshot_reports_missing_stale_incomplete_and_scoped_data() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let connection = Connection {
+            host: "github.com".into(),
+            login: "fixture".into(),
+            enabled: true,
+        };
+        f.app.catalog.lock().unwrap().data.github.connections = vec![connection.clone()];
+        let missing = automation_pulls(&f.app, "github.com", "fixture", "team", "repo", false)
+            .await
+            .unwrap();
+        assert_eq!(missing["stale"], true);
+        assert_eq!(missing["complete"], false);
+        assert_eq!(missing["fetchedAt"], Value::Null);
+        let row = |number, repo| json!({"repository":{"host":"github.com","owner":"team","name":repo},"pr":normalize(&raw(number),"pullRequest",false,None),"authored":true,"assigned":false,"reviewRequested":false});
+        {
+            let mut hub = f.app.github.state.lock().await;
+            hub.browser.insert(account_key(&connection), (Instant::now(),json!({"rows":[row(1,"repo"),row(2,"elsewhere")],"complete":true,"fetchedAt":123})));
+        }
+        let snapshot = automation_pulls(&f.app, "GITHUB.COM", "FIXTURE", "TEAM", "REPO", false)
+            .await
+            .unwrap();
+        assert_eq!(snapshot["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["rows"][0]["pr"]["number"], 1);
+        assert_eq!(snapshot["fetchedAt"], 123);
+        assert_eq!(snapshot["stale"], false);
+        assert_eq!(snapshot["complete"], true);
+        {
+            let mut hub = f.app.github.state.lock().await;
+            hub.browser.get_mut(&account_key(&connection)).unwrap().0 =
+                Instant::now() - Duration::from_secs(7201);
+            hub.failures.insert(
+                account_key(&connection),
+                (now() + 60_000, "Rate limited".into()),
+            );
+        }
+        let failed = automation_pulls(&f.app, "github.com", "fixture", "team", "repo", true)
+            .await
+            .unwrap();
+        assert_eq!(failed["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(failed["stale"], true);
+        assert_eq!(failed["error"], "Rate limited");
+        assert_eq!(failed["fetchedAt"], 123);
+        assert!(failed["retryAt"].as_u64().unwrap() > now());
+        {
+            let mut hub = f.app.github.state.lock().await;
+            hub.failures.clear();
+            let many: Vec<_> = (1..200).map(|n| row(n, "repo")).collect();
+            hub.browser.insert(
+                account_key(&connection),
+                (
+                    Instant::now(),
+                    json!({"rows":many,"complete":true,"fetchedAt":456}),
+                ),
+            );
+        }
+        let bounded = automation_pulls(&f.app, "github.com", "fixture", "team", "repo", false)
+            .await
+            .unwrap();
+        assert_eq!(bounded["stale"], false);
+        assert_eq!(bounded["truncated"], true);
+        assert_eq!(bounded["complete"], false);
+        assert!(!bounded["rows"].as_array().unwrap().is_empty());
+        assert!(bounded.to_string().len() < 20 * 1024);
+        let unavailable = automation_pulls(&f.app, "github.com", "other", "team", "repo", true)
+            .await
+            .unwrap();
+        assert!(unavailable["rows"].as_array().unwrap().is_empty());
+        assert_eq!(unavailable["stale"], true);
+        assert!(unavailable["error"].is_string());
+    }
+
     #[tokio::test]
     async fn all_categories_are_identity_checked_and_deduplicated_on_all_hosts() {
         let wrong = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

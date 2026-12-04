@@ -94,3 +94,13 @@ rust_test(
         normal_dev = True,
     ),
 )
+
+rust_test(
+    name = "automation_test",
+    srcs = ["tests/automation.rs"],
+    aliases = aliases(normal = True, normal_dev = True),
+    crate_root = "tests/automation.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    deps = [":agentworks-starlark"] + all_crate_deps(normal = True, normal_dev = True),
+)

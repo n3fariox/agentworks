@@ -31,6 +31,7 @@ impl ScriptTrigger {
     }
 }
 pub(super) struct Resolved {
+    pub schedule: Option<Schedule>,
     pub scope: GithubReview,
     pub script: Arc<Compiled>,
     pub source: String,
@@ -87,11 +88,31 @@ pub(super) fn resolve_source(
             Ok(value.into())
         }
     };
+    let schedule = if descriptor["kind"] == "schedule" {
+        let mut schedule: Schedule =
+            serde_json::from_value(descriptor["schedule"].clone()).map_err(|e| e.to_string())?;
+        schedule.time_zone = schedule.time_zone.trim().into();
+        schedule.days.sort_unstable();
+        schedule.days.dedup();
+        schedule.plan().map_err(str::to_owned)?;
+        Some(schedule)
+    } else {
+        None
+    };
     let repo = field("repo")?;
-    let (owner, name) = repo.split_once('/').ok_or("Use repository as owner/repo")?;
-    let events = descriptor["events"]
-        .as_array()
-        .ok_or("Missing trigger events")?;
+    let (owner, name) = if schedule.is_some() && repo == "*" {
+        ("*", "*")
+    } else {
+        repo.split_once('/').ok_or("Use repository as owner/repo")?
+    };
+    let events = if schedule.is_some() {
+        Vec::new()
+    } else {
+        descriptor["events"]
+            .as_array()
+            .ok_or("Missing trigger events")?
+            .clone()
+    };
     let mut scope = GithubReview {
         host: field("host")?,
         owner: owner.into(),
@@ -102,8 +123,19 @@ pub(super) fn resolve_source(
         pushed: events.contains(&json!("pr.pushed")),
         include_existing: descriptor["includeExisting"] == true,
     };
-    scope.validate().map_err(str::to_owned)?;
+    if schedule.is_some() {
+        let mut validation = scope.clone();
+        if repo == "*" {
+            validation.owner = "all".into();
+            validation.repo = "all".into();
+        }
+        validation.assigned = true;
+        validation.validate().map_err(str::to_owned)?;
+    } else {
+        scope.validate().map_err(str::to_owned)?;
+    }
     Ok(Resolved {
+        schedule,
         scope,
         script,
         source: source.into(),
@@ -246,11 +278,19 @@ pub(super) fn manifest(
         },
         source,
     )?;
+    if recipes.iter().any(|r| r.schedule.is_some()) && recipes.len() != 1 {
+        return Err(
+            "A scheduled automation file must register exactly one scheduled handler".into(),
+        );
+    }
     let primary = recipes
         .iter()
         .find(|r| r.script.automation_trigger.as_ref().unwrap()["name"] == "default")
         .unwrap_or(&recipes[0]);
-    let descriptor = primary.script.automation_trigger.clone().unwrap();
+    let mut descriptor = primary.script.automation_trigger.clone().unwrap();
+    if let Some(schedule) = &primary.schedule {
+        descriptor["schedule"] = json!(schedule);
+    }
     let settings: Settings = serde_json::from_value(descriptor["settings"].clone())
         .map_err(|e| format!("Register session settings in the automation file: {e}"))?;
     for recipe in &recipes {
@@ -395,6 +435,7 @@ pub(super) fn reconcile(app: &App) -> Result<(), (StatusCode, String)> {
                         created_by: None,
                         revision: 1,
                         completed: None,
+                        script_schedule: None,
                         script_hash: Some(hash.clone()),
                         script_error: Some(error),
                     };
@@ -458,6 +499,11 @@ pub(super) fn reconcile(app: &App) -> Result<(), (StatusCode, String)> {
             created_by: old.and_then(|d| d.created_by.clone()),
             revision: old.map_or(1, |d| d.revision + 1),
             completed: None,
+            script_schedule: if descriptor["kind"] == "schedule" {
+                Some(serde_json::from_value(descriptor["schedule"].clone()).map_err(storage)?)
+            } else {
+                None
+            },
             script_hash: Some(hash),
             script_error: (!valid_project)
                 .then(|| "The script's project is missing; update its configuration".into()),
@@ -470,10 +516,14 @@ pub(super) fn reconcile(app: &App) -> Result<(), (StatusCode, String)> {
                 continue;
             }
         }
+        let arm = (def.enabled
+            && def.timed().is_some()
+            && old.is_none_or(|old| !old.enabled || old.timed() != def.timed()))
+        .then(|| now() as i64);
         app.store
             .lock()
             .unwrap()
-            .save_automation(&def, None, None)
+            .save_automation(&def, arm, None)
             .map_err(storage)?;
     }
     Ok(())

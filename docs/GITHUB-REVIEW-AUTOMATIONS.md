@@ -14,6 +14,20 @@ The Automations page discovers registered automation files and derives names, se
 
 Use **Import .star** for a handwritten file. Import validates its automation-only registrations and in-file configuration, opens the source editor and defaults to paused. The file appears immediately after saving. A script requiring repairs exposes its diagnostic and remains editable from Automations. There is no separate binding-creation step.
 
+## Messages to existing sessions
+
+Import `send_message` from `@agentworks//workflow.star` and return, for example, `send_message("orchestrator", "Please check the status of " + event.data["pr"]["url"])`. A session ID or URI may be used instead of `orchestrator`. This is a data-only action equivalent to `queue_input`; Rust queues the prompt durably, deduplicates retries, and checks the live target. It follows the input queue's pause policy and waits for an available turn.
+
+Targets must be unarchived and in the automation's project, or the current orchestrator. Automations authored by the live orchestrator can address sessions across projects. No agent-facing GitHub lookup tool is needed to compose the notification from `event.data["pr"]`. GitHub events supply the triggering PR snapshot. Time-based scripts use the shared cache and PR/session associations described in [Scheduled automations](SCHEDULED-AUTOMATIONS.md#scheduled-starlark-handlers).
+
+The bundled review policy skips draft PRs before starting or prompting a session, including assignment, review-request and push events. This is a Starlark policy; saved/custom source remains authoritative and is not rewritten. Regenerate an existing form-generated script to adopt the updated policy. Drafts remain available in the shared cache.
+
+## Cached PR context
+
+GitHub event handlers receive the triggering PR in `event.data["pr"]` and may inspect `ctx.prs`, a cache-only snapshot for the registered repository/account. A GitHub trigger does not start another membership refresh before evaluating its handler.
+
+The stale-cache refresh opt-in belongs to **time-based** handlers: `agent.register_schedule(..., refresh_github_if_stale = True)`. See [scheduled Starlark handlers](SCHEDULED-AUTOMATIONS.md#scheduled-starlark-handlers) for the morning sweep and its cache policy. The obsolete `refreshPrsIfStale` session setting is rejected; refresh belongs on the scheduled registration.
+
 ## Recipe primitives
 
 The form uses the bundled `github_review.star` template as source generation code. That template is no longer installed as a global script in Settings. Generated or imported files contain the callback and concrete registration, such as:
