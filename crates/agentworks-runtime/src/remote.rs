@@ -1157,7 +1157,7 @@ fn known_providers(message: &Value) -> Vec<&'static str> {
         .collect()
 }
 
-/// Validates the worker's hello and keeps only the fields the UI shows.
+/// Validates the worker's hello and keeps known metadata and capabilities.
 fn check_hello(hello: &Value) -> Result<Value, String> {
     if hello.get("type").and_then(Value::as_str) != Some("hello") {
         return Err("The worker sent an unexpected first message.".into());
@@ -1188,6 +1188,7 @@ fn check_hello(hello: &Value) -> Result<Value, String> {
         "mcpRelay": hello["mcpRelay"],
         "workspace": hello["workspace"] == true,
         "gitSettings": hello["gitSettings"] == true,
+        "gitContext": hello["gitContext"] == true,
         "deferredWorktree": hello["deferredWorktree"] == true,
         "modelProviders": hello["modelProviders"] == true,
         "antigravityQuota": hello["antigravityQuota"] == true,
@@ -1484,6 +1485,23 @@ mod tests {
         );
         assert!(frames.try_recv().is_err());
         assert!(live.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hello_preserves_explicit_git_context_support() {
+        for (capability, expected) in [
+            (Some(json!(true)), true),
+            (Some(json!(false)), false),
+            (Some(json!("true")), false),
+            (None, false),
+        ] {
+            let mut hello = json!({"type":"hello","protocol":PROTOCOL});
+            if let Some(capability) = capability {
+                hello["gitContext"] = capability;
+            }
+            let worker = check_hello(&hello).unwrap();
+            assert_eq!(worker["gitContext"], expected);
+        }
     }
 
     #[test]

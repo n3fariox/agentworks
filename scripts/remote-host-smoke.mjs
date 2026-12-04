@@ -60,6 +60,7 @@ try{
   assert.ok(connected.worker.providers.includes('goose'),'linked Goose must be available on workers');
   assert.equal(connected.worker.version,(await api('/api/status')).build);
   assert.equal(connected.worker.workspace,true);
+  assert.equal(connected.worker.gitContext,true);
   assert.equal(connected.worker.files,true);
   assert.equal(typeof connected.worker.tools,'object');
   assert.equal(workers().length,1);
@@ -91,6 +92,7 @@ try{
   await api('/api/models',{provider:'demo',cwd:sibling,hostId:box.id},'POST',403);
   // All Git validation/mutation happens inside the worker.
   execFileSync('git',['init','-q',work]);
+  execFileSync('git',['-C',work,'remote','add','origin','git@github.com:fixture/remote.git']);
   await writeFile(join(work,'tracked.txt'),'remote worktree fixture\n');
   execFileSync('git',['-C',work,'add','tracked.txt']);
   execFileSync('git',['-C',work,'-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','initial']);
@@ -98,6 +100,10 @@ try{
   const tree=await api('/api/sessions',{provider:'demo',cwd:work,hostId:box.id,workspace:{mode:'newWorktree',branch:'remote-fixture'},requestId:'remote-worktree'});
   assert(tree.cwd.startsWith(join(work,'.worktrees')+'/'));
   assert.equal(tree.worktree.branch,'remote-fixture');
+  const context=await api(`/api/sessions/${tree.id}/workspace`);
+  assert.equal(context.status,'git');
+  assert.equal(context.branch,'remote-fixture');
+  assert.equal(context.origin,'github.com:fixture/remote.git');
   assert.match(await prompt(tree.id,'remote worktree'),/remote worktree/);
   const trees=await api('/api/worktrees/list',{cwd:work,hostId:box.id});
   assert(trees.worktrees.some(t=>t.path===tree.cwd&&!t.isMain));
@@ -121,7 +127,9 @@ try{
   assert.equal(remote.hostId,box.id);
   assert.match(await prompt(remote.id,'hello'),/hello/);
   assert.equal((await agents(work)).length,1);
-  await api(`/api/sessions/${remote.id}/diff`,undefined,'GET',409);
+  const diff=await api(`/api/sessions/${remote.id}/diff`);
+  assert.equal(diff.context.status,'git');
+  assert.equal(diff.context.origin,'github.com:fixture/remote.git');
   // Main's permission and question handlers must both work over the relay.
   for(const [text,kind] of [['approval','permission'],['question','question']]){
     await api(`/api/sessions/${remote.id}/prompt`,{text,requestId:crypto.randomUUID()});
@@ -185,7 +193,7 @@ try{
   await api(`/api/locations/${remoteLoc.id}/files`,undefined,'GET',403);
   await api(`/api/sessions/${remote.id}/file?path=sub/nested.md`,undefined,'GET',403);
   await api(`/api/hosts/${box.id}/roots`,{roots:[work]},'PUT');
-  await api(`/api/sessions/${remote.id}/workspace`,undefined,'GET',409);
+  assert.equal((await api(`/api/sessions/${remote.id}/workspace`)).status,'git');
   await api(`/api/hosts/${box.id}`,undefined,'DELETE',409);
 
   // A dropped link is treated like a restart: the worker exits, nothing it
