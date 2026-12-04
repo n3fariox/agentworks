@@ -698,3 +698,5 @@ body[data-code-theme=github-light] .source-line::before{color:#6e7781}
 .info-tip>summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .info-tip-body{position:fixed;z-index:30;width:min(340px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto;padding:10px 12px;border:1px solid #494e5a;border-radius:8px;background:#1b1d23;color:#cfd4de;font-size:12px;line-height:1.6;box-shadow:0 12px 30px #000a;overflow-wrap:anywhere}
 .info-tip-body code{font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;color:#d8ccf5}
+
+.octobot-agent label{flex:1;min-width:0}.octobot-agent input{width:100%;max-width:520px;box-sizing:border-box}

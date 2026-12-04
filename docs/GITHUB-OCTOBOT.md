@@ -2,7 +2,7 @@
 
 Optional. An [octobot](https://github.com/tanium/octobot) server that enables its `[events]` gRPC stream sends each user a thin hint (repository, event kind, action, PR or issue number) whenever it notifies them about a pull request, review, comment or push. Agentworks fetches just that pull request when a hint arrives, and polls much less often while hints are flowing.
 
-Configure servers in **Settings → GitHub → Octobot event streams**. Each server needs:
+Configure servers in **Settings → GitHub → Octobot event streams**. Enter the address and GitHub account, then choose **Add octobot server**. Its card below shows **Store key…**, an editable ssh-agent path and the polling interval. Each server has:
 
 - **Address**, such as `https://octobot.example.com`. Plain `http://` is accepted for local testing.
 - **GitHub account**: one of the configured GitHub connections. Octobot is asked for that login's hints, and they are applied to repositories on that connection's host. The stream runs only while both the server entry and the GitHub connection are enabled.

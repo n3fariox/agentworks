@@ -147,15 +147,15 @@
         </fieldset>
         <fieldset class="settings-section"><legend>Octobot event streams</legend>
           <div class="section-info-row"><span>Optional real-time PR streams</span><details class="info-tip"><summary aria-label="Octobot event stream details" title="Octobot event stream details">i</summary><div class="info-tip-body">An octobot server pushes a hint whenever it notifies you about a pull request, review, comment or push. Agentworks then fetches just that pull request from GitHub with your account and updates every place that shows it. While connected, polling for that account slows to the interval below, since hints carry the changes (pull requests with CI still running keep the normal interval). Octobot checks your identity with an SSH key registered on your GitHub account via an <code>ssh-agent</code> socket/directory or a key stored in your secrets; no GitHub token is sent.</div></details></div>
-          <div id="octobot-servers"></div>
           <div id="octobot-add" class="octobot-add">
             <label for="octobot-endpoint">Octobot address</label><input id="octobot-endpoint" type="url" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://octobot.example.com">
             <label for="octobot-account">Subscribe as GitHub account</label><select id="octobot-account"></select>
-            <label for="octobot-socket">ssh-agent socket or directory (optional)</label><input id="octobot-socket" list="octobot-sockets" spellcheck="false" autocomplete="off"><datalist id="octobot-sockets"></datalist>
-            <label for="octobot-poll">Poll every (minutes) while connected</label><input id="octobot-poll" type="number" min="5" max="240" step="1" value="30">
+            <p class="field-note">Add a server, then choose its SSH key or agent and polling interval below.</p>
             <button id="octobot-add-button" type="button" class="settings-action">Add octobot server</button>
           </div>
           <p id="octobot-status" class="field-note" role="status"></p>
+          <datalist id="octobot-sockets"></datalist>
+          <div id="octobot-servers"></div>
         </fieldset>
       </div>
       <div id="settings-panel-models" role="tabpanel" aria-labelledby="settings-tab-models" tabindex="0" hidden>

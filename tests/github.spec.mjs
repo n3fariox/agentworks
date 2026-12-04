@@ -342,13 +342,21 @@ for(const mobile of [false,true])test(`octobot servers add, validate, report sta
   await address.fill('octobot.example.com');await page.getByRole('button',{name:'Add octobot server'}).click();
   await expect(status).toContainText('Enter an octobot address like');await expect(servers.locator('.octobot-server')).toHaveCount(0);
   await address.fill(endpoint+'/');await page.getByLabel('Subscribe as GitHub account').selectOption({label:'github.com · personal'});
-  await page.getByLabel('ssh-agent socket or directory (optional)').fill('/nonexistent/agent.sock');
-  await page.getByLabel('Poll every (minutes) while connected',{exact:true}).fill('3');await page.getByRole('button',{name:'Add octobot server'}).click();
-  await expect(status).toContainText('Poll every 5 to 240 minutes');await expect(servers.locator('.octobot-server')).toHaveCount(0);
-  await page.getByLabel('Poll every (minutes) while connected',{exact:true}).fill('45');
+  await expect(page.getByRole('button',{name:'Store key…'})).toHaveCount(0);
   await page.getByRole('button',{name:'Add octobot server'}).click();
   const row=servers.locator('.octobot-server');await expect(row).toHaveCount(1);
-  await expect(row).toContainText(`${endpoint} · github.com · personal`);await expect(row).toContainText('ssh-agent: /nonexistent/agent.sock');
+  await expect(row).toContainText(`${endpoint} · github.com · personal`);
+  await expect(row.getByRole('button',{name:'Store key…'})).toBeFocused();
+  const agent=row.getByLabel(`ssh-agent socket or directory for ${endpoint}`);
+  await agent.fill('relative.sock');await row.getByRole('button',{name:'Save agent'}).click();
+  await expect(row.locator('[data-state]')).toContainText('absolute path');
+  await agent.fill('/nonexistent/agent.sock');await row.getByRole('button',{name:'Save agent'}).click();
+  await expect(row).toContainText('ssh-agent: /nonexistent/agent.sock');
+  const interval=row.getByLabel(`Polling minutes while connected to ${endpoint}`);
+  await interval.fill('3');await row.getByRole('button',{name:'Save interval'}).click();
+  await expect(row.locator('[data-state]')).toContainText('Poll every 5 to 240 minutes');
+  await interval.fill('45');await row.getByRole('button',{name:'Save interval'}).click();
+  await expect.poll(async()=>(await api('/api/github/octobot')).servers[0].server.pollMinutes).toBe(45);
   await expect(address).toHaveValue('');
   await expect(row.locator('[data-state="disconnected"]')).toContainText('retrying at',{timeout:10000});
   // After ssh-add the user can skip the backoff; the stream restarts at once.
@@ -373,6 +381,7 @@ oOdUc9VH9zdk9jFNV07OzT8ttIocm9KTfBjwE=
 -----END OPENSSH PRIVATE KEY-----
 `;
   await row.getByRole('button',{name:'Store key…'}).click();
+  await page.screenshot({path:`.cache/screenshots/octobot-flow-${mobile?'mobile':'desktop'}.png`});
   await row.getByLabel('Private key').fill(encrypted);await row.getByLabel('Passphrase, if the key has one').fill('wrong');
   await row.getByRole('button',{name:'Save key'}).click();await expect(row.locator('.octobot-key-status')).toHaveText('The passphrase is not correct');
   await expect(row.getByLabel('Passphrase, if the key has one')).toHaveValue('');await expect(row.getByLabel('Private key')).not.toHaveValue('');
@@ -382,7 +391,7 @@ oOdUc9VH9zdk9jFNV07OzT8ttIocm9KTfBjwE=
   await expect(row).toContainText('Fallback ssh-agent: /nonexistent/agent.sock');await expect(row.locator('.octobot-key-form')).toHaveCount(0);
   expect((await api('/api/github/octobot')).servers[0].server.storedKey).toBe('SHA256:hyaL7x11Sg4BH93spnd5NAPg8HiWm97N/JH7SZUtC4s');
   await row.locator('.octobot-key').screenshot({path:`.cache/screenshots/octobot-key-stored-${mobile?'mobile':'desktop'}.png`});
-  await row.getByRole('button',{name:'Remove key'}).click();await expect(row).toContainText('SSH key: from ssh-agent');
+  await row.getByRole('button',{name:'Remove key'}).click();await expect(row).toContainText('Authentication: store an SSH key with secrets');
   expect((await api('/api/github/octobot')).servers[0].server.storedKey).toBeUndefined();
   await row.getByRole('checkbox').uncheck();await expect(row.locator('[data-state="disabled"]')).toHaveText('Disabled');
   expect((await api('/api/github/octobot')).servers[0].server.enabled).toBe(false);
