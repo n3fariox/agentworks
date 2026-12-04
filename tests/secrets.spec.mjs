@@ -288,6 +288,93 @@ test('agents discover secrets and use them through the facade without seeing val
   }
 });
 
+test('sessions pass passable secrets to sessions they start or share with, and copies follow the giver',async()=>{
+  test.setTimeout(90000);
+  const value='delegated-fixture-value';
+  const json=async(path,body,method)=>{const r=await api(path,body,method);const text=await r.text();expect(r.ok,text).toBe(true);return JSON.parse(text);};
+  const idle=async id=>{for(let i=0;i<300;i++){const s=await json(`/api/sessions/${id}`);if(s.session.status==='idle')return s;expect(s.session.status).not.toBe('error');await new Promise(r=>setTimeout(r,100));}throw new Error('idle timed out');};
+  // Runs a turn and returns the MCP result or the agent's reply text.
+  const turn=async(id,text)=>{
+    const before=(await idle(id)).seq;
+    await json(`/api/sessions/${id}/prompt`,{text,requestId:crypto.randomUUID()});
+    const events=(await idle(id)).events.filter(e=>e.seq>before&&e.kind==='acp');
+    const tool=events.filter(e=>e.data.sessionUpdate==='tool_call_update').at(-1)?.data.rawOutput;
+    return {tool,text:events.filter(e=>e.data.sessionUpdate==='agent_message_chunk').map(e=>e.data.content?.text||'').join('')};
+  };
+  const call=async(id,name,args)=>(await turn(id,`mcp ${name} ${JSON.stringify(args)}`)).tool;
+  const ok=result=>{expect(result.isError,JSON.stringify(result)).toBeFalsy();return JSON.parse(result.content[0].text);};
+  const refused=(result,status,text)=>{expect(result.isError,JSON.stringify(result)).toBe(true);const body=JSON.parse(result.content[0].text);expect(body.status).toBe(status);if(text)expect(body.message).toContain(text);};
+  const held=async id=>(await json(`/api/sessions/${id}/secrets`)).assignments;
+
+  const secret=await json('/api/secrets',{name:'PASSED_TOKEN',description:'Fixture',value});
+  const restricted=await json('/api/secrets',{name:'KEPT_TOKEN',value:'kept-fixture-value'});
+  const project=await json('/api/projects',{name:'Delegation'});
+  const created=[];
+  const create=async(title,agentAccess={communicate:true})=>{const s=await json('/api/sessions',{provider:'demo',cwd:fixture,title,projectId:project.id,agentAccess});created.push(s.id);return s;};
+  try{
+    const parent=await create('Parent',{communicate:true,startSessions:true});
+    await json(`/api/sessions/${parent.id}/secrets`,{assignments:[{secretId:secret.id,delivery:'environment',delegation:'passable'},{secretId:restricted.id}]},'PUT');
+    await idle(parent.id);
+    const listed=ok(await call(parent.id,'list_session_secrets',{}));
+    expect(listed.secrets.find(s=>s.name==='PASSED_TOKEN').usage).toContain('Passable');
+
+    // Restricted secrets and looser copies are refused.
+    refused(await call(parent.id,'start_session',{provider:'demo',cwd:fixture,requestId:'kept',secrets:[{name:'KEPT_TOKEN'}]}),400,'restricted');
+    refused(await call(parent.id,'start_session',{provider:'demo',cwd:fixture,requestId:'unknown',secrets:[{name:'NOT_ASSIGNED'}]}),403,'not assigned');
+
+    // A child gets its copy with its first harness start.
+    const child=ok(await call(parent.id,'start_session',{provider:'demo',cwd:fixture,title:'Child',requestId:'child',secrets:[{name:'PASSED_TOKEN',delivery:'environment'}]}));
+    created.push(child.id);
+    const childHeld=await held(child.id);
+    expect(childHeld).toMatchObject([{name:'PASSED_TOKEN',delivery:'environment',delegation:'restricted',origin:parent.id,originTitle:'Parent'}]);
+    expect((await turn(child.id,'env? PASSED_TOKEN')).text).toContain(`PASSED_TOKEN is set (${value.length} bytes).`);
+
+    // Sharing with a session it did not start needs the explicit permission.
+    const peer=await create('Peer');
+    await idle(peer.id);
+    refused(await call(parent.id,'share_secrets',{sessionId:peer.id,secrets:[{name:'PASSED_TOKEN'}]}),403);
+    await json(`/api/sessions/${parent.id}/agent-access`,{communicate:true,startSessions:true,shareSecrets:true},'PUT');
+    ok(await call(parent.id,'share_secrets',{sessionId:peer.id,secrets:[{name:'PASSED_TOKEN'}]}));
+    expect(await held(peer.id)).toMatchObject([{name:'PASSED_TOKEN',delivery:'tool',origin:parent.id}]);
+    // Sharing never replaces an assignment the user (or another session) made.
+    const keep=list=>list.map(a=>({secretId:a.secretId,delivery:a.delivery,delegation:a.delegation,approval:a.approval}));
+    await json(`/api/sessions/${child.id}/secrets`,{assignments:[...keep(await held(child.id)),{secretId:restricted.id}]},'PUT');
+    expect((await held(child.id)).find(a=>a.name==='PASSED_TOKEN').origin).toBe(parent.id);
+    await json(`/api/sessions/${peer.id}/secrets`,{assignments:[...keep(await held(peer.id)),{secretId:restricted.id,delegation:'passable'}]},'PUT');
+    await json(`/api/sessions/${peer.id}/agent-access`,{communicate:true,shareSecrets:true},'PUT');
+    refused(await call(peer.id,'share_secrets',{sessionId:child.id,secrets:[{name:'KEPT_TOKEN'}]}),409,'already assigned');
+
+    // A fork keeps its parent's assignments and their origins.
+    const fork=await json(`/api/sessions/${child.id}/fork`,{requestId:crypto.randomUUID(),workspace:{mode:'directory'}});
+    created.push(fork.id);
+    expect(await held(fork.id)).toMatchObject([{name:'KEPT_TOKEN',origin:'human'},{name:'PASSED_TOKEN',origin:parent.id}]);
+
+    // The user makes the parent's copy restricted: every copy it passed on goes.
+    await json(`/api/sessions/${parent.id}/secrets`,{assignments:[{secretId:secret.id,delivery:'environment'},{secretId:restricted.id}]},'PUT');
+    for(const id of [child.id,peer.id,fork.id])expect((await held(id)).map(a=>a.name)).not.toContain('PASSED_TOKEN');
+    expect((await turn(child.id,'env? PASSED_TOKEN')).text).toContain('PASSED_TOKEN is not set.');
+    expect((await json(`/api/sessions/${child.id}`)).events.some(e=>e.kind==='secret_assignments')).toBe(true);
+    expect((await stored()).includes(Buffer.from(value))).toBe(false);
+
+    // Deleting a giver revokes what it passed on.
+    ok(await call(parent.id,'share_secrets',{sessionId:peer.id,secrets:[]}));
+    await json(`/api/sessions/${parent.id}/secrets`,{assignments:[{secretId:secret.id,delivery:'environment',delegation:'passable'}]},'PUT');
+    ok(await call(parent.id,'share_secrets',{sessionId:peer.id,secrets:[{name:'PASSED_TOKEN'}]}));
+    expect((await held(peer.id)).map(a=>a.name)).toContain('PASSED_TOKEN');
+    const second=ok(await call(parent.id,'start_session',{provider:'demo',cwd:fixture,title:'Second child',requestId:'second',secrets:[{name:'PASSED_TOKEN',delivery:'environment'}]}));
+    created.push(second.id);
+    expect((await turn(second.id,'env? PASSED_TOKEN')).text).toContain('PASSED_TOKEN is set');
+    // Revoking an environment copy restarts that harness; deletion must not wait on it.
+    expect((await api(`/api/sessions/${parent.id}`,undefined,'DELETE')).ok).toBe(true);
+    await expect.poll(async()=>(await held(peer.id)).map(a=>a.name)).not.toContain('PASSED_TOKEN');
+    await expect.poll(async()=>(await held(second.id)).length).toBe(0);
+    await expect.poll(async()=>(await turn(second.id,'env? PASSED_TOKEN')).text,{timeout:20000}).toContain('PASSED_TOKEN is not set.');
+  }finally{
+    for(const id of created)await api(`/api/sessions/${id}`,undefined,'DELETE');
+    for(const id of [secret.id,restricted.id])await api(`/api/secrets/${id}`,undefined,'DELETE');
+  }
+});
+
 test('a password locks secrets until unlocked; commands wait and locked sessions restart with them',async({page})=>{
   const value='password-protected-fixture-value';
   const password='correct horse';

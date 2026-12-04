@@ -314,7 +314,7 @@ export function setupSessionSecrets({$,api,el,getActive}){
       const secret=secrets.find(s=>s.id===row.secretId);
       const item=el('div','session-secret'),heading=el('div','session-secret-heading');
       heading.append(el('strong','secret-name',secret?.name||row.name));
-      if(row.origin&&row.origin!=='human')heading.append(el('span','field-note',' · passed on by another session'));
+      if(row.origin&&row.origin!=='human')heading.append(el('span','field-note',` · passed on by ${row.originTitle?`“${row.originTitle}”`:'a deleted session'}; changing it makes it yours`));
       if(secret?.readable===false)heading.append(el('span','error-text',' · needs re-entry in Settings'));
       const remove=el('button','settings-action danger','Remove');remove.type='button';remove.onclick=()=>{rows.splice(index,1);render();};
       heading.append(remove);

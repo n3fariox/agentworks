@@ -3,11 +3,13 @@
 //! per-session scrubbing. Storage, sealing and assignment rules are in
 //! `agentworks_secrets`.
 use crate::{ApiResult, App, Session, communication as mail, fail};
-use agentworks_database::secrets::{SealedSecret, SealedValue, SecretAssignment, SecretGrant};
+use agentworks_database::secrets::{
+    Revoked, SealedSecret, SealedValue, SecretAssignment, SecretGrant, Shared,
+};
 use agentworks_secrets::{
     model::{
-        Approval, Assignment, Delegation, Delivery, validate_description, validate_name,
-        validate_value,
+        Approval, Assignment, Delegate, Delegation, Delivery, covered, delegate,
+        validate_description, validate_name, validate_value,
     },
     vault::{self, Opened, PasswordError, Vault},
 };
@@ -1348,6 +1350,27 @@ pub async fn get_assignments(State(app): State<App>, Path(id): Path<String>) -> 
                 "readable":readable(secret, vault)})
         })
         .collect();
+    drop(store);
+    // Name the session that passed each delegated secret on.
+    let sessions = app.sessions.lock().unwrap();
+    let assigned: Vec<Value> = assigned
+        .iter()
+        .map(|a| {
+            let mut row = json!(a);
+            if a.origin != "human" {
+                row["originTitle"] = json!(sessions.get(&a.origin).map(|s| {
+                    s.data
+                        .lock()
+                        .unwrap()
+                        .lifecycle
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| s.title.clone())
+                }));
+            }
+            row
+        })
+        .collect();
     Ok(Json(json!({"assignments": assigned, "secrets": secrets})))
 }
 
@@ -1404,10 +1427,14 @@ pub async fn set_assignments(
             .map(|row| assignment(row).describe())
             .collect::<Vec<_>>()
     };
-    let (before, after) = {
+    // Taken before the change, so no secret use runs between it and its follow-up.
+    let _gate = app.communication_lock.lock().await;
+    let ((before, after), revoked) = {
         let mut store = app.store.lock().unwrap();
-        let (before, after) = store
-            .replace_secret_assignments(&id, &grants, "human", now(), summary)
+        // Copies this session passed on that it no longer covers are revoked in the
+        // same commit.
+        let result = store
+            .replace_secret_assignments(&id, &grants, "human", now(), summary, &covers)
             .map_err(db_error)?
             .ok_or_else(|| {
                 fail(
@@ -1417,31 +1444,48 @@ pub async fn set_assignments(
             })?;
         // Before the store lock is released, so no use can pair the new assignments
         // with an earlier "allow for this session".
-        if summary(&before) != summary(&after) {
+        if summary(&result.0.0) != summary(&result.0.1) {
             allowed_uses().remove(&id);
         }
-        (before, after)
+        forget_allowed(&result.1);
+        result
     };
     let (before, after): (Vec<Assignment>, Vec<Assignment>) = (
         before.into_iter().map(assignment).collect(),
         after.into_iter().map(assignment).collect(),
     );
+    let restart = applied(&app, &s, &before, &after).await?;
+    apply_revoked(&app, revoked).await?;
+    Ok(Json(
+        json!({"assignments": after, "environmentChanged": restart}),
+    ))
+}
+
+/// Brings a live session up to date after its assignments changed: a transcript notice
+/// and, when its environment secrets changed, a harness restart (now when idle, after
+/// its turn when busy). "Allow for this session" answers must already be cleared.
+/// Callers hold the communication lock. Returns whether the environment changed.
+async fn applied(
+    app: &App,
+    s: &Arc<Session>,
+    before: &[Assignment],
+    after: &[Assignment],
+) -> mail::Result<bool> {
     let names = |list: &[Assignment]| list.iter().map(Assignment::describe).collect::<Vec<_>>();
-    if names(&before) != names(&after) {
-        s.emit("secret_assignments", json!({"secrets": names(&after)}));
+    if names(before) != names(after) {
+        s.emit("secret_assignments", json!({"secrets": names(after)}));
     }
-    // The process environment is fixed at start: restart an idle harness now, a busy one
-    // after its turn. A harness that is not running picks the change up when it starts.
+    // The process environment is fixed at start. A harness that is not running picks
+    // the change up when it starts.
     let environment = |list: &[Assignment]| {
         list.iter()
             .filter(|a| a.delivery == Delivery::Environment)
             .map(|a| a.secret_id.clone())
             .collect::<Vec<_>>()
     };
-    let restart = environment(&before) != environment(&after);
+    let restart = environment(before) != environment(after);
     if restart {
-        let _gate = app.communication_lock.lock().await;
-        crate::communication::refresh_harness(&app, &s, false)
+        crate::communication::refresh_harness(app, s, false)
             .await
             .map_err(|(code, error)| {
                 fail(
@@ -1450,9 +1494,184 @@ pub async fn set_assignments(
                 )
             })?;
     }
-    Ok(Json(
-        json!({"assignments": after, "environmentChanged": restart}),
-    ))
+    Ok(restart)
+}
+
+/// Whether a delegated copy is still covered by its giver's assignment, on stored rows.
+fn covers(giver: Option<&SecretAssignment>, copy: &SecretAssignment) -> bool {
+    covered(
+        giver.cloned().map(assignment).as_ref(),
+        &assignment(copy.clone()),
+    )
+}
+/// Drops "allow for this session" answers of sessions that just lost copies. Callers
+/// hold the store lock that committed the revocation.
+fn forget_allowed(revoked: &Revoked) {
+    let mut allowed = allowed_uses();
+    for (id, _) in revoked {
+        allowed.remove(id);
+    }
+}
+/// Notices and harness restarts for sessions whose copies were revoked. The copies are
+/// already gone; this only brings the live sessions up to date. Callers hold the
+/// communication lock.
+pub async fn apply_revoked(app: &App, revoked: Revoked) -> mail::Result<()> {
+    for (id, before) in revoked {
+        let Some(s) = app.sessions.lock().unwrap().get(&id).cloned() else {
+            continue;
+        };
+        let after = assignments(&app.store.lock().unwrap(), &id)?;
+        let before: Vec<Assignment> = before.into_iter().map(assignment).collect();
+        applied(app, &s, &before, &after).await?;
+    }
+    Ok(())
+}
+/// Deletes a session's saved state and, in the same commit, the secret copies it passed
+/// on, so no other session can use one once the session is gone.
+pub fn delete_session(app: &App, id: &str) -> Result<Revoked, (StatusCode, String)> {
+    let mut store = app.store.lock().unwrap();
+    let revoked = store.delete_revoking(id, &covers, now()).map_err(|_| {
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not delete saved session",
+        )
+    })?;
+    forget_allowed(&revoked);
+    Ok(revoked)
+}
+
+/// A secret given to a session when it is created, with who gave it.
+#[derive(Clone, Debug)]
+pub struct Granted {
+    /// `human`, or the session that passed it on.
+    pub origin: String,
+    pub secret_id: String,
+    pub delivery: Delivery,
+    pub delegation: Delegation,
+    pub approval: Approval,
+}
+impl Granted {
+    fn grant(&self) -> SecretGrant<'_> {
+        SecretGrant {
+            secret_id: &self.secret_id,
+            delivery: self.delivery.as_str(),
+            delegation: self.delegation.as_str(),
+            approval: self.approval.as_str(),
+        }
+    }
+}
+/// The grants to write with a new session's row.
+pub fn initial_grants(list: &[Granted]) -> Vec<(&str, SecretGrant<'_>)> {
+    list.iter()
+        .map(|g| (g.origin.as_str(), g.grant()))
+        .collect()
+}
+const MAX_DELEGATES: usize = 16;
+/// Reads a `secrets` tool argument: a list of `{name, delivery?, delegation?, approval?}`.
+pub fn delegates(value: Option<&Value>) -> mail::Result<Vec<Delegate>> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|e| {
+            bad(format!(
+                "secrets must be a list of {{name, delivery?, delegation?, approval?}}: {e}"
+            ))
+        }),
+    }
+}
+/// The copies `giver` may pass on for `requests`, checked against what it holds now.
+pub fn delegation(app: &App, giver: &str, requests: &[Delegate]) -> mail::Result<Vec<Granted>> {
+    if requests.len() > MAX_DELEGATES {
+        return Err(bad("Pass at most 16 secrets at once"));
+    }
+    let mut seen = HashSet::new();
+    if !requests.iter().all(|r| seen.insert(r.name.as_str())) {
+        return Err(bad("Each secret can be passed once"));
+    }
+    let held = assignments(&app.store.lock().unwrap(), giver)?;
+    requests
+        .iter()
+        .map(|request| {
+            let source = held
+                .iter()
+                .find(|a| a.name == request.name)
+                .ok_or_else(|| {
+                    fail(
+                        StatusCode::FORBIDDEN,
+                        format!("{} is not assigned to this session", request.name),
+                    )
+                })?;
+            let (delivery, delegation, approval) = delegate(source, request).map_err(bad)?;
+            Ok(Granted {
+                origin: giver.to_owned(),
+                secret_id: source.secret_id.clone(),
+                delivery,
+                delegation,
+                approval,
+            })
+        })
+        .collect()
+}
+/// A fork starts with its parent's assignments, each keeping its origin, so revoking a
+/// delegated secret reaches the fork too.
+pub fn fork_grants(app: &App, parent: &str) -> mail::Result<Vec<Granted>> {
+    Ok(assignments(&app.store.lock().unwrap(), parent)?
+        .into_iter()
+        .map(|a| Granted {
+            origin: a.origin,
+            secret_id: a.secret_id,
+            delivery: a.delivery,
+            delegation: a.delegation,
+            approval: a.approval,
+        })
+        .collect())
+}
+/// `share_secrets`: makes `requests` exactly what `giver` has passed to `target`.
+/// Callers hold the communication lock.
+pub async fn share(
+    app: &App,
+    giver: &Arc<Session>,
+    target: &Arc<Session>,
+    requests: &[Delegate],
+) -> mail::Result<Value> {
+    if target.id == giver.id {
+        return Err(bad("A session cannot share secrets with itself"));
+    }
+    let grants = delegation(app, &giver.id, requests)?;
+    let (before, after, revoked) = {
+        let mut store = app.store.lock().unwrap();
+        let rows: Vec<SecretGrant> = grants.iter().map(Granted::grant).collect();
+        match store
+            .share_secrets(&target.id, &giver.id, &rows, now(), &covers)
+            .map_err(db_error)?
+        {
+            Shared::Done((before, after), revoked) => {
+                if before != after {
+                    allowed_uses().remove(&target.id);
+                }
+                forget_allowed(&revoked);
+                (before, after, revoked)
+            }
+            Shared::Taken(name) => {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{name} is already assigned to that session by the user or another session"
+                    ),
+                ));
+            }
+            Shared::Missing => return Err(not_found()),
+        }
+    };
+    let before: Vec<Assignment> = before.into_iter().map(assignment).collect();
+    let after: Vec<Assignment> = after.into_iter().map(assignment).collect();
+    applied(app, target, &before, &after).await?;
+    apply_revoked(app, revoked).await?;
+    let shared: Vec<String> = after
+        .iter()
+        .filter(|a| a.origin == giver.id)
+        .map(Assignment::describe)
+        .collect();
+    Ok(json!({"session": target.id, "shared": shared}))
 }
 
 #[cfg(test)]
