@@ -4348,24 +4348,20 @@ async fn delete_slot_session(app: &App, s: &Session) -> Result<(), (StatusCode, 
 /// Callers hold the communication and run locks, have stopped the harness, and completed exit hooks.
 async fn delete_session_locked(app: &App, s: &Session) -> Result<(), (StatusCode, String)> {
     inbox_delivery::drop_from_sender(app, s, "Sender deleted")?;
-    app.store.lock().unwrap().delete(&s.id).map_err(|_| {
-        fail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not delete saved session",
-        )
-    })?;
+    // The secret copies this session passed on are revoked in the same commit.
+    let revoked = secrets::delete_session(app, &s.id)?;
     terminal::stop(&s.id, true).await;
     attachments::delete_session(&s.id);
     secrets::forget(&s.id);
     app.sessions.lock().unwrap().remove(&s.id);
-    // What this session passed on goes with it. Revoking can restart harnesses, which
-    // needs the run lock the caller holds, so it runs once the deletion has finished.
-    {
-        let (app, id) = (app.clone(), s.id.clone());
+    // The revoked copies are already gone. Notices and harness restarts follow once the
+    // deletion has finished: a restart needs the run lock the caller holds.
+    if !revoked.is_empty() {
+        let app = app.clone();
         tokio::spawn(async move {
             let _gate = app.communication_lock.lock().await;
-            if let Err((_, error)) = secrets::revoke_cascade(&app, vec![id]).await {
-                tracing::warn!("Could not revoke secrets passed on by a deleted session: {error}");
+            if let Err((_, error)) = secrets::apply_revoked(&app, revoked).await {
+                tracing::warn!("Could not update sessions after revoking secrets: {error}");
             }
         });
     }

@@ -4,7 +4,7 @@
 //! `agentworks_secrets`.
 use crate::{ApiResult, App, Session, communication as mail, fail};
 use agentworks_database::secrets::{
-    SealedSecret, SealedValue, SecretAssignment, SecretGrant, Shared,
+    Revoked, SealedSecret, SealedValue, SecretAssignment, SecretGrant, Shared,
 };
 use agentworks_secrets::{
     model::{
@@ -1427,10 +1427,14 @@ pub async fn set_assignments(
             .map(|row| assignment(row).describe())
             .collect::<Vec<_>>()
     };
-    let (before, after) = {
+    // Taken before the change, so no secret use runs between it and its follow-up.
+    let _gate = app.communication_lock.lock().await;
+    let ((before, after), revoked) = {
         let mut store = app.store.lock().unwrap();
-        let (before, after) = store
-            .replace_secret_assignments(&id, &grants, "human", now(), summary)
+        // Copies this session passed on that it no longer covers are revoked in the
+        // same commit.
+        let result = store
+            .replace_secret_assignments(&id, &grants, "human", now(), summary, &covers)
             .map_err(db_error)?
             .ok_or_else(|| {
                 fail(
@@ -1440,19 +1444,18 @@ pub async fn set_assignments(
             })?;
         // Before the store lock is released, so no use can pair the new assignments
         // with an earlier "allow for this session".
-        if summary(&before) != summary(&after) {
+        if summary(&result.0.0) != summary(&result.0.1) {
             allowed_uses().remove(&id);
         }
-        (before, after)
+        forget_allowed(&result.1);
+        result
     };
     let (before, after): (Vec<Assignment>, Vec<Assignment>) = (
         before.into_iter().map(assignment).collect(),
         after.into_iter().map(assignment).collect(),
     );
-    let _gate = app.communication_lock.lock().await;
     let restart = applied(&app, &s, &before, &after).await?;
-    // Copies this session passed on that it no longer covers go too.
-    revoke_cascade(&app, vec![id]).await?;
+    apply_revoked(&app, revoked).await?;
     Ok(Json(
         json!({"assignments": after, "environmentChanged": restart}),
     ))
@@ -1494,40 +1497,47 @@ async fn applied(
     Ok(restart)
 }
 
-/// Revokes delegated copies that their giver no longer covers, starting from the
-/// sessions in `changed` (whose assignments just changed, or that were deleted) and
-/// following each revoked copy to what its holder passed on. Callers hold the
+/// Whether a delegated copy is still covered by its giver's assignment, on stored rows.
+fn covers(giver: Option<&SecretAssignment>, copy: &SecretAssignment) -> bool {
+    covered(
+        giver.cloned().map(assignment).as_ref(),
+        &assignment(copy.clone()),
+    )
+}
+/// Drops "allow for this session" answers of sessions that just lost copies. Callers
+/// hold the store lock that committed the revocation.
+fn forget_allowed(revoked: &Revoked) {
+    let mut allowed = allowed_uses();
+    for (id, _) in revoked {
+        allowed.remove(id);
+    }
+}
+/// Notices and harness restarts for sessions whose copies were revoked. The copies are
+/// already gone; this only brings the live sessions up to date. Callers hold the
 /// communication lock.
-pub async fn revoke_cascade(app: &App, changed: Vec<String>) -> mail::Result<()> {
-    let affected = {
-        let mut store = app.store.lock().unwrap();
-        let affected = store
-            .revoke_uncovered(
-                &changed,
-                |giver, copy| {
-                    covered(
-                        giver.cloned().map(assignment).as_ref(),
-                        &assignment(copy.clone()),
-                    )
-                },
-                now(),
-            )
-            .map_err(db_error)?;
-        let mut out = Vec::new();
-        for (id, before) in affected {
-            allowed_uses().remove(&id);
-            out.push((id.clone(), before, assignments(&store, &id)?));
-        }
-        out
-    };
-    for (id, before, after) in affected {
+pub async fn apply_revoked(app: &App, revoked: Revoked) -> mail::Result<()> {
+    for (id, before) in revoked {
         let Some(s) = app.sessions.lock().unwrap().get(&id).cloned() else {
             continue;
         };
+        let after = assignments(&app.store.lock().unwrap(), &id)?;
         let before: Vec<Assignment> = before.into_iter().map(assignment).collect();
         applied(app, &s, &before, &after).await?;
     }
     Ok(())
+}
+/// Deletes a session's saved state and, in the same commit, the secret copies it passed
+/// on, so no other session can use one once the session is gone.
+pub fn delete_session(app: &App, id: &str) -> Result<Revoked, (StatusCode, String)> {
+    let mut store = app.store.lock().unwrap();
+    let revoked = store.delete_revoking(id, &covers, now()).map_err(|_| {
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not delete saved session",
+        )
+    })?;
+    forget_allowed(&revoked);
+    Ok(revoked)
 }
 
 /// A secret given to a session when it is created, with who gave it.
@@ -1627,18 +1637,19 @@ pub async fn share(
         return Err(bad("A session cannot share secrets with itself"));
     }
     let grants = delegation(app, &giver.id, requests)?;
-    let (before, after) = {
+    let (before, after, revoked) = {
         let mut store = app.store.lock().unwrap();
         let rows: Vec<SecretGrant> = grants.iter().map(Granted::grant).collect();
         match store
-            .share_secrets(&target.id, &giver.id, &rows, now())
+            .share_secrets(&target.id, &giver.id, &rows, now(), &covers)
             .map_err(db_error)?
         {
-            Shared::Done((before, after)) => {
+            Shared::Done((before, after), revoked) => {
                 if before != after {
                     allowed_uses().remove(&target.id);
                 }
-                (before, after)
+                forget_allowed(&revoked);
+                (before, after, revoked)
             }
             Shared::Taken(name) => {
                 return Err(fail(
@@ -1654,7 +1665,7 @@ pub async fn share(
     let before: Vec<Assignment> = before.into_iter().map(assignment).collect();
     let after: Vec<Assignment> = after.into_iter().map(assignment).collect();
     applied(app, target, &before, &after).await?;
-    revoke_cascade(app, vec![target.id.clone()]).await?;
+    apply_revoked(app, revoked).await?;
     let shared: Vec<String> = after
         .iter()
         .filter(|a| a.origin == giver.id)

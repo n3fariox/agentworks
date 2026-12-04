@@ -144,10 +144,75 @@ fn audit_delegation(
         params![origin, session, names.join(","), now],
     )
 }
+/// Whether a delegated copy is still covered by what its giver (if any) holds now.
+pub type Covered<'a> = &'a dyn Fn(Option<&SecretAssignment>, &SecretAssignment) -> bool;
+/// Sessions that lost delegated copies, each with its assignments before.
+pub type Revoked = Vec<(String, Vec<SecretAssignment>)>;
+
+/// Revokes, inside the caller's transaction, delegated copies their giver no longer
+/// covers, starting from the sessions in `changed` and following the chain: a revoked
+/// copy also revokes what its holder passed on. Run in the same transaction as the
+/// change that caused it, so no reader ever sees a copy its giver no longer covers.
+fn revoke_in(
+    db: &Connection,
+    changed: &[String],
+    covered: Covered<'_>,
+    now: i64,
+) -> rusqlite::Result<Revoked> {
+    let mut affected: Revoked = Vec::new();
+    let mut pending: Vec<String> = changed.to_vec();
+    while let Some(giver) = pending.pop() {
+        let held = assignments(db, &giver)?;
+        let holders: Vec<String> = db
+            .prepare("SELECT DISTINCT session_id FROM session_secrets WHERE origin=?1")?
+            .query_map([&giver], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for holder in holders {
+            let copies = assignments(db, &holder)?;
+            let revoked: Vec<&SecretAssignment> = copies
+                .iter()
+                .filter(|copy| copy.origin == giver)
+                .filter(|copy| {
+                    let source = held.iter().find(|h| h.secret_id == copy.secret_id);
+                    !covered(source, copy)
+                })
+                .collect();
+            if revoked.is_empty() {
+                continue;
+            }
+            for copy in &revoked {
+                db.execute(
+                    "DELETE FROM session_secrets WHERE session_id=?1 AND secret_id=?2",
+                    params![holder, copy.secret_id],
+                )?;
+                db.execute(
+                    "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES (?1,'secrets.revoke',?2,?3,?4)",
+                    params![giver, holder, copy.name, now],
+                )?;
+            }
+            if !affected.iter().any(|(id, _)| *id == holder) {
+                affected.push((holder.clone(), copies.clone()));
+            }
+            pending.push(holder);
+        }
+    }
+    Ok(affected)
+}
+
+/// `revoke_in` for a session deleted in the caller's transaction.
+pub(crate) fn revoke_deleted(
+    db: &Connection,
+    id: &str,
+    covered: Covered<'_>,
+    now: i64,
+) -> rusqlite::Result<Revoked> {
+    revoke_in(db, &[id.to_owned()], covered, now)
+}
+
 /// The outcome of `share_secrets`.
 pub enum Shared {
-    /// The session's assignments before and after.
-    Done(Replaced),
+    /// The session's assignments before and after, and the copies that revoked.
+    Done(Replaced, Revoked),
     /// A secret is already assigned to the session by the user or another session.
     Taken(String),
     /// A secret no longer exists.
@@ -239,6 +304,7 @@ impl Store {
         origin: &str,
         grants: &[SecretGrant<'_>],
         now: i64,
+        covered: Covered<'_>,
     ) -> rusqlite::Result<Shared> {
         let tx = self.connection.transaction()?;
         let before = assignments(&tx, session)?;
@@ -264,11 +330,31 @@ impl Store {
             )?;
         }
         let after = assignments(&tx, session)?;
-        if before != after {
-            audit_delegation(&tx, origin, session, &after, now)?;
+        // Names only, never values: each withdrawn grant, then the ones granted or changed.
+        for withdrawn in before
+            .iter()
+            .filter(|b| b.origin == origin && !after.iter().any(|a| a.secret_id == b.secret_id))
+        {
+            tx.execute(
+                "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES (?1,'secrets.revoke',?2,?3,?4)",
+                params![origin, session, withdrawn.name, now],
+            )?;
         }
+        let granted: Vec<&str> = after
+            .iter()
+            .filter(|a| a.origin == origin && !before.contains(a))
+            .map(|a| a.name.as_str())
+            .collect();
+        if !granted.is_empty() {
+            tx.execute(
+                "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES (?1,'secrets.delegate',?2,?3,?4)",
+                params![origin, session, granted.join(","), now],
+            )?;
+        }
+        // What this session passed on of what it no longer holds goes in the same commit.
+        let revoked = revoke_in(&tx, &[session.to_owned()], covered, now)?;
         tx.commit()?;
-        Ok(Shared::Done((before, after)))
+        Ok(Shared::Done((before, after), revoked))
     }
     /// Revokes delegated copies their giver no longer covers, following the chain: a
     /// revoked copy also revokes what its holder passed on. `changed` are the sessions
@@ -277,47 +363,11 @@ impl Store {
     pub fn revoke_uncovered(
         &mut self,
         changed: &[String],
-        covered: impl Fn(Option<&SecretAssignment>, &SecretAssignment) -> bool,
+        covered: Covered<'_>,
         now: i64,
-    ) -> rusqlite::Result<Vec<(String, Vec<SecretAssignment>)>> {
+    ) -> rusqlite::Result<Revoked> {
         let tx = self.connection.transaction()?;
-        let mut affected: Vec<(String, Vec<SecretAssignment>)> = Vec::new();
-        let mut pending: Vec<String> = changed.to_vec();
-        while let Some(giver) = pending.pop() {
-            let held = assignments(&tx, &giver)?;
-            let holders: Vec<String> = tx
-                .prepare("SELECT DISTINCT session_id FROM session_secrets WHERE origin=?1")?
-                .query_map([&giver], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for holder in holders {
-                let copies = assignments(&tx, &holder)?;
-                let revoked: Vec<&SecretAssignment> = copies
-                    .iter()
-                    .filter(|copy| copy.origin == giver)
-                    .filter(|copy| {
-                        let source = held.iter().find(|h| h.secret_id == copy.secret_id);
-                        !covered(source, copy)
-                    })
-                    .collect();
-                if revoked.is_empty() {
-                    continue;
-                }
-                for copy in &revoked {
-                    tx.execute(
-                        "DELETE FROM session_secrets WHERE session_id=?1 AND secret_id=?2",
-                        params![holder, copy.secret_id],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES (?1,'secrets.revoke',?2,?3,?4)",
-                        params![giver, holder, copy.name, now],
-                    )?;
-                }
-                if !affected.iter().any(|(id, _)| *id == holder) {
-                    affected.push((holder.clone(), copies.clone()));
-                }
-                pending.push(holder);
-            }
-        }
+        let affected = revoke_in(&tx, changed, covered, now)?;
         tx.commit()?;
         Ok(affected)
     }
@@ -471,7 +521,8 @@ impl Store {
         origin: &str,
         now: i64,
         summary: impl Fn(&[SecretAssignment]) -> Vec<String>,
-    ) -> rusqlite::Result<Option<Replaced>> {
+        covered: Covered<'_>,
+    ) -> rusqlite::Result<Option<(Replaced, Revoked)>> {
         let tx = self.connection.transaction()?;
         let before = assignments(&tx, session)?;
         tx.execute("DELETE FROM session_secrets WHERE session_id=?1", [session])?;
@@ -502,8 +553,10 @@ impl Store {
                 params![session, summary(&after).join(", "), now],
             )?;
         }
+        // Copies this session passed on that it no longer covers go in the same commit.
+        let revoked = revoke_in(&tx, &[session.to_owned()], covered, now)?;
         tx.commit()?;
-        Ok(Some((before, after)))
+        Ok(Some(((before, after), revoked)))
     }
 }
 
@@ -634,22 +687,30 @@ mod tests {
                 .map(|a| format!("{} {}", a.name, a.delivery))
                 .collect::<Vec<_>>()
         };
-        let (before, after) = db
+        let ((before, after), _) = db
             .replace_secret_assignments(
                 "s",
                 &[grant("1", "environment"), grant("2", "tool")],
                 "human",
                 3,
                 summary,
+                &|_, _| true,
             )
             .unwrap()
             .unwrap();
         assert!(before.is_empty());
         assert_eq!(summary(&after), ["A_TOKEN tool", "B_TOKEN environment"]);
         assert!(
-            db.replace_secret_assignments("s", &[grant("missing", "tool")], "human", 4, summary)
-                .unwrap()
-                .is_none()
+            db.replace_secret_assignments(
+                "s",
+                &[grant("missing", "tool")],
+                "human",
+                4,
+                summary,
+                &|_, _| true
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(
             db.secret_assignments("s").unwrap(),
@@ -657,13 +718,14 @@ mod tests {
             "a missing secret changes nothing"
         );
         // Retained secrets with the same terms keep their origin.
-        let (_, kept) = db
+        let ((_, kept), _) = db
             .replace_secret_assignments(
                 "s",
                 &[grant("1", "environment")],
                 "other-session",
                 5,
                 summary,
+                &|_, _| true,
             )
             .unwrap()
             .unwrap();
@@ -721,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_copies_follow_their_giver_and_revocation_cascades() {
+    fn shared_copies_follow_their_giver_and_revocation_commits_with_the_change() {
         let mut db = Store::memory().unwrap();
         db.connection
             .execute_batch(
@@ -736,58 +798,50 @@ mod tests {
                 .map(|a| format!("{} {} {}", a.name, a.delegation, a.origin))
                 .collect::<Vec<_>>()
         };
+        // Covered means the giver still holds it as passable.
+        let covered = |giver: Option<&SecretAssignment>, _: &SecretAssignment| {
+            giver.is_some_and(|g| g.delegation == "passable")
+        };
         let passable = SecretGrant {
             secret_id: "1",
             delivery: "tool",
             delegation: "passable",
             approval: "none",
         };
-        db.replace_secret_assignments("a", &[passable], "human", 1, summary)
+        db.replace_secret_assignments("a", &[passable], "human", 1, summary, &covered)
             .unwrap()
             .unwrap();
         // a passes it to b (passable), b passes it to c.
         assert!(matches!(
-            db.share_secrets("b", "a", &[passable], 2).unwrap(),
-            Shared::Done(_)
+            db.share_secrets("b", "a", &[passable], 2, &covered).unwrap(),
+            Shared::Done(_, revoked) if revoked.is_empty()
         ));
         assert!(matches!(
-            db.share_secrets("c", "b", &[grant("1", "tool")], 3)
+            db.share_secrets("c", "b", &[grant("1", "tool")], 3, &covered)
                 .unwrap(),
-            Shared::Done(_)
+            Shared::Done(..)
         ));
         // Another giver cannot replace it, and a missing secret changes nothing.
         assert!(matches!(
-            db.share_secrets("c", "a", &[grant("1", "tool")], 4).unwrap(),
+            db.share_secrets("c", "a", &[grant("1", "tool")], 4, &covered).unwrap(),
             Shared::Taken(name) if name == "TOKEN"
         ));
         assert!(matches!(
-            db.share_secrets("c", "b", &[grant("missing", "tool")], 4)
+            db.share_secrets("c", "b", &[grant("missing", "tool")], 4, &covered)
                 .unwrap(),
             Shared::Missing
         ));
         assert_eq!(db.secret_assignments("c").unwrap()[0].origin, "b");
 
-        // Covered means the giver still holds it as passable.
-        let covered = |giver: Option<&SecretAssignment>, _: &SecretAssignment| {
-            giver.is_some_and(|g| g.delegation == "passable")
-        };
-        assert!(
-            db.revoke_uncovered(&["a".into()], covered, 5)
-                .unwrap()
-                .is_empty()
-        );
-        // The user makes it restricted on a: b's copy goes, and with it c's.
-        db.replace_secret_assignments("a", &[grant("1", "tool")], "human", 6, summary)
+        // The user makes it restricted on a: b's copy and c's go in the same commit.
+        let (_, revoked) = db
+            .replace_secret_assignments("a", &[grant("1", "tool")], "human", 6, summary, &covered)
             .unwrap()
             .unwrap();
-        let affected = db.revoke_uncovered(&["a".into()], covered, 6).unwrap();
-        let mut ids: Vec<&str> = affected.iter().map(|(id, _)| id.as_str()).collect();
+        let mut ids: Vec<&str> = revoked.iter().map(|(id, _)| id.as_str()).collect();
         ids.sort();
         assert_eq!(ids, ["b", "c"]);
-        assert_eq!(
-            affected.iter().find(|(id, _)| id == "c").unwrap().1.len(),
-            1
-        );
+        assert_eq!(revoked.iter().find(|(id, _)| id == "c").unwrap().1.len(), 1);
         assert!(db.secret_assignments("b").unwrap().is_empty());
         assert!(db.secret_assignments("c").unwrap().is_empty());
         assert_eq!(
@@ -798,28 +852,159 @@ mod tests {
             2
         );
 
-        // Sharing an empty list withdraws a giver's grants; a user edit that changes the
-        // terms of a delegated grant makes it the user's own.
-        db.replace_secret_assignments("a", &[passable], "human", 7, summary)
+        // b withdrawing what it shared with nobody revokes nothing; withdrawing what a
+        // shared with b also revokes what b passed on.
+        db.replace_secret_assignments("a", &[passable], "human", 7, summary, &covered)
             .unwrap()
             .unwrap();
-        db.share_secrets("b", "a", &[grant("1", "tool")], 8)
+        db.share_secrets("b", "a", &[passable], 8, &covered)
             .unwrap();
-        let Shared::Done((_, after)) = db.share_secrets("b", "a", &[], 9).unwrap() else {
+        db.share_secrets("c", "b", &[grant("1", "tool")], 8, &covered)
+            .unwrap();
+        let Shared::Done((_, after), revoked) =
+            db.share_secrets("b", "a", &[], 9, &covered).unwrap()
+        else {
             panic!("withdrawn");
         };
         assert!(after.is_empty());
-        db.share_secrets("b", "a", &[grant("1", "tool")], 10)
+        assert_eq!(revoked.len(), 1, "c's copy from b goes with it");
+        let outcomes = |action: &str, target: &str| -> Vec<String> {
+            db.connection
+                .prepare(
+                    "SELECT outcome FROM agent_audit WHERE action=?1 AND target=?2 ORDER BY id",
+                )
+                .unwrap()
+                .query_map([action, target], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            outcomes("secrets.revoke", "b").last().map(String::as_str),
+            Some("TOKEN"),
+            "a withdrawal names what was withdrawn"
+        );
+        assert!(
+            outcomes("secrets.delegate", "b")
+                .iter()
+                .all(|o| !o.is_empty()),
+            "no blank delegation records"
+        );
+        assert!(
+            !outcomes("secrets.delegate", "b")
+                .join(",")
+                .contains("nnvalue"),
+            "never values"
+        );
+        assert!(db.secret_assignments("c").unwrap().is_empty());
+
+        // A user edit that changes the terms of a delegated grant makes it the user's own.
+        db.share_secrets("b", "a", &[grant("1", "tool")], 10, &covered)
             .unwrap();
-        let (_, kept) = db
-            .replace_secret_assignments("b", &[grant("1", "tool")], "human", 11, summary)
+        let ((_, kept), _) = db
+            .replace_secret_assignments("b", &[grant("1", "tool")], "human", 11, summary, &covered)
             .unwrap()
             .unwrap();
         assert_eq!(kept[0].origin, "a", "same terms keep the origin");
-        let (_, taken) = db
-            .replace_secret_assignments("b", &[passable], "human", 12, summary)
+        let ((_, taken), _) = db
+            .replace_secret_assignments("b", &[passable], "human", 12, summary, &covered)
             .unwrap()
             .unwrap();
         assert_eq!(taken[0].origin, "human", "changed terms become the user's");
+
+        // Deleting a giver revokes its copies in the same commit as the deletion.
+        db.connection
+            .execute_batch("INSERT INTO sessions VALUES ('d','{}','{}');")
+            .unwrap();
+        db.share_secrets("d", "b", &[grant("1", "tool")], 13, &covered)
+            .unwrap();
+        let revoked = db.delete_revoking("b", &covered, 14).unwrap();
+        assert_eq!(revoked.len(), 1);
+        assert!(db.secret_assignments("d").unwrap().is_empty());
+    }
+
+    /// A reader on another connection, like a secret use, must never see a copy whose
+    /// giver no longer covers it: the change and its revocations commit together.
+    #[test]
+    fn readers_never_see_a_copy_its_giver_no_longer_covers() {
+        let path = std::env::temp_dir().join(format!(
+            "agentworks-delegation-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let mut db = Store::open(&path).unwrap();
+        db.connection
+            .execute_batch("INSERT INTO sessions VALUES ('a','{}','{}'),('b','{}','{}');")
+            .unwrap();
+        db.create_secret("1", "TOKEN", "", &value(b"nnvalue"), 1)
+            .unwrap()
+            .unwrap();
+        let summary = |_: &[SecretAssignment]| Vec::new();
+        let covered = |giver: Option<&SecretAssignment>, _: &SecretAssignment| {
+            giver.is_some_and(|g| g.delegation == "passable")
+        };
+        let passable = SecretGrant {
+            secret_id: "1",
+            delivery: "tool",
+            delegation: "passable",
+            approval: "none",
+        };
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, done) = (path.clone(), done.clone());
+            std::thread::spawn(move || {
+                let connection = Connection::open(&path).unwrap();
+                connection
+                    .busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let (mut reads, mut copies) = (0, 0);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    // One statement, as authorize() reads: b's copy and a's own row.
+                    let (copy, giver): (Option<String>, Option<String>) = connection
+                        .query_row(
+                            "SELECT (SELECT origin FROM session_secrets WHERE session_id='b' AND secret_id='1'),
+                                    (SELECT delegation FROM session_secrets WHERE session_id='a' AND secret_id='1')",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    if copy.is_some() {
+                        copies += 1;
+                        assert_eq!(
+                            giver.as_deref(),
+                            Some("passable"),
+                            "b held a copy a no longer covered"
+                        );
+                    }
+                    reads += 1;
+                }
+                (reads, copies)
+            })
+        };
+        for round in 0..200 {
+            db.replace_secret_assignments("a", &[passable], "human", round, summary, &covered)
+                .unwrap()
+                .unwrap();
+            db.share_secrets("b", "a", &[grant("1", "tool")], round, &covered)
+                .unwrap();
+            db.replace_secret_assignments(
+                "a",
+                &[grant("1", "tool")],
+                "human",
+                round,
+                summary,
+                &covered,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (reads, copies) = reader.join().unwrap();
+        assert!(
+            reads > 0 && copies > 0,
+            "the reader saw both states ({reads}, {copies})"
+        );
+        for suffix in ["", "-wal", "-shm", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

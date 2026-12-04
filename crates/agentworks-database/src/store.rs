@@ -389,6 +389,25 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    /// As `delete`, also revoking in the same commit the secret copies this session
+    /// passed on, so no other session can use one after the session is gone.
+    pub fn delete_revoking(
+        &mut self,
+        id: &str,
+        covered: crate::secrets::Covered<'_>,
+        now: i64,
+    ) -> Result<crate::secrets::Revoked> {
+        self.written.remove(id);
+        let tx = self.connection.transaction()?;
+        tx.execute(
+            "UPDATE automation_runs SET status='deleted' WHERE session_id=?1",
+            [id],
+        )?;
+        tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        let revoked = crate::secrets::revoke_deleted(&tx, id, covered, now)?;
+        tx.commit()?;
+        Ok(revoked)
+    }
     pub fn automations<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<T>> {
         let mut stmt = self
             .connection
