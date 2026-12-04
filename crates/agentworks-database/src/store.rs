@@ -32,6 +32,11 @@ pub struct Metadata {
     pub host_id: String,
     pub location_id: String,
 }
+// Raw command announcements duplicate the normalized `commands` event. Exclude
+// them before transcript read budgets, including for sessions saved by older builds.
+// IS comparisons keep events with missing fields eligible.
+const TRANSCRIPT_EVENT: &str = "NOT (json_extract(payload,'$.kind') IS 'acp' AND json_extract(payload,'$.data.sessionUpdate') IS 'available_commands_update')";
+
 /// The retained event window for `Store::recent` rows, with its serialized size.
 pub fn window(recent: Vec<String>) -> Result<(VecDeque<Value>, usize)> {
     let mut events = recent
@@ -705,20 +710,21 @@ impl Store {
         }
         Ok(sessions)
     }
-    /// Stored payloads of a session's newest events, newest first. Parse them with
-    /// `window` after releasing the store, so other sessions can keep writing.
+    /// Stored payloads of a session's newest transcript events, newest first.
+    /// Raw command announcements are omitted; the normalized settings carry them.
+    /// Parse with `window` after releasing the store, so other sessions can keep writing.
     pub fn recent(&self, id: &str) -> Result<Vec<String>> {
         let mut events = self
             .connection
-            .prepare("SELECT payload FROM events WHERE session_id=?1 ORDER BY seq DESC LIMIT ?2")?;
+            .prepare(&format!("SELECT payload FROM events WHERE session_id=?1 AND {TRANSCRIPT_EVENT} ORDER BY seq DESC LIMIT ?2"))?;
         let recent = events
             .query_map(params![id, MAX_EVENTS as i64], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(recent)
     }
-    /// Stored events with seq strictly below `before`, oldest first: the newest `limit`
+    /// Stored transcript events with seq strictly below `before`, oldest first: the newest `limit`
     /// such events, cut at `max_bytes` (at least one event is always returned). The flag
-    /// reports whether any stored event remains below the returned page.
+    /// reports whether any eligible transcript event remains below the returned page.
     pub fn older_events(
         &self,
         id: &str,
@@ -728,7 +734,7 @@ impl Store {
     ) -> Result<(Vec<Value>, bool)> {
         let before = i64::try_from(before)?;
         let mut query = self.connection.prepare(
-            "SELECT seq,payload FROM events WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+            &format!("SELECT seq,payload FROM events WHERE session_id=?1 AND seq<?2 AND {TRANSCRIPT_EVENT} ORDER BY seq DESC LIMIT ?3"),
         )?;
         let rows = query.query_map(params![id, before, i64::try_from(limit)?], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -745,7 +751,7 @@ impl Store {
         }
         page.reverse();
         let more = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND seq<?2)",
+            &format!("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND seq<?2 AND {TRANSCRIPT_EVENT})"),
             params![id, earliest],
             |r| r.get::<_, bool>(0),
         )?;
@@ -1450,6 +1456,54 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(path.with_extension("sqlite3.lock")).unwrap();
     }
+    #[test]
+    fn command_announcements_do_not_consume_transcript_read_budgets() {
+        let store = Store::memory().unwrap();
+        store
+            .connection
+            .execute_batch("INSERT INTO sessions VALUES ('a','{}','{}');")
+            .unwrap();
+        let announcement = |seq| json!({"seq":seq,"kind":"acp","data":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help","description":"x".repeat(MAX_EVENT_BYTES + 1)}]}});
+        for event in [
+            announcement(1),
+            json!({"seq":2,"kind":"user","data":{"text":"hello"}}),
+            json!({"seq":3,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}),
+            announcement(4),
+            json!({"seq":5,"kind":"commands","data":[{"name":"help"}]}),
+        ] {
+            store
+                .connection
+                .execute(
+                    "INSERT INTO events VALUES ('a',?1,?2)",
+                    params![event["seq"].as_i64().unwrap(), event.to_string()],
+                )
+                .unwrap();
+        }
+        let (events, _) = window(store.recent("a").unwrap()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e["seq"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [2, 3, 5]
+        );
+        // Invisible rows count against neither the row nor the byte limit.
+        let (page, more) = store.older_events("a", 5, 1, 1).unwrap();
+        assert_eq!(page[0]["seq"], 3);
+        assert!(more);
+        let (page, more) = store.older_events("a", 3, 1, 1).unwrap();
+        assert_eq!(page[0]["seq"], 2);
+        assert!(!more, "only an invisible announcement remains");
+        let (page, more) = store.older_events("a", 2, 1, 1).unwrap();
+        assert!(page.is_empty());
+        assert!(!more);
+        let count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 5, "reading leaves stored events intact");
+    }
+
     #[test]
     fn older_events_page_backwards_without_gaps_or_overlap() {
         let path =

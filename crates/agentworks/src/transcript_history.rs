@@ -100,7 +100,9 @@ pub fn without_superseded(events: Vec<Value>) -> Vec<Value> {
     let mut contexts = 0;
     let mut keep = vec![true; events.len()];
     for (i, e) in events.iter().enumerate().rev() {
-        if SETTINGS.contains(&e["kind"].as_str().unwrap_or("")) {
+        if SETTINGS.contains(&e["kind"].as_str().unwrap_or(""))
+            || (e["kind"] == "acp" && e["data"]["sessionUpdate"] == "available_commands_update")
+        {
             keep[i] = false;
             continue;
         }
@@ -256,6 +258,19 @@ mod tests {
         // An event that sets nothing valid only counts.
         let events = vec![usage(1, json!({"used":-1})), usage(2, json!({"used":1}))];
         assert_eq!(seqs(&without_superseded(events)), [2]);
+    }
+
+    #[test]
+    fn command_announcements_do_not_crowd_out_opening_text() {
+        let events = vec![
+            json!({"seq":1,"kind":"user","data":{"text":"hello"}}),
+            json!({"seq":2,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}),
+            json!({"seq":3,"kind":"commands","data":[{"name":"help"}]}),
+            json!({"seq":4,"kind":"acp","data":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help","description":"x".repeat(OPEN_BYTES * 2)}]}}),
+        ];
+        let (kept, cut) = opening(without_superseded(events));
+        assert_eq!(seqs(&kept), [1, 2]);
+        assert!(!cut);
     }
 
     #[test]

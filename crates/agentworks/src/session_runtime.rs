@@ -585,6 +585,10 @@ pub async fn run(
             let Some((update,is_child))=notify_sessions.lock().unwrap().route(notification) else {return Ok(());};
             if !is_child && update["sessionUpdate"]=="available_commands_update" {
                 notify_s.set_commands(update["availableCommands"].clone());
+                // The normalized commands event and snapshot already carry this list.
+                // Keeping the raw announcement duplicates a potentially large,
+                // invisible payload in the transcript window.
+                return Ok(());
             } else if !is_child && matches!(update["sessionUpdate"].as_str(), Some("config_option_update"|"current_mode_update")) {
                 crate::session_config::publish(&notify_s, &update);
             }
