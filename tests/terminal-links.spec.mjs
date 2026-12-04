@@ -10,7 +10,7 @@ async function fixture(page){
       <link rel="stylesheet" href="/vendor/xterm.css">
       <link rel="stylesheet" href="/workspace.css">
       <section id="session-terminal" style="width:620px;height:300px">
-        <div id="terminal-status"></div><button id="terminal-restart" hidden></button>
+        <div class="terminal-toolbar"><span id="terminal-status"></span><button id="terminal-restart" hidden></button></div>
         <span id="terminal-cell-measure">W</span><div id="terminal-surface"></div>
       </section>
       <script type="module">
@@ -32,6 +32,29 @@ async function fixture(page){
     await expect(page.locator('.xterm-rows')).toContainText(/auth.example|accounts.google.com/);
   };
 }
+
+test('terminal zoom resizes the grid, persists across reload, and resets',async({page})=>{
+  const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  await fixture(page);
+  const original=await page.evaluate(()=>({cols:__terminal.cols,rows:__terminal.rows}));
+  await page.getByRole('button',{name:'Zoom in terminal',exact:true}).click();
+  await expect(page.getByRole('button',{name:'Reset terminal zoom'})).toHaveText('107%');
+  await expect.poll(()=>page.evaluate(()=>__terminal.cols)).toBeLessThan(original.cols);
+  await expect.poll(()=>page.evaluate(()=>__terminal.rows)).toBeLessThan(original.rows);
+  expect(await page.evaluate(()=>__terminal.options.fontSize)).toBe(15);
+  await page.reload();
+  await expect(page.locator('#terminal-status')).toHaveText('Shell running');
+  expect(await page.evaluate(()=>__terminal.options.fontSize)).toBe(15);
+  await page.getByRole('button',{name:'Zoom out terminal',exact:true}).click();
+  await expect.poll(()=>page.evaluate(()=>__terminal.cols)).toBe(original.cols);
+  await page.getByRole('button',{name:'Zoom out terminal',exact:true}).click();
+  await expect.poll(()=>page.evaluate(()=>__terminal.cols)).toBeGreaterThan(original.cols);
+  await page.getByRole('button',{name:'Reset terminal zoom'}).click();
+  await expect(page.getByRole('button',{name:'Reset terminal zoom'})).toHaveText('100%');
+  await expect.poll(()=>page.evaluate(()=>({cols:__terminal.cols,rows:__terminal.rows}))).toEqual(original);
+  expect(await page.evaluate(()=>localStorage.getItem('agentworks-terminal-font-size'))).toBe('14');
+  expect(errors).toEqual([]);
+});
 
 test('auth URLs open intact in a separate tab and remain selectable',async({page})=>{
   const send=await fixture(page),url='https://auth.example/activate?user_code=ABCD-1234&state=a%2Fb';
