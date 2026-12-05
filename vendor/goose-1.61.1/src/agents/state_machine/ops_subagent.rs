@@ -132,11 +132,21 @@ impl SubagentRunner<Session> for ForegroundSubagentRunner {
                 "it does not belong to this session".to_string(),
             ));
         }
+        self.record_state(&subagent.id, "running").await;
+        self.observe(
+            &subagent,
+            crate::agents::agentworks_subagents::SubagentEvent::Started,
+        );
         if let Some(output) = subagent
             .conversation
             .as_ref()
             .and_then(FinalOutputTool::latest_turn_output)
         {
+            self.record_state(&subagent.id, "end_turn").await;
+            self.observe(
+                &subagent,
+                crate::agents::agentworks_subagents::SubagentEvent::Finished("end_turn"),
+            );
             return ended(SubagentOutcome::Completed(output));
         }
         let notice = if is_resume(&subagent) {
@@ -357,13 +367,17 @@ mod tests {
             runner.requested_subagent_session_ids(&parent, &delegate_message("second")),
             ["second"]
         );
-        assert!(runner
-            .requested_subagent_session_ids(&parent, &Message::user().with_text("delegate"))
-            .is_empty());
+        assert!(
+            runner
+                .requested_subagent_session_ids(&parent, &Message::user().with_text("delegate"))
+                .is_empty()
+        );
         parent.session_type = SessionType::SubAgent;
-        assert!(runner
-            .requested_subagent_session_ids(&parent, &mixed)
-            .is_empty());
+        assert!(
+            runner
+                .requested_subagent_session_ids(&parent, &mixed)
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -606,9 +620,11 @@ mod tests {
             )
         );
         assert!(hidden[1].starts_with("Subagent missing-subagent failed: "));
-        assert!(notices(&mut rx)
-            .iter()
-            .all(|notice| !notice.starts_with("Running subagent")));
+        assert!(
+            notices(&mut rx)
+                .iter()
+                .all(|notice| !notice.starts_with("Running subagent"))
+        );
         Ok(())
     }
 

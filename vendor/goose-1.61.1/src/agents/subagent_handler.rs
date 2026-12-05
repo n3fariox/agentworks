@@ -1,15 +1,16 @@
+use super::agentworks_subagents::SubagentEvent;
 use crate::{
     agents::{
-        state_machine::messages_since_kickoff, AgentEvent, SessionConfig, StateMachineServices,
+        AgentEvent, SessionConfig, StateMachineServices, state_machine::messages_since_kickoff,
     },
     conversation::message::{ActionRequiredData, Message, MessageContent},
     prompt_template::render_template,
     session::extension_data::{EnabledExtensionsState, ExtensionState},
     session::{Session, SessionManager, SessionType},
 };
-use anyhow::{anyhow, Result};
-use futures::stream::BoxStream;
+use anyhow::{Result, anyhow};
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::subagent::{SubagentOutcome, SubagentUpdate};
 use serde::Serialize;
@@ -96,6 +97,16 @@ impl ForegroundSubagentRunner {
         self.session_manager().get_session(subagent_id, true).await
     }
 
+    pub(crate) async fn record_state(&self, id: &str, state: &str) {
+        super::agentworks_subagents::save_state(&self.services, id, state).await;
+    }
+
+    pub(crate) fn observe(&self, session: &Session, event: SubagentEvent<'_>) {
+        if let Some(observer) = self.services.subagent_observer.get() {
+            observer(session, event);
+        }
+    }
+
     pub(crate) fn spawn(
         &self,
         subagent: Session,
@@ -121,7 +132,9 @@ impl ForegroundSubagentRunner {
             .run_subagent_turn(session_config, cancel)
             .await?;
         while let Some(event) = events.next().await {
-            if let AgentEvent::Message(message) = event? {
+            let event = event?;
+            self.observe(subagent, SubagentEvent::Activity(&event));
+            if let AgentEvent::Message(message) = event {
                 if asks_for_a_decision(&message) {
                     let _ = to_parent.send(forwarded(
                         message,
@@ -143,11 +156,27 @@ impl ForegroundSubagentRunner {
     ) -> SubagentOutcome {
         let ending = SubagentEnding {
             services: Arc::clone(&self.services),
-            subagent_id: subagent.id.clone(),
+            subagent: subagent.clone(),
+            reason: "cancelled",
             ended: false,
         };
-        let run_result = self.run_to_end(&subagent, cancel.clone(), &to_parent).await;
-        ending.end().await;
+        let outcome = self.run_outcome(&subagent, cancel, &to_parent).await;
+        let reason = match &outcome {
+            SubagentOutcome::Completed(_) => "end_turn",
+            SubagentOutcome::Failed(_) => "error",
+            SubagentOutcome::Cancelled => "cancelled",
+        };
+        ending.end(reason).await;
+        outcome
+    }
+
+    async fn run_outcome(
+        &self,
+        subagent: &Session,
+        cancel: CancellationToken,
+        to_parent: &mpsc::UnboundedSender<Message>,
+    ) -> SubagentOutcome {
+        let run_result = self.run_to_end(subagent, cancel.clone(), to_parent).await;
         let stopped = cancel.is_cancelled();
         let subagent = match self.session_manager().get_session(&subagent.id, true).await {
             Ok(subagent) => subagent,
@@ -190,13 +219,19 @@ fn spawn_run(
 /// from `Drop`.
 struct SubagentEnding {
     services: Arc<StateMachineServices>,
-    subagent_id: String,
+    subagent: Session,
+    reason: &'static str,
     ended: bool,
 }
 
 impl SubagentEnding {
-    async fn end(mut self) {
-        end_subagent(&self.services, &self.subagent_id).await;
+    async fn end(mut self, reason: &'static str) {
+        self.reason = reason;
+        super::agentworks_subagents::save_state(&self.services, &self.subagent.id, reason).await;
+        if let Some(observer) = self.services.subagent_observer.get() {
+            observer(&self.subagent, SubagentEvent::Finished(reason));
+        }
+        end_subagent(&self.services, &self.subagent.id).await;
         self.ended = true;
     }
 }
@@ -210,8 +245,19 @@ impl Drop for SubagentEnding {
             return;
         };
         let services = Arc::clone(&self.services);
-        let subagent_id = std::mem::take(&mut self.subagent_id);
-        runtime.spawn(async move { end_subagent(&services, &subagent_id).await });
+        let reason = if std::thread::panicking() {
+            "error"
+        } else {
+            self.reason
+        };
+        if let Some(observer) = services.subagent_observer.get() {
+            observer(&self.subagent, SubagentEvent::Finished(reason));
+        }
+        let subagent_id = self.subagent.id.clone();
+        runtime.spawn(async move {
+            super::agentworks_subagents::save_state(&services, &subagent_id, reason).await;
+            end_subagent(&services, &subagent_id).await
+        });
     }
 }
 
@@ -386,8 +432,10 @@ mod tests {
                 "I gave up".to_string(),
             ),
             (
-                vec![Message::assistant()
-                    .with_error(MessageErrorKind::ResourceExhausted, "turn budget exhausted")],
+                vec![
+                    Message::assistant()
+                        .with_error(MessageErrorKind::ResourceExhausted, "turn budget exhausted"),
+                ],
                 "turn budget exhausted".to_string(),
             ),
         ];

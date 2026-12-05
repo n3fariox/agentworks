@@ -16,6 +16,17 @@ Both hooks are in `src/providers/chatgpt_codex.rs`. `goose-1.61.1/agentworks-man
 
 Carry these forward when the snapshot is updated, or drop them once upstream covers the behavior.
 
+### Foreground subagent observation
+
+Goose 1.61.1 stores foreground child sessions but exposes their activity to the parent only as notices and forwarded decisions. Tool response metadata includes a child session ID; it does not announce ACP child sessions or stream their transcripts.
+
+- `src/agents/agentworks_subagents.rs`, `services.rs`, `mod.rs`: an optional observer registered on the embedded service instance receives structured child start, activity, and terminal events. With an observer installed, native extension data at `agentworks.subagent.1` stores `running`, `end_turn`, `error`, or `cancelled` for replay. No model-visible history is changed.
+- `src/agents/state_machine/ops_subagent.rs`, `subagent_handler.rs`: observe validated foreground children, including cached successful results, normal/error completion, and cancellation or panic cleanup. Child decisions continue through Goose's existing forwarding; the observer never answers them.
+- `src/acp/server/agentworks_subagents.rs`, `server.rs`: expose registration and reuse native ACP message/tool conversion for the observer. Child usage and decision requests are excluded, avoiding duplicate usage or approvals.
+- `crates/agentworks-goose-acp/src/subagents.rs`: the host negotiates `clientCapabilities.subagents`, sends modern ACP child announcements before activity, and replays directly owned native child histories on load. An interrupted stored `running` state becomes Cancelled; histories without an outcome remain Idle. Existing Agentworks runtime routing and tabs are reused.
+
+`npm run test:goose-subagents` checks the real linked runtime with a loopback model fixture, including two children reusing tool IDs, approvals, live messages/tools, terminal states, native replay, restart, and clients without subagent support. Carry these hooks forward on upgrades; this patch adds neither background nor nested execution.
+
 ### ACP compaction updates
 
 Upstream Goose reports compaction only as Goose custom status notifications ("Compacting the conversation...", "Compaction complete"), sent only to clients that opt into `_meta.goose.customNotifications`. Those notices carry no summary. The patch makes Goose send ACP `compaction_update` notifications, so Agentworks can show each compaction and its summary in the session log. No upstream issue or PR covered this when it was written (checked 2026-11-02, rechecked against 1.61.1 on 2026-11-26).

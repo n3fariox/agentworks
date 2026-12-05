@@ -56,14 +56,19 @@ Same-host, same-profile automatic forks copy Goose's native session, retain its 
 
 Goose capabilities determine the remaining lifecycle and model controls. Provider-specific subscription quotas and native CLI history imports are not implemented for Goose.
 
+Foreground Goose subagents appear in separate `Sub:` tabs with their replies, tool activity, and running or final state. The parent waits for its children before continuing. Approvals retain Goose's existing forwarding through the parent; messages and Stop target the main agent. Browser reloads retain recorded child activity, and native session loads replay child transcripts from Goose's store. Older child histories without a recorded outcome show Idle. Background and nested delegation are not added by this integration.
+
 ## Verification
 
 ```bash
 npm run build
 target/debug/agentworks --probe goose
 npm run test:goose
+npm run test:goose-subagents
 ```
 
 The smoke test uses a temporary server provider store and remote conversation store, a project, a database, and a loopback OpenAI-compatible fixture. It exercises shared provider/key management, host assignment and revocation, keyless isolation, model discovery without inference, streamed replies, a built-in shell permission request and execution, process restart with native conversation loading, cancellation, role persistence, exact native forks and profile-bound remote execution through a fake SSH worker. It does not use a paid provider. Set `AGENTWORKS_GOOSE_TEST_PORT` to change its default port 4497, or `AGENTWORKS_TEST_BINARY` to select another built binary.
 
 Provider settings and session selection have desktop/mobile browser checks: `npx playwright test tests/model-providers.spec.mjs`.
+
+The subagent browser suite uses the linked Goose harness and a loopback model fixture on port 4498. It checks concurrent children with colliding tool IDs, streamed replies, approvals, failure/cancellation, browser reload, process restart, native child replay, and clients without subagent support. It requires Playwright Chromium and accepts `AGENTWORKS_TEST_BINARY`.

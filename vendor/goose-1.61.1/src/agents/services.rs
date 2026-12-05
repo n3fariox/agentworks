@@ -333,6 +333,8 @@ impl StateMachineServicesConfig {
 const DEFAULT_MAX_SESSIONS: usize = 100;
 
 pub struct StateMachineServices {
+    pub(crate) subagent_observer:
+        std::sync::OnceLock<super::agentworks_subagents::SubagentObserver>,
     pub session_manager: Arc<SessionManager>,
     pub permission_manager: Arc<PermissionManager>,
     pub providers: Arc<ProviderManager>,
@@ -546,6 +548,7 @@ impl StateMachineServices {
         default_client.capabilities.elicitation_handler = config.elicitation_handler;
         default_client.capabilities.protocol_version = config.mcp_protocol_version;
         let services = Arc::new(Self {
+            subagent_observer: std::sync::OnceLock::new(),
             extension_manager: Arc::new(ExtensionManager::new(
                 config.session_manager.clone(),
                 default_client,
