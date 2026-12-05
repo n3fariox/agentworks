@@ -1,6 +1,6 @@
 import {setupTerminal} from './terminal.js';
 // Shared provider definitions, host availability, and session selection.
-export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUrl}) {
+export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUrl,getDefault=()=>undefined}) {
   let editing=null,profiles=[],settingsGeneration=0,createGeneration=0,busy=false;
   let auth=null,codexAuth=null,codexPoll=null,codexGeneration=0,codexDevice=false;
   const codexPath=id=>`/api/model-providers/${encodeURIComponent(id)}/codex-auth`;
@@ -150,7 +150,7 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
   async function loadSettings(){closeEditor();message('');await refreshProviders();}
   async function loadCreate(preferred){
     const generation=++createGeneration,select=$('create-model-provider');
-    const previous=preferred===undefined?select.value:preferred;
+    const previous=preferred===undefined?(getDefault()===null?'':getDefault()??select.value):preferred;
     $('create-model-provider-field').hidden=$('provider').value!=='goose';
     if($('provider').value!=='goose'){profiles=[];return;}
     const selectedHost=$('create-host').value||'local';select.disabled=true;
@@ -159,7 +159,11 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
       const result=await api(endpoint(selectedHost));if(generation!==createGeneration)return;
       profiles=result.profiles;select.replaceChildren(new Option('Host environment configuration',''));
       for(const p of profiles)select.append(new Option(p.name,p.id));
-      select.value=profiles.some(p=>p.id===previous)?previous:preferred!==undefined?'':profiles[0]?.id||'';
+      if(previous&&!profiles.some(p=>p.id===previous)&&previous===getDefault()){
+        const missing=new Option('Saved default provider · unavailable on this host',previous);missing.disabled=true;select.append(missing);
+      }
+      select.value=previous&&[...select.options].some(o=>o.value===previous)?previous:preferred!==undefined||getDefault()===null?'':profiles[0]?.id||'';
+      select.setCustomValidity(select.selectedOptions[0]?.disabled?'Choose a provider available on this host.':'');
       $('create-model-provider-note').textContent=profiles.length?'Connection profiles are managed in Settings → Model providers.':'Add a provider in Settings, or use Goose configuration from this host’s environment.';
     }catch(e){if(generation!==createGeneration)return;select.replaceChildren(new Option('Host environment configuration',''));$('create-model-provider-note').textContent=e.message;}
     finally{if(generation===createGeneration){select.disabled=false;selectionChanged();}}
@@ -167,7 +171,7 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
   $('model-provider-editor').addEventListener('keydown',event=>{if(event.key==='Enter'&&event.target.tagName==='INPUT'){event.preventDefault();action('save');}});
   $('add-model-provider').onclick=()=>editor();$('cancel-model-provider').onclick=closeEditor;
   $('save-model-provider').onclick=()=>action('save');$('test-model-provider').onclick=()=>action('test');$('load-model-provider-models').onclick=()=>action('models');
-  $('create-model-provider').onchange=selectionChanged;
+  $('create-model-provider').onchange=()=>{$('create-model-provider').setCustomValidity('');selectionChanged();};
   $('settings-dialog').addEventListener('close',()=>{$('model-provider-key').value='';settingsGeneration++;});
   return {loadSettings,loadCreate,selection,defaultModel:()=>profile()?.defaultModel};
 }

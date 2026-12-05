@@ -77,6 +77,7 @@ test('configure a provider, discover models, create a bound session, and keep it
   await page.locator('#dismiss-settings').click();
   await page.locator('#new-session').click();
   await page.locator('#provider').selectOption('goose');
+  await page.locator('#create-model-provider').selectOption(profile.id);
   await expect(page.locator('#create-model-provider')).toHaveValue(profile.id);
   await expect(page.locator('#create-model')).toHaveValue('ui-fixture-model');
   await page.locator('#directory').fill(dir);await page.locator('#load-models').click();
@@ -186,4 +187,34 @@ test('Codex sign-in uses a temporary fixed callback port and supports cancellati
   const callback=await fetch(base+'/auth/callback?code=unused&state='+url.searchParams.get('state'));
   expect(callback.status).toBe(404);await popup.close();
   expect(JSON.stringify((await api('/api/model-providers')).profiles)).not.toContain('access_token');
+});
+
+test('save and restore a Goose provider/model combination without leaking it to another provider',async({page})=>{
+  await api('/api/model-providers',{operation:'save',profile:{name:'Combo first',kind:'openai-compatible',baseUrl:providerUrl,defaultModel:'first-default',hostIds:['local'],apiKey:'ui-fixture-key'}});
+  await api('/api/model-providers',{operation:'save',profile:{name:'Combo second',kind:'openai-compatible',baseUrl:providerUrl,defaultModel:'second-default',hostIds:['local'],apiKey:'ui-fixture-key'}});
+  const profiles=(await api('/api/model-providers')).profiles;
+  const a=profiles.find(p=>p.name==='Combo first'),b=profiles.find(p=>p.name==='Combo second');
+  await page.goto(base+'/?settings');
+  await page.getByRole('tab',{name:'Harnesses',exact:true}).click();
+  await page.locator('#default-model-provider').selectOption(b.id);
+  await page.locator('#default-model-goose').fill('ui-fixture-other');
+  await page.locator('#save-settings').click();
+  await expect(page.locator('#settings-dialog')).not.toBeVisible();
+  const saved=await api('/api/settings');expect(saved.defaultModelProvider).toBe(b.id);expect(saved.defaultModels.goose).toBe('ui-fixture-other');
+  await page.reload();await page.locator('#new-session').click();await page.locator('#provider').selectOption('goose');
+  await expect(page.locator('#create-model-provider')).toHaveValue(b.id);
+  await expect(page.locator('#create-model')).toHaveValue('ui-fixture-other');
+  await page.locator('#create-model-provider').selectOption(a.id);
+  await expect(page.locator('#create-model')).toHaveValue('first-default');
+  await page.locator('#create-model-provider').selectOption('');
+  await expect(page.locator('#create-model')).toHaveValue('');
+  await page.locator('#dismiss-create').click();
+  await page.goto(base+'/?settings');await page.getByRole('tab',{name:'Harnesses',exact:true}).click();
+  await expect(page.locator('#default-model-provider')).toHaveValue(b.id);
+  await expect(page.locator('#default-model-goose')).toHaveValue('ui-fixture-other');
+  await page.locator('#default-model-provider').selectOption('');
+  await page.locator('#save-settings').click();
+  await page.locator('#new-session').click();await page.locator('#provider').selectOption('goose');
+  await expect(page.locator('#create-model-provider')).toHaveValue('');
+  await expect(page.locator('#create-model')).toHaveValue('');
 });

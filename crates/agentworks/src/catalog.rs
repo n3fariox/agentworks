@@ -68,6 +68,9 @@ pub struct Settings {
     pub roots: Option<Vec<PathBuf>>,
     #[serde(default)]
     pub default_models: HashMap<String, String>,
+    /// Goose profile used for new sessions unless the request chooses otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_communication_role: Option<crate::communication::Role>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -895,6 +898,22 @@ fn check_host_variable(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_model_provider_is_optional_and_camel_case() {
+        let legacy: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(legacy.default_model_provider.is_none());
+        let selected: Settings =
+            serde_json::from_value(serde_json::json!({"defaultModelProvider":"profile"})).unwrap();
+        assert_eq!(selected.default_model_provider.as_deref(), Some("profile"));
+        assert_eq!(
+            serde_json::to_value(selected).unwrap()["defaultModelProvider"],
+            "profile"
+        );
+        let cleared: Settings =
+            serde_json::from_value(serde_json::json!({"defaultModelProvider":null})).unwrap();
+        assert!(cleared.default_model_provider.is_none());
+    }
+
     /// Regression: catalogs saved before explicit folders had projects whose
     /// sessions started in their newest session's checkout with no saved
     /// directory. Upgrading must carry that folder over once, keep saved
@@ -1359,6 +1378,7 @@ mod tests {
                 mcp_servers: Vec::new(),
                 roots: Some(vec![PathBuf::from("/projects")]),
                 default_models: HashMap::from([("codex".into(), "example-model".into())]),
+                default_model_provider: Some("saved-profile".into()),
                 timeouts: None,
                 claude_default_permission_mode: None,
                 codex_default_permission_mode: None,
@@ -1374,6 +1394,10 @@ mod tests {
             })
             .unwrap();
         let mut reopened = Catalog::open(path.clone()).unwrap();
+        assert_eq!(
+            reopened.data.settings.default_model_provider.as_deref(),
+            Some("saved-profile")
+        );
         assert_eq!(reopened.data.settings.max_active_sessions, Some(48));
         assert_eq!(reopened.data.settings.secrets_lock_minutes, Some(15));
         assert_eq!(reopened.data.settings.idle_sleep_minutes, Some(0));

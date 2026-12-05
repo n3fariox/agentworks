@@ -422,7 +422,8 @@ function resetCreateModels(){
   select.disabled=false;
   // A forked session keeps the parent's model when it keeps the parent's harness.
   const carried=forkSource?.model&&forkSource.provider===$('provider').value&&(forkSource.modelProvider||null)===modelProviders.selection()?forkSource.model:null;
-  const defaultId=carried||modelProviders.defaultModel()||config.defaultModels?.[$('provider').value];
+  const savedCombo=$('provider').value!=='goose'||(modelProviders.selection()||null)===(config.defaultModelProvider||null);
+  const defaultId=carried||(savedCombo?config.defaultModels?.[$('provider').value]:null)||modelProviders.defaultModel();
   const option=el('option','',carried?`From “${forkSource.title}” · ${carried}`:defaultId?`Saved default · ${defaultId}`:'Harness default');option.value=defaultId||'';select.append(option);
   const remote=createHost(),hostId=$('create-host').value||'local';$('load-models').disabled=false;
   // The last known list is offered at once; Load models asks the harness again.
@@ -1747,7 +1748,7 @@ $('session-project').onchange=async event=>{
 };
 $('dismiss-create').onclick=()=>$('create-dialog').close();
 $('menu').onclick=()=>document.body.classList.toggle('menu-open');$('session-home').onclick=()=>{if(history.state?.agentworks==='chat')history.back();else showBrowser();};$('session-search').onclick=()=>$('palette-search').click();$('scrim').onclick=()=>document.body.classList.remove('menu-open');
-const modelProviders=setupModelProviders({$,api,el,socketUrl,getHosts:()=>hosts,selectionChanged:()=>{resetCreateModels();providerNote();}});
+const modelProviders=setupModelProviders({$,api,el,socketUrl,getHosts:()=>hosts,getDefault:()=>config?.defaultModelProvider,selectionChanged:()=>{resetCreateModels();providerNote();}});
 $('provider').onchange=()=>{providerNote();resetCreateModels();modelProviders.loadCreate();updateRoleNote();};
 $('create-role').onchange=()=>updateRoleNote();
 $('directory').onchange=resetCreateModels;
@@ -2105,15 +2106,30 @@ async function openSettings(){
       if(provider.id!=='demo'){
         const id='default-model-'+provider.id,label=el('label','','Default model');label.htmlFor=id;
         const input=el('input');input.id=id;input.dataset.provider=provider.id;input.value=settings.defaultModels[provider.id]||'';input.placeholder='Harness default';input.maxLength=256;
+        let profileSelect=null;
+        if(provider.id==='goose'){
+          const profileLabel=el('label','','Default model provider');profileLabel.htmlFor='default-model-provider';
+          profileSelect=el('select');profileSelect.id='default-model-provider';
+          profileSelect.append(new Option('Host environment configuration',''));
+          for(const p of routingModelProfiles)profileSelect.append(new Option(`${p.name} · ${p.defaultModel}`,p.id));
+          if(settings.defaultModelProvider&&!routingModelProfiles.some(p=>p.id===settings.defaultModelProvider))profileSelect.append(new Option('Unavailable saved provider',settings.defaultModelProvider));
+          profileSelect.value=settings.defaultModelProvider||'';
+          body.append(profileLabel,profileSelect);
+        }
+        const where=()=>({modelProvider:profileSelect?.value||null});
         const list=el('datalist');list.id=id+'-options';input.setAttribute('list',list.id);
         const note=el('div','field-note');note.id=id+'-note';input.setAttribute('aria-describedby',note.id);
         const showKnown=()=>{
-          const known=modelCatalog.lookup(provider.id);
+          const known=modelCatalog.lookup(provider.id,where());
           modelCatalog.fillDatalist(list,known?.options);
-          note.textContent=modelCatalog.unknownModel(input.value.trim(),provider.id)
+          note.textContent=modelCatalog.unknownModel(input.value.trim(),provider.id,where())
             ?`“${input.value.trim()}” is not in the ${known.options.length} models this harness listed ${modelCatalog.age(known.updatedAt)}.`
             :known?.options.length?`${known.options.length} models listed ${modelCatalog.age(known.updatedAt)}.`:'Load models to choose from the models this harness lists.';
-          note.classList.toggle('warning-text',modelCatalog.unknownModel(input.value.trim(),provider.id));
+          note.classList.toggle('warning-text',modelCatalog.unknownModel(input.value.trim(),provider.id,where()));
+        };
+        if(profileSelect)profileSelect.onchange=()=>{
+          input.value=profileSelect.value===(settings.defaultModelProvider||'')?settings.defaultModels.goose||'':'';
+          input.placeholder=routingModelProfiles.find(p=>p.id===profileSelect.value)?.defaultModel||'Harness default';showKnown();
         };
         input.addEventListener('input',showKnown);knownModelViews.push(showKnown);showKnown();
         const load=el('button','settings-action','Load models');load.type='button';
@@ -2121,7 +2137,7 @@ async function openSettings(){
           load.disabled=true;load.textContent='Loading…';$('settings-error').textContent='';
           try{
             const cwd=rootValues().find(Boolean)||config.roots[0];
-            const result=await modelCatalog.discover({provider:provider.id,cwd});
+            const result=await modelCatalog.discover({provider:provider.id,cwd,...where()});
             if(!result.options?.length)$('settings-error').textContent='This harness did not advertise selectable models.';
             for(const view of knownModelViews)view();
           }catch(e){$('settings-error').textContent=e.message;}finally{load.disabled=false;load.textContent='Load models';}
@@ -2171,9 +2187,9 @@ $('settings-form').onsubmit=async event=>{
     const defaultModels={};for(const input of $('default-model-fields').querySelectorAll('input[data-provider]')){if(input.value.trim())defaultModels[input.dataset.provider]=input.value.trim();}
     const hiddenProviders=[...$('default-model-fields').querySelectorAll('[data-visible]')].filter(power=>power.getAttribute('aria-checked')!=='true').map(power=>power.dataset.visible);
     const timeouts=timeoutControls.pendingDefault();
-    const settings=await api('/api/settings',{method:'PUT',body:JSON.stringify({git:gitSettings.value(),roots:rootValues().filter(Boolean),defaultModels,claudeDefaultPermissionMode:$('claude-default-permission-mode')?.value,codexDefaultPermissionMode:$('codex-default-permission-mode')?.value,antigravityDefaultPermissionMode:$('antigravity-default-permission-mode')?.value,hiddenProviders,defaultCommunicationRole:$('default-communication-role').value,sessionRouting:readRoutingSettings(),maxActiveSessions:Number.isInteger($('max-active-sessions').valueAsNumber)?$('max-active-sessions').valueAsNumber:undefined,idleSleepMinutes:Number.isFinite($('idle-sleep-hours').valueAsNumber)?Math.round($('idle-sleep-hours').valueAsNumber*60):undefined,...(timeouts?{timeouts}:{})})});
+    const settings=await api('/api/settings',{method:'PUT',body:JSON.stringify({git:gitSettings.value(),roots:rootValues().filter(Boolean),defaultModels,defaultModelProvider:$('default-model-provider')?.value||null,claudeDefaultPermissionMode:$('claude-default-permission-mode')?.value,codexDefaultPermissionMode:$('codex-default-permission-mode')?.value,antigravityDefaultPermissionMode:$('antigravity-default-permission-mode')?.value,hiddenProviders,defaultCommunicationRole:$('default-communication-role').value,sessionRouting:readRoutingSettings(),maxActiveSessions:Number.isInteger($('max-active-sessions').valueAsNumber)?$('max-active-sessions').valueAsNumber:undefined,idleSleepMinutes:Number.isFinite($('idle-sleep-hours').valueAsNumber)?Math.round($('idle-sleep-hours').valueAsNumber*60):undefined,...(timeouts?{timeouts}:{})})});
     if(timeouts)timeoutControls.acceptDefault(timeouts);
-    config.roots=settings.roots;config.defaultModels=settings.defaultModels;for(const p of config.providers)p.hidden=settings.hiddenProviders.includes(p.id);config.defaultCommunicationRole=settings.defaultCommunicationRole||'participant';config.sessionRouting=settings.sessionRouting;applyRoots();
+    config.roots=settings.roots;config.defaultModels=settings.defaultModels;config.defaultModelProvider=settings.defaultModelProvider;for(const p of config.providers)p.hidden=settings.hiddenProviders.includes(p.id);config.defaultCommunicationRole=settings.defaultCommunicationRole||'participant';config.sessionRouting=settings.sessionRouting;applyRoots();
     $('settings-dialog').close();toast('Settings saved. They apply to new sessions.','success');
   }catch(e){$('settings-error').textContent='Host settings were not saved: '+e.message+' Display preferences are stored separately in this browser.';}finally{$('save-settings').disabled=false;}
 };

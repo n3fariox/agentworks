@@ -72,3 +72,10 @@ The smoke test uses a temporary server provider store and remote conversation st
 Provider settings and session selection have desktop/mobile browser checks: `npx playwright test tests/model-providers.spec.mjs`.
 
 The subagent browser suite uses the linked Goose harness and a loopback model fixture on port 4498. It checks concurrent children with colliding tool IDs, streamed replies, approvals, failure/cancellation, browser reload, process restart, native child replay, and clients without subagent support. It requires Playwright Chromium and accepts `AGENTWORKS_TEST_BINARY`.
+### Default provider/model combination
+
+**Settings → Harnesses → Goose** pairs a **Default model provider** with an optional **Default model** override. Model discovery and cached suggestions use that selected profile. Leave the model blank to use the profile's own default. Save applies the combination to new sessions only; changing the provider clears the model override so an ID is not accidentally reused with another provider.
+
+The new-session **Model & role** section starts with this combination and allows either part to be changed. Choosing another profile uses that profile's default, not the saved combination's model. A default profile unavailable on the chosen host is marked unavailable and requires an explicit alternative rather than silently falling back.
+
+Settings/status expose `defaultModelProvider` (profile ID or null); `defaultModels.goose` is its optional model override. Session API callers that omit `modelProvider` inherit the saved default; explicit `modelProvider: null` selects host environment configuration. An explicit session model wins over all defaults.

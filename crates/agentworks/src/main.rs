@@ -2090,7 +2090,7 @@ async fn status(State(app): State<App>) -> Json<Value> {
     let defaults = app.catalog.lock().unwrap().data.settings.clone();
     let auth = if use_api_key() { "api_key" } else { "existing" };
     // Legacy `claude`/`codex` session IDs stay valid but are never offered for new sessions.
-    let mut status = json!({"roots":effective_roots(&app),"defaultModels":defaults.default_models,"defaultCommunicationRole":defaults.default_communication_role.unwrap_or_default(),"sessionRouting":defaults.session_routing.unwrap_or_default(),"providers":[
+    let mut status = json!({"roots":effective_roots(&app),"defaultModels":defaults.default_models,"defaultModelProvider":defaults.default_model_provider,"defaultCommunicationRole":defaults.default_communication_role.unwrap_or_default(),"sessionRouting":defaults.session_routing.unwrap_or_default(),"providers":[
         {"id":"demo","name":"Demo agent","installed":true,"keyPresent":true},
         {"id":"claude-rust","name":"Claude","installed":installed("claude-rust"),"keyPresent":key_present("claude-rust"),"authMode":auth},
         {"id":"codex-rust","name":"Codex","installed":installed("codex-rust"),"keyPresent":key_present("codex-rust"),"authMode":auth},
@@ -2156,7 +2156,7 @@ async fn get_settings(State(app): State<App>) -> Json<Value> {
     let roots = effective_roots(&app);
     let settings = app.catalog.lock().unwrap().data.settings.clone();
     Json(
-        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default()}),
+        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default()}),
     )
 }
 
@@ -2280,6 +2280,16 @@ async fn save_settings(State(app): State<App>, Json(mut settings): Json<Settings
             StatusCode::BAD_REQUEST,
             "Sleep idle sessions after 1 hour to 7 days, or never",
         ));
+    }
+    if let Some(id) = settings.default_model_provider.as_deref() {
+        let profiles = agentworks_runtime::model_providers::list_profiles()
+            .map_err(|message| fail(StatusCode::BAD_REQUEST, message))?;
+        if !profiles.iter().any(|profile| profile.id == id) {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Model provider profile not found",
+            ));
+        }
     }
     for (provider, model) in &settings.default_models {
         if !agentworks_runtime::remote::PROVIDERS.contains(&provider.as_str())
@@ -3260,6 +3270,7 @@ async fn fork_session_locked(app: &App, id: &str, req: Fork, orchestrator_slot: 
             title: Some(effective_title),
             model: final_model,
             model_provider,
+            model_provider_input: Default::default(),
             project_id,
             host_id: Some(target_host),
             prompt: None,
@@ -3281,6 +3292,12 @@ async fn fork_session_locked(app: &App, id: &str, req: Fork, orchestrator_slot: 
         let _ = app.store.lock().unwrap().creation_error(&key, message);
     }
     result
+}
+
+#[derive(Default, Deserialize)]
+struct CreateModelProvider {
+    #[serde(default, rename = "modelProvider", deserialize_with = "profile_choice")]
+    choice: Option<Option<String>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -3305,8 +3322,11 @@ struct Create {
     cwd: String,
     title: Option<String>,
     model: Option<String>,
-    #[serde(default, rename = "modelProvider")]
+    #[serde(rename = "modelProvider", skip_deserializing)]
     model_provider: Option<String>,
+    // Wire-only presence tracking; internal callers keep using model_provider.
+    #[serde(flatten, skip_serializing)]
+    model_provider_input: CreateModelProvider,
     #[serde(rename = "projectId")]
     project_id: Option<String>,
     #[serde(rename = "hostId")]
@@ -3340,7 +3360,29 @@ struct Create {
     #[serde(skip)]
     secrets: Vec<secrets::Granted>,
 }
-async fn create_session(State(app): State<App>, Json(req): Json<Create>) -> ApiResult {
+impl Create {
+    fn read_model_provider_input(&mut self) {
+        if let Some(choice) = &self.model_provider_input.choice {
+            self.model_provider = choice.clone();
+        }
+    }
+
+    fn apply_default_model_provider(&mut self, default: Option<&str>, routed: bool) {
+        self.read_model_provider_input();
+        if self.provider == "goose"
+            && self.model_provider.is_none()
+            && self.model_provider_input.choice.is_none()
+            && self.external_id.is_none()
+            && self.fork.is_none()
+            && !routed
+        {
+            self.model_provider = default.map(str::to_owned);
+        }
+    }
+}
+
+async fn create_session(State(app): State<App>, Json(mut req): Json<Create>) -> ApiResult {
+    req.read_model_provider_input();
     limit_resume::new_policy(req.resume_policy.clone())?;
     let _workspace = app.workspace_lock.lock().await;
     service_restart::allow_start(&app)?;
@@ -3365,6 +3407,29 @@ async fn create_session(State(app): State<App>, Json(req): Json<Create>) -> ApiR
     }
     result
 }
+/// The saved model belongs to the saved provider selection, including the host
+/// environment (None). Other profiles retain their own model defaults.
+fn initial_session_model(
+    explicit: Option<String>,
+    profile: Option<&Value>,
+    saved_model: Option<&String>,
+    selected_profile: Option<&str>,
+    saved_profile: Option<&str>,
+) -> Option<String> {
+    let matching_default = saved_model.filter(|_| selected_profile == saved_profile);
+    if let Some(profile) = profile {
+        explicit
+            .filter(|model| !model.is_empty())
+            .or_else(|| matching_default.filter(|model| !model.is_empty()).cloned())
+            .or_else(|| profile["defaultModel"].as_str().map(str::to_owned))
+    } else {
+        // Preserve the empty-model sentinel used when importing existing sessions.
+        explicit
+            .or_else(|| matching_default.cloned())
+            .filter(|model| !model.is_empty())
+    }
+}
+
 fn initial_agent_access(
     explicit: Option<communication::Access>,
     automation: bool,
@@ -3459,6 +3524,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         req.provider = decision.provider.clone();
         req.model = decision.model.clone();
         req.model_provider = decision.model_provider.clone();
+        req.model_provider_input = Default::default();
         Some(decision)
     } else {
         None
@@ -3466,6 +3532,15 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
     if !agentworks_runtime::remote::PROVIDERS.contains(&req.provider.as_str()) {
         return Err(fail(StatusCode::BAD_REQUEST, "Unknown provider"));
     }
+    let default_profile = app
+        .catalog
+        .lock()
+        .unwrap()
+        .data
+        .settings
+        .default_model_provider
+        .clone();
+    req.apply_default_model_provider(default_profile.as_deref(), routing_decision.is_some());
     let model_profile = model_providers::selected(
         app,
         req.host_id.as_deref().unwrap_or("local"),
@@ -3667,22 +3742,17 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         host_id: location.host_id,
         place: Place::at(cwd, location.id),
         title,
-        initial_model: if let Some(profile) = &model_profile {
-            req.model
-                .filter(|m| !m.is_empty())
-                .or_else(|| profile["defaultModel"].as_str().map(str::to_owned))
-        } else {
-            req.model
-                .or_else(|| {
-                    catalog
-                        .data
-                        .settings
-                        .default_models
-                        .get(&req.provider)
-                        .cloned()
-                })
-                .filter(|m| !m.is_empty())
-        },
+        initial_model: initial_session_model(
+            req.model,
+            model_profile.as_ref(),
+            catalog.data.settings.default_models.get(&req.provider),
+            req.model_provider.as_deref(),
+            if req.provider == "goose" {
+                catalog.data.settings.default_model_provider.as_deref()
+            } else {
+                None
+            },
+        ),
         created: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -4742,6 +4812,90 @@ async fn format_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_goose_sessions_distinguish_omitted_profile_from_host_environment() {
+        for (extra, expected) in [
+            (json!({}), Some("saved")),
+            (json!({"modelProvider":null}), None),
+            (json!({"modelProvider":"explicit"}), Some("explicit")),
+        ] {
+            let mut input = json!({"provider":"goose","cwd":"/tmp"});
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut request: Create = serde_json::from_value(input).unwrap();
+            request.apply_default_model_provider(Some("saved"), false);
+            assert_eq!(request.model_provider.as_deref(), expected);
+        }
+        assert!(
+            serde_json::from_value::<Create>(json!({
+                "provider":"goose","cwd":"/tmp","modelProvider":42
+            }))
+            .is_err()
+        );
+        for (provider, routed, external) in [
+            ("claude-rust", false, false),
+            ("goose", true, false),
+            ("goose", false, true),
+        ] {
+            let mut request = Create {
+                provider: provider.into(),
+                external_id: external.then(|| "imported".into()),
+                ..Default::default()
+            };
+            request.apply_default_model_provider(Some("saved"), routed);
+            assert!(request.model_provider.is_none());
+        }
+        let mut internal = Create {
+            provider: "goose".into(),
+            model_provider: Some("internal".into()),
+            ..Default::default()
+        };
+        internal.apply_default_model_provider(Some("saved"), false);
+        assert_eq!(internal.model_provider.as_deref(), Some("internal"));
+    }
+
+    #[test]
+    fn saved_model_applies_only_to_the_matching_provider_selection() {
+        let profile = json!({"defaultModel":"profile-model"});
+        let saved_model = "saved-model".to_owned();
+        for (selected, saved, expected) in [
+            (Some("saved"), Some("saved"), Some("saved-model")),
+            (Some("other"), Some("saved"), Some("profile-model")),
+            (Some("other"), None, Some("profile-model")),
+            (None, None, Some("saved-model")),
+            (None, Some("saved"), None),
+        ] {
+            let selected_profile = selected.map(|_| &profile);
+            assert_eq!(
+                initial_session_model(None, selected_profile, Some(&saved_model), selected, saved)
+                    .as_deref(),
+                expected
+            );
+            assert_eq!(
+                initial_session_model(
+                    Some("explicit".into()),
+                    selected_profile,
+                    Some(&saved_model),
+                    selected,
+                    saved
+                )
+                .as_deref(),
+                Some("explicit")
+            );
+        }
+        assert_eq!(
+            initial_session_model(None, Some(&profile), None, Some("saved"), Some("saved"))
+                .as_deref(),
+            Some("profile-model")
+        );
+        assert_eq!(
+            initial_session_model(Some(String::new()), None, Some(&saved_model), None, None),
+            None
+        );
+    }
+
     #[test]
     fn project_request_ticket_opt_in_is_optional_and_camel_case() {
         for (value, expected) in [
