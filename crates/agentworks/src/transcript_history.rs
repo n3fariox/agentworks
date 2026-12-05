@@ -100,7 +100,17 @@ pub fn without_superseded(events: Vec<Value>) -> Vec<Value> {
     let mut contexts = 0;
     let mut keep = vec![true; events.len()];
     for (i, e) in events.iter().enumerate().rev() {
-        if SETTINGS.contains(&e["kind"].as_str().unwrap_or("")) {
+        if SETTINGS.contains(&e["kind"].as_str().unwrap_or(""))
+            || (e["kind"] == "acp"
+                && matches!(
+                    e["data"]["sessionUpdate"].as_str(),
+                    Some(
+                        "available_commands_update"
+                            | "config_option_update"
+                            | "current_mode_update"
+                    )
+                ))
+        {
             keep[i] = false;
             continue;
         }
@@ -256,6 +266,36 @@ mod tests {
         // An event that sets nothing valid only counts.
         let events = vec![usage(1, json!({"used":-1})), usage(2, json!({"used":1}))];
         assert_eq!(seqs(&without_superseded(events)), [2]);
+    }
+
+    #[test]
+    fn settings_announcements_do_not_crowd_out_opening_text() {
+        for (update, data) in [
+            (
+                "available_commands_update",
+                json!({"availableCommands":[{"name":"help","description":"x".repeat(OPEN_BYTES * 2)}]}),
+            ),
+            (
+                "config_option_update",
+                json!({"configOptions":[{"id":"model","description":"x".repeat(OPEN_BYTES * 2)}]}),
+            ),
+            ("current_mode_update", json!({"currentModeId":"code"})),
+        ] {
+            let mut data = data;
+            data["sessionUpdate"] = json!(update);
+            let events = vec![
+                json!({"seq":1,"kind":"user","data":{"text":"hello"}}),
+                json!({"seq":2,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}),
+                json!({"seq":3,"kind":"commands","data":[{"name":"help"}]}),
+                json!({"seq":4,"kind":"acp","data":data}),
+                json!({"seq":5,"kind":"session_config","data":{}}),
+                json!({"seq":6,"kind":"models","data":{}}),
+                json!({"seq":7,"kind":"permission_modes","data":{}}),
+            ];
+            let (kept, cut) = opening(without_superseded(events));
+            assert_eq!(seqs(&kept), [1, 2], "{update}");
+            assert!(!cut, "{update}");
+        }
     }
 
     #[test]
