@@ -97,6 +97,7 @@ use self::tool_calls::conversion::{
 use self::tool_calls::enrichment::{spawn_chain_summary_enrichment, spawn_tool_title_enrichment};
 
 mod agent_requests;
+pub mod agentworks_subagents;
 pub use agent_requests::agent_request_schemas;
 mod agent_mentions;
 use crate::agents::{ActiveRunRegistry, StartRunError};

@@ -21,6 +21,7 @@ use std::{
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+mod subagents;
 mod usage;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -117,6 +118,7 @@ struct Bridge {
     goose: ConnectionTo<Agent>,
     sessions: SessionManager,
     lifecycle: tokio::sync::Mutex<()>,
+    subagents: Arc<subagents::Subagents>,
 }
 impl Bridge {
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -127,6 +129,10 @@ impl Bridge {
     }
     async fn request(&self, method: &str, mut p: Value) -> Result<Value> {
         if method == "initialize" {
+            self.subagents.enabled.store(
+                p["clientCapabilities"]["subagents"].is_object(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             // Goose's older schema drops `session.compaction`; our Goose patch reads this.
             if p["clientCapabilities"]["session"]["compaction"].is_object() {
                 p["clientCapabilities"]["_meta"]["agentworks/compaction"] = json!(true);
@@ -157,7 +163,13 @@ impl Bridge {
             self.apply_prompt(field(&p, "sessionId")?, text.clone())
                 .await?;
         }
+        let loading = (method == "session/load")
+            .then(|| field(&p, "sessionId").map(str::to_owned))
+            .transpose()?;
         let result = self.rpc(method, p).await?;
+        if let Some(id) = loading {
+            self.subagents.replay(&self.sessions, &id).await?;
+        }
         if method == "session/new" {
             self.apply_prompt(field(&result, "sessionId")?, text)
                 .await?;
@@ -229,6 +241,7 @@ pub async fn run() -> Result<()> {
         enable_scheduler: false,
     });
     let outer: Arc<OnceLock<ConnectionTo<Client>>> = Arc::default();
+    let subagents = Arc::new(subagents::Subagents::new(outer.clone()));
     let quota = Arc::new(std::sync::Mutex::new(usage::Quota::default()));
     let observed_quota = quota.clone();
     goose::providers::chatgpt_codex::set_response_observer(Arc::new(move |headers| {
@@ -250,6 +263,12 @@ pub async fn run() -> Result<()> {
         }), std::env::var("AGENTWORKS_CODEX_API_URL").ok()).map_err(failure)?;
     }
     let connection = server.create_connection().await.map_err(failure)?;
+    let observed_subagents = subagents.clone();
+    connection
+        .set_subagent_observer(Arc::new(move |child, event| {
+            observed_subagents.observe(child, event);
+        }))
+        .map_err(failure)?;
     let (client_io, goose_io) = tokio::io::duplex(1024 * 1024);
     let (goose_read, goose_write) = tokio::io::split(goose_io);
     let serving = tokio::spawn(goose::acp::server::serve(
@@ -303,6 +322,7 @@ pub async fn run() -> Result<()> {
                     goose,
                     sessions: SessionManager::new(Paths::data_dir()),
                     lifecycle: tokio::sync::Mutex::new(()),
+                    subagents,
                 });
                 let requests = bridge.clone();
                 let notifications = bridge.clone();
