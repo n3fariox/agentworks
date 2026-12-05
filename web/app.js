@@ -64,6 +64,7 @@ import {setupTaskMentions} from './task-mentions.js';
 import {setupTasks} from './tasks.js';
 import {setupAttachments} from './attachments.js';
 import {setupModelProviders} from './model-providers.js';
+import {setupSessionModelProvider} from './session-model-provider.js';
 import {setupModelCatalog} from './model-catalog.js';
 import {setupDirectoryPicker,setupProjectDirectory,directoryRow,TRASH_ICON} from './directory-picker.js';
 import {setupAdditionalDirectories} from './additional-directories.js';
@@ -1178,6 +1179,7 @@ function consume(e,live=false){
   }
   else if(e.kind==='continuation'){renderContinuation();}
   else if(e.kind==='models'){modelConfig=d;syncModelLabel();}
+  else if(e.kind==='model_provider'){transcript.push({id:itemId(),type:'notice',text:`Model provider changed; restarting with model ${d.model}.`});assistant=null;}
   else if(e.kind==='permission_modes'){permissionModes=d;}
   else if(e.kind==='session_config'){sessionConfig=d;}
   else if(e.kind==='provider_capabilities'){active.providerCapabilities=d;}
@@ -1315,7 +1317,7 @@ function updateControls(){
   for(const id of ['fork-session','change-directory','additional-directories','archive-session','close-session','session-project','session-files','session-diff'])$(id).hidden=slotted;
   $('session-project').previousElementSibling.hidden=slotted;
   if(slotted)$('delete-provider-history').hidden=true;
-  renderSessionConfig();
+  renderSessionConfig();sessionModelProvider.update();
   const modePicker=$('permission-mode-picker');modePicker.hidden=!permissionModes?.options?.length;
   const modeSignature=JSON.stringify(permissionModes);
   if(modePicker.dataset.config!==modeSignature){
@@ -1749,6 +1751,8 @@ $('session-project').onchange=async event=>{
 $('dismiss-create').onclick=()=>$('create-dialog').close();
 $('menu').onclick=()=>document.body.classList.toggle('menu-open');$('session-home').onclick=()=>{if(history.state?.agentworks==='chat')history.back();else showBrowser();};$('session-search').onclick=()=>$('palette-search').click();$('scrim').onclick=()=>document.body.classList.remove('menu-open');
 const modelProviders=setupModelProviders({$,api,el,socketUrl,getHosts:()=>hosts,getDefault:()=>config?.defaultModelProvider,selectionChanged:()=>{resetCreateModels();providerNote();}});
+const sessionModelProvider=setupSessionModelProvider({$,api,getActive:()=>active,getStatus:()=>connected?status:'disconnected',getModel:()=>modelConfig?.currentValue,modelCatalog,toast});
+$('change-model-provider').onclick=sessionModelProvider.open;
 $('provider').onchange=()=>{providerNote();resetCreateModels();modelProviders.loadCreate();updateRoleNote();};
 $('create-role').onchange=()=>updateRoleNote();
 $('directory').onchange=resetCreateModels;

@@ -932,6 +932,10 @@ impl Store {
                     .filter_map(|e| e["data"]["requestId"].as_str().map(str::to_owned))
                     .collect(),
                 last_prompt: events.iter().rev().find(|e| e["kind"] == "user").cloned(),
+                goose_store_profile: None,
+                goose_override_session_provider: false,
+                goose_binding_pending: false,
+                goose_binding_model: None,
                 models: snapshot["models"].clone(),
                 permission_modes: snapshot["permissionModes"].clone(),
                 session_config: snapshot["sessionConfig"].clone(),
@@ -1335,6 +1339,10 @@ mod tests {
             last_prompt: Some(
                 json!({"seq":0,"kind":"user","data":{"text":"  exact prompt\n\n  ","requestId":"original"}}),
             ),
+            goose_store_profile: None,
+            goose_override_session_provider: false,
+            goose_binding_pending: false,
+            goose_binding_model: None,
             models: Value::Null,
             permission_modes: Value::Null,
             session_config: json!({"configOptions":[{"id":"fast-mode","type":"boolean","currentValue":true}]}),

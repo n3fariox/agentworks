@@ -226,12 +226,11 @@ pub async fn update(
         request["id"].as_str()
     };
     if let Some(id) = id {
-        let used = app
-            .sessions
-            .lock()
-            .unwrap()
-            .values()
-            .any(|s| s.data.lock().unwrap().model_provider.as_deref() == Some(id));
+        let used = app.sessions.lock().unwrap().values().any(|s| {
+            let data = s.data.lock().unwrap();
+            data.model_provider.as_deref() == Some(id)
+                || data.goose_store_profile.as_deref() == Some(id)
+        });
         if operation == "delete"
             && app
                 .store
@@ -286,4 +285,323 @@ pub async fn update(
         }
     }
     Ok(Json(profiles::dispatch(&request).map_err(bad)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Rebind {
+    model_provider: String,
+    model: Option<String>,
+}
+
+fn rebindable(data: &crate::SessionData) -> Result<String, (StatusCode, String)> {
+    if data.lifecycle.archived
+        || data.provider_history_deleted
+        || data.provider_history_delete_pending
+        || data.external
+        || data.import_pending
+        || data.worktree.as_ref().is_some_and(|w| w.removed.is_some())
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "This session cannot change model provider",
+        ));
+    }
+    let current = data.model_provider.clone().ok_or_else(|| bad("Host-environment provider transitions are not supported; choose an existing managed OpenAI-compatible session"))?;
+    // A failed saved rebind must be repairable without first successfully
+    // starting its unavailable model. Ordinary errors and suspensions stay blocked.
+    let failed_binding = data.status == "error"
+        && data.goose_override_session_provider
+        && data.goose_binding_pending;
+    if (data.status != "idle" && !failed_binding)
+        || data.turn_active
+        || data.lifecycle.suspended
+        || data.provider_session_id.is_none()
+        || data.storage_error.is_some()
+        || data.inbox_turn.is_some()
+        || data.queued_prompt.is_some()
+        || data.input_queue.has_pending()
+        || data.continuation.limited
+        || data.continuation.due_at.is_some()
+        || data
+            .async_tasks
+            .tasks
+            .iter()
+            .any(|t| !agentworks_session::async_tasks::terminal(t["state"].as_str().unwrap_or("")))
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Change model provider only while idle or after failed provider startup, with no queued inputs, approvals, continuation, or asynchronous work",
+        ));
+    }
+    Ok(current)
+}
+
+fn endpoint_transition(
+    all: &[profiles::Profile],
+    current: &str,
+    target: &str,
+) -> Result<(), (StatusCode, String)> {
+    if target.trim().is_empty() {
+        return Err(bad(
+            "Host-environment provider transitions are not supported",
+        ));
+    }
+    for id in [current, target] {
+        let profile = all
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| bad("Model provider profile no longer exists"))?;
+        if profile.kind != "openai-compatible" {
+            return Err(bad(
+                "Only managed OpenAI-compatible provider transitions are supported; subscription transitions are not supported",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Initially only managed endpoint -> managed endpoint is safe: subscription auth
+/// and Goose's inner provider resume contracts are intentionally not migrated.
+pub async fn rebind(
+    State(app): State<App>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<Rebind>,
+) -> ApiResult {
+    let _run = app.run_lock.lock().await;
+    let _workspace = app.workspace_lock.lock().await;
+    crate::service_restart::allow_start(&app)?;
+    let s = crate::session(&app, &id)?;
+    crate::communication::not_slotted(&app, &s, "Changing model provider")?;
+    if s.provider != "goose" {
+        return Err(bad("Changing model provider requires Goose"));
+    }
+    let current = rebindable(&s.data.lock().unwrap())?;
+    if !s.approvals.lock().unwrap().is_empty() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Resolve approvals before changing model provider",
+        ));
+    }
+    if s.host_id != "local" {
+        let live = app.hosts.live(&s.host_id).ok_or_else(|| {
+            fail(
+                StatusCode::CONFLICT,
+                "Connect this host before changing model provider",
+            )
+        })?;
+        if live.worker()["gooseSessionBinding"] != true {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "Update this host's worker before changing Goose model provider; this worker cannot preserve the original history store",
+            ));
+        }
+    }
+    let all = profiles::list_profiles().map_err(bad)?;
+    endpoint_transition(&all, &current, &request.model_provider)?;
+    profiles::authorize(&current, &s.host_id).map_err(bad)?;
+    // Reads keys before stopping anything; locked/unreadable credentials reject the request.
+    let target = profiles::connection(&request.model_provider, &s.host_id).map_err(bad)?;
+    if target.profile.kind != "openai-compatible" {
+        return Err(bad(
+            "Only managed OpenAI-compatible provider transitions are supported; subscription transitions are not supported",
+        ));
+    }
+    let model = request
+        .model
+        .unwrap_or(target.profile.default_model)
+        .trim()
+        .to_owned();
+    if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        return Err(bad(
+            "Provide a model ID of 1–256 bytes without control characters",
+        ));
+    }
+    crate::lifecycle::stop_worker(&s).await;
+    s.clear_approvals();
+    s.status("suspended");
+    {
+        let mut data = s.data.lock().unwrap();
+        let mut next = data.clone();
+        next.bind_goose_provider(request.model_provider.clone(), model.clone())
+            .map_err(bad)?;
+        // Persist desired binding atomically before starting a replacement process.
+        // Failure after this point never rolls back or falls back to the old endpoint.
+        s.store
+            .lock()
+            .unwrap()
+            .save_state(&s.id, &next)
+            .map_err(|_| {
+                fail(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "Could not save model provider binding; session remains stopped",
+                )
+            })?;
+        *data = next;
+    }
+    s.emit(
+        "model_provider",
+        json!({"modelProvider":request.model_provider,"previous":current,"model":model}),
+    );
+    s.emit("session_updated", s.meta());
+    if let Err(error) = crate::resume_locked(&app, &s).await {
+        s.emit("error", json!({"message":format!("Model provider binding saved, but restart failed: {}. Resume to retry the saved binding.", error.1)}));
+        s.status("error");
+        return Err(error);
+    }
+    Ok(Json(
+        json!({"accepted":true,"modelProvider":request.model_provider,"model":model}),
+    ))
+}
+
+#[cfg(test)]
+mod rebind_tests {
+    use super::*;
+    fn idle() -> crate::SessionData {
+        serde_json::from_value(json!({"status":"idle","seq":0,"requests":[],"models":null,"available_commands":[],"turn_active":false,"model_provider":"original","provider_session_id":"native"})).unwrap()
+    }
+    #[test]
+    fn rebinding_requires_an_existing_managed_idle_session_without_work() {
+        assert_eq!(rebindable(&idle()).unwrap(), "original");
+        let mut data = idle();
+        data.model_provider = None;
+        assert!(
+            rebindable(&data)
+                .unwrap_err()
+                .1
+                .contains("Host-environment")
+        );
+        for status in [
+            "starting",
+            "resuming",
+            "running",
+            "waiting",
+            "configuring",
+            "cancelling",
+            "suspended",
+            "error",
+            "closed",
+        ] {
+            let mut data = idle();
+            data.status = status.into();
+            assert!(rebindable(&data).is_err(), "{status}");
+        }
+        let reject: Vec<Box<dyn Fn(&mut crate::SessionData)>> = vec![
+            Box::new(|d| d.turn_active = true),
+            Box::new(|d| d.lifecycle.archived = true),
+            Box::new(|d| d.lifecycle.suspended = true),
+            Box::new(|d| d.provider_history_deleted = true),
+            Box::new(|d| d.provider_history_delete_pending = true),
+            Box::new(|d| d.external = true),
+            Box::new(|d| d.import_pending = true),
+            Box::new(|d| d.provider_session_id = None),
+            Box::new(|d| d.storage_error = Some("disk failed".into())),
+            Box::new(|d| d.queued_prompt = Some("queued".into())),
+            Box::new(|d| {
+                d.input_queue.enqueue("request", "queued", 0).unwrap();
+            }),
+            Box::new(|d| d.continuation.limited = true),
+            Box::new(|d| d.continuation.due_at = Some(123)),
+            Box::new(|d| d.async_tasks.tasks.push(json!({"state":"running"}))),
+            Box::new(|d| d.async_tasks.tasks.push(json!({"state":"unknown"}))),
+        ];
+        for change in reject {
+            for failed_binding in [false, true] {
+                let mut data = idle();
+                if failed_binding {
+                    data.status = "error".into();
+                    data.goose_override_session_provider = true;
+                    data.goose_binding_pending = true;
+                }
+                change(&mut data);
+                assert!(rebindable(&data).is_err());
+            }
+        }
+        let mut data = idle();
+        data.async_tasks.tasks.push(json!({"state":"completed"}));
+        assert!(rebindable(&data).is_ok());
+    }
+    #[test]
+    fn failed_saved_binding_can_be_repaired_without_moving_history() {
+        let mut data = idle();
+        data.bind_goose_provider("failed-target".into(), "unavailable-model".into())
+            .unwrap();
+        data.status = "error".into();
+        assert_eq!(rebindable(&data).unwrap(), "failed-target");
+        data.bind_goose_provider("working-target".into(), "available-model".into())
+            .unwrap();
+        assert_eq!(data.goose_store_profile.as_deref(), Some("original"));
+        assert_eq!(data.goose_binding_model.as_deref(), Some("available-model"));
+        assert_eq!(data.provider_session_id.as_deref(), Some("native"));
+        // The pending marker survives a service restart after failed startup.
+        let mut data: crate::SessionData =
+            serde_json::from_value(serde_json::to_value(data).unwrap()).unwrap();
+        assert!(data.goose_binding_pending);
+        assert!(rebindable(&data).is_ok());
+        // Once verified startup reached ready, a later runtime crash must not
+        // permit sending potentially pending native tool state to a new endpoint.
+        data.goose_binding_pending = false;
+        assert!(data.goose_override_session_provider);
+        assert!(rebindable(&data).is_err());
+        data.goose_binding_pending = true;
+        data.status = "suspended".into();
+        assert!(rebindable(&data).is_err());
+        data.status = "error".into();
+        data.goose_override_session_provider = false;
+        assert!(rebindable(&data).is_err());
+    }
+
+    #[test]
+    fn scope_rejects_subscription_and_host_environment_in_either_direction() {
+        let profile = |id: &str, kind: &str| profiles::Profile {
+            id: id.into(),
+            name: id.into(),
+            base_url: "https://example.invalid/v1".into(),
+            kind: kind.into(),
+            default_model: "model".into(),
+            host_ids: vec!["local".into()],
+        };
+        let all = vec![
+            profile("one", "openai-compatible"),
+            profile("two", "openai-compatible"),
+            profile("codex", "chatgpt_codex"),
+            profile("claude", "claude-code"),
+        ];
+        assert!(endpoint_transition(&all, "one", "two").is_ok());
+        for id in ["codex", "claude"] {
+            assert!(
+                endpoint_transition(&all, "one", id)
+                    .unwrap_err()
+                    .1
+                    .contains("subscription")
+            );
+            assert!(
+                endpoint_transition(&all, id, "one")
+                    .unwrap_err()
+                    .1
+                    .contains("subscription")
+            );
+        }
+        assert!(
+            endpoint_transition(&all, "one", "")
+                .unwrap_err()
+                .1
+                .contains("Host-environment")
+        );
+        assert!(endpoint_transition(&all, "one", "missing").is_err());
+    }
+
+    #[test]
+    fn provider_request_cannot_silently_request_host_environment_or_extra_fields() {
+        for value in [
+            json!({"modelProvider":null}),
+            json!({}),
+            json!({"modelProvider":"p","fallback":true}),
+        ] {
+            assert!(serde_json::from_value::<Rebind>(value).is_err());
+        }
+        let request: Rebind =
+            serde_json::from_value(json!({"modelProvider":"p","model":"m"})).unwrap();
+        assert_eq!(request.model.as_deref(), Some("m"));
+    }
 }

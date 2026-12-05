@@ -78,6 +78,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "modelProviders": cfg!(feature = "goose"),
         "antigravityQuota": true,
         "sharedModelProviders": cfg!(feature = "goose"),
+        "gooseSessionBinding": cfg!(feature = "goose"),
         "worktreeCleanup": true,
         "directories": true,
         "files": true,

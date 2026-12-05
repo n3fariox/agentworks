@@ -965,6 +965,11 @@ impl Live {
         session: Option<&str>,
         environment: &std::collections::BTreeMap<&str, &str>,
     ) -> Result<(RemoteLines, Spawned), String> {
+        if model_provider.is_some_and(|p| p.store_profile.is_some() || p.override_session_provider)
+            && self.worker["gooseSessionBinding"] != true
+        {
+            return Err("Update this host's worker to preserve the history store and provider binding of this Goose session".into());
+        }
         if !environment.is_empty() && self.worker["secretEnvironment"] != true {
             return Err("Update this host's worker to use session secrets".into());
         }
@@ -1193,6 +1198,7 @@ fn check_hello(hello: &Value) -> Result<Value, String> {
         "modelProviders": hello["modelProviders"] == true,
         "antigravityQuota": hello["antigravityQuota"] == true,
         "sharedModelProviders": hello["sharedModelProviders"] == true,
+        "gooseSessionBinding": hello["gooseSessionBinding"] == true,
         "worktreeCleanup": hello["worktreeCleanup"] == true,
         "directories": hello["directories"] == true,
         "files": hello["files"] == true,
@@ -1317,6 +1323,45 @@ mod tests {
         live.close("disconnected");
         guard.bind_mcp("127.0.0.1:1".parse().unwrap(), "stale".into());
         assert!(live.mcp.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rebound_goose_sessions_never_spawn_on_workers_without_binding_support() {
+        let connection: crate::model_providers::Connection = serde_json::from_value(json!({"profile":{"id":"target","name":"target","baseUrl":"https://target.invalid/v1","defaultModel":"chosen"},"api_key":null,"store_profile":"original","override_session_provider":true})).unwrap();
+        let (out, mut frames) = mpsc::channel(16);
+        let old = Arc::new(Live::new(out, json!({"sharedModelProviders":true})));
+        let error = old
+            .spawn_profile(
+                "goose",
+                "/remote",
+                false,
+                Some(&connection),
+                Some("session"),
+            )
+            .err()
+            .unwrap();
+        assert!(error.contains("Update this host's worker"));
+        assert!(frames.try_recv().is_err());
+        let (out, mut frames) = mpsc::channel(16);
+        let worker = check_hello(&json!({"type":"hello","protocol":PROTOCOL,"sharedModelProviders":true,"gooseSessionBinding":true})).unwrap();
+        let new = Arc::new(Live::new(out, worker));
+        let (_lines, _guard) = new
+            .spawn_profile(
+                "goose",
+                "/remote",
+                false,
+                Some(&connection),
+                Some("session"),
+            )
+            .unwrap();
+        let frame: Value =
+            serde_json::from_str(frames.recv().await.unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(frame["modelConnection"]["store_profile"], "original");
+        assert_eq!(frame["modelConnection"]["override_session_provider"], true);
+        assert_eq!(
+            check_hello(&json!({"type":"hello","protocol":PROTOCOL})).unwrap()["gooseSessionBinding"],
+            false
+        );
     }
 
     #[tokio::test]

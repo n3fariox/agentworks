@@ -73,10 +73,33 @@ fn agent_for(provider: &str, host_profile: bool) -> AcpAgent {
     AcpAgent::new(agent_config(provider, use_api_key(), host_profile))
 }
 
+/// Both normal launches and native history deletion must use the original store.
+fn session_connection(
+    s: &Session,
+) -> Result<Option<agentworks_runtime::model_providers::Connection>, String> {
+    let data = s.data.lock().unwrap();
+    let Some(id) = data.model_provider.as_deref() else {
+        return Ok(None);
+    };
+    let mut connection = agentworks_runtime::model_providers::connection(id, &s.host_id)?;
+    connection.store_profile = data.goose_store_profile.clone();
+    connection.override_session_provider = data.goose_override_session_provider;
+    if data.goose_override_session_provider {
+        connection.profile.default_model = data
+            .goose_binding_model
+            .as_deref()
+            .or_else(|| data.models["currentValue"].as_str())
+            .filter(|m| !m.is_empty())
+            .ok_or("Rebound Goose session has no saved model")?
+            .to_owned();
+    }
+    Ok(Some(connection))
+}
+
 fn profile_agent(
     provider: &str,
     host_profile: bool,
-    profile: Option<&str>,
+    connection: Option<agentworks_runtime::model_providers::Connection>,
     session: Option<&str>,
     login: std::collections::BTreeMap<String, String>,
     secrets: &[(String, zeroize::Zeroizing<String>)],
@@ -102,11 +125,11 @@ fn profile_agent(
                 .map(|(name, value)| (name.clone(), value.to_string())),
         )
         .envs(base.environment().clone());
-    let config = if let Some(id) = profile {
+    let config = if let Some(connection) = connection {
         if provider != "goose" {
             return Err("Model profiles require Goose".into());
         }
-        agentworks_runtime::model_providers::configure(config, id)?
+        agentworks_runtime::model_providers::configure_connection(config, connection)?
     } else {
         config
     };
@@ -436,7 +459,9 @@ pub async fn discover_on(
             DynConnectTo::new(profile_agent(
                 provider,
                 false,
-                profile,
+                profile
+                    .map(|id| agentworks_runtime::model_providers::connection(id, "local"))
+                    .transpose()?,
                 None,
                 Default::default(),
                 &[],
@@ -539,7 +564,7 @@ pub async fn run(
         let agent = profile_agent(
             &s.provider,
             host_profile,
-            s.data.lock().unwrap().model_provider.as_deref(),
+            session_connection(&s)?,
             Some(&s.id),
             login,
             &secrets.vars,
@@ -554,11 +579,7 @@ pub async fn run(
         let live = crate::hosts::registry()
             .and_then(|hosts| hosts.live(&s.host_id))
             .ok_or("The remote host is not connected.")?;
-        let id = s.data.lock().unwrap().model_provider.clone();
-        let connection = id
-            .as_deref()
-            .map(|id| agentworks_runtime::model_providers::connection(id, &s.host_id))
-            .transpose()?;
+        let connection = session_connection(&s)?;
         let environment: std::collections::BTreeMap<&str, &str> = secrets
             .vars
             .iter()
@@ -697,7 +718,7 @@ pub async fn run(
             child_sessions.lock().unwrap().set_root(provider_id.clone());
             let desired_model={
                 let mut data=s.data.lock().unwrap();
-                let desired=if data.provider_session_id.is_some(){data.models["currentValue"].as_str().map(str::to_owned).or_else(||s.initial_model.clone())}else{s.initial_model.clone()};
+                let desired=if data.goose_override_session_provider {data.goose_binding_model.clone().or_else(||data.models["currentValue"].as_str().map(str::to_owned))}else if data.provider_session_id.is_some(){data.models["currentValue"].as_str().map(str::to_owned).or_else(||s.initial_model.clone())}else{s.initial_model.clone()};
                 data.provider_session_id=Some(provider_id.clone());desired
             };
             s.emit("provider_session",json!({"id":provider_id}));
@@ -746,6 +767,10 @@ pub async fn run(
                     crate::session_config::publish(&s, &selected);
                     if let Some(config)=parse_model_config(&selected,s.provider=="opencode") {model_config=config;}
                 }
+                if s.data.lock().unwrap().goose_override_session_provider
+                    && desired_model.as_deref() != model_config["currentValue"].as_str() {
+                    return Err(agent_client_protocol::Error::internal_error().data("Provider did not retain the requested model binding; session stopped without fallback"));
+                }
                 s.set_models(model_config.clone());
             }
             let mut mode_config=s.data.lock().unwrap().permission_modes.clone();
@@ -774,9 +799,18 @@ pub async fn run(
             let config=s.data.lock().unwrap().session_config.clone();
             let restored=crate::session_config::restore(&connection,&provider_id,config.clone(),&saved_config).await?;
             if restored!=config {crate::session_config::publish(&s,&restored);}
+            {
+                let data=s.data.lock().unwrap();
+                if data.goose_override_session_provider && data.goose_binding_model.as_deref() != data.models["currentValue"].as_str() {
+                    return Err(agent_client_protocol::Error::internal_error().data("Startup configuration changed the requested model binding; session stopped without fallback"));
+                }
+            }
             crate::limit_resume::ready(&s);
             tracing::info!(total_ms = ms(started), "The session is ready");
             crate::account_quota::refresh_session(&s);
+            // Only verified startup retires the repair exception. The ready
+            // event durably saves this marker before any prompt can be accepted.
+            s.data.lock().unwrap().goose_binding_pending=false;
             s.emit("ready",json!({"providerSessionId":provider_id,"configuration":serde_json::to_value(&created).unwrap_or(Value::Null)}));
             if !s.start_queued_prompt().map_err(|e|agent_client_protocol::Error::internal_error().data(e))? {s.status("idle");}
             while let Some(command)=commands.recv().await {
@@ -1319,7 +1353,7 @@ pub async fn delete_provider_history(
             DynConnectTo::new(profile_agent(
                 &s.provider,
                 host_profile,
-                s.data.lock().unwrap().model_provider.as_deref(),
+                session_connection(&s)?,
                 Some(&s.id),
                 Default::default(),
                 &[],
@@ -1330,11 +1364,7 @@ pub async fn delete_provider_history(
         let host = crate::hosts::registry()
             .and_then(|hosts| hosts.live(&s.host_id))
             .ok_or("The remote host is not connected; no history was deleted")?;
-        let id = s.data.lock().unwrap().model_provider.clone();
-        let connection = id
-            .as_deref()
-            .map(|id| agentworks_runtime::model_providers::connection(id, &s.host_id))
-            .transpose()?;
+        let connection = session_connection(&s)?;
         let (lines, guard) = host.spawn_profile(
             &s.provider,
             &s.cwd().to_string_lossy(),

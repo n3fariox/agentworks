@@ -57,6 +57,10 @@ fn local_hosts() -> Vec<String> {
 pub struct Connection {
     pub profile: Profile,
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub store_profile: Option<String>,
+    #[serde(default)]
+    pub override_session_provider: bool,
 }
 
 impl Connection {
@@ -86,6 +90,8 @@ pub fn connection(id: &str, host: &str) -> Result<Connection> {
     Ok(Connection {
         profile: p,
         api_key: key(id)?,
+        store_profile: None,
+        override_session_provider: false,
     })
 }
 
@@ -97,6 +103,8 @@ pub fn server_connection(id: &str) -> Result<Connection> {
     Ok(Connection {
         profile: p,
         api_key: key(id)?,
+        store_profile: None,
+        override_session_provider: false,
     })
 }
 
@@ -132,6 +140,8 @@ pub fn draft_connection(request: &Value, host: &str) -> Result<Connection> {
     Ok(Connection {
         profile: p,
         api_key: key,
+        store_profile: None,
+        override_session_provider: false,
     })
 }
 
@@ -496,6 +506,24 @@ pub fn configure_connection(
     config: AcpAgentConfig,
     connection: Connection,
 ) -> Result<AcpAgentConfig> {
+    if (connection.store_profile.is_some() || connection.override_session_provider)
+        && connection.profile.kind != "openai-compatible"
+    {
+        return Err("Session provider overrides require an OpenAI-compatible provider".into());
+    }
+    let config = config.env(
+        "AGENTWORKS_GOOSE_OVERRIDE_SESSION_PROVIDER",
+        if connection.override_session_provider {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    let store = connection
+        .store_profile
+        .as_deref()
+        .unwrap_or(&connection.profile.id);
+    let store_root = auth_root(store)?;
     let p = connection.profile;
     if p.kind != "openai-compatible" {
         let mut config = config
@@ -523,7 +551,6 @@ pub fn configure_connection(
         return Ok(config);
     }
     let key = connection.api_key.unwrap_or_default();
-    let id = p.id.clone();
     let url: http::Uri = p
         .base_url
         .parse()
@@ -554,15 +581,65 @@ pub fn configure_connection(
         // The endpoint's own list defines the models; Goose refreshes its
         // inventory at each session start instead of trusting a cached copy.
         .env("AGENTWORKS_GOOSE_SESSION_INVENTORY", "1")
-        .env(
-            "GOOSE_PATH_ROOT",
-            directory().join("goose").join(&id).to_string_lossy(),
-        ))
+        .env("GOOSE_PATH_ROOT", store_root.to_string_lossy()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rebound_connection_keeps_history_store_and_transmits_binding() {
+        let original = uuid::Uuid::new_v4().to_string();
+        let target = uuid::Uuid::new_v4().to_string();
+        let wire = json!({"profile": {"id":target,"name":"target","baseUrl":"https://target.invalid/v1","defaultModel":"chosen-model"},
+            "api_key":"target-key", "store_profile":original, "override_session_provider":true});
+        let connection: Connection = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&connection).unwrap()["store_profile"],
+            original
+        );
+        let config = configure_connection(AcpAgentConfig::new("fixture"), connection).unwrap();
+        let env = config.environment();
+        assert_eq!(
+            env["GOOSE_PATH_ROOT"],
+            auth_root(&original).unwrap().to_string_lossy()
+        );
+        assert_eq!(env["GOOSE_MODEL"], "chosen-model");
+        assert_eq!(env["GOOSE_PROVIDER"], "openai");
+        assert_eq!(env["OPENAI_API_KEY"], "target-key");
+        assert_eq!(env["OPENAI_BASE_URL"], "https://target.invalid/v1");
+        assert_eq!(env["AGENTWORKS_GOOSE_OVERRIDE_SESSION_PROVIDER"], "1");
+        let mut legacy = wire.clone();
+        legacy.as_object_mut().unwrap().remove("store_profile");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("override_session_provider");
+        let legacy: Connection = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.store_profile.is_none());
+        assert!(!legacy.override_session_provider);
+        for kind in ["chatgpt_codex", "claude-code"] {
+            let mut invalid = wire.clone();
+            invalid["profile"]["kind"] = json!(kind);
+            assert!(
+                configure_connection(
+                    AcpAgentConfig::new("fixture"),
+                    serde_json::from_value(invalid).unwrap()
+                )
+                .is_err()
+            );
+        }
+        let mut invalid = wire;
+        invalid["store_profile"] = json!("../outside");
+        assert!(
+            configure_connection(
+                AcpAgentConfig::new("fixture"),
+                serde_json::from_value(invalid).unwrap()
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn profile_validation_and_public_view_exclude_keys() {
         let input = json!({"name":"Local", "baseUrl":"http://localhost:8080/v1/", "defaultModel":"model", "apiKey":"private-fixture"});
@@ -596,6 +673,8 @@ mod tests {
                 Connection {
                     profile: p,
                     api_key: None,
+                    store_profile: None,
+                    override_session_provider: false,
                 },
             )
             .unwrap();
@@ -630,6 +709,8 @@ mod tests {
             Connection {
                 profile,
                 api_key: Some("fixture-key".into()),
+                store_profile: None,
+                override_session_provider: false,
             },
         )
         .unwrap();

@@ -26,10 +26,37 @@ pub use agentworks_session::lineage::Lineage;
 /// Everything a forked session needs before its harness starts.
 pub struct Seed {
     pub lineage: Lineage,
+    /// Native Goose history may belong to a different profile store than its active endpoint.
+    goose_binding: Option<GooseBinding>,
     /// Parent conversation events trimmed to the boundary, ready to renumber.
     pub carried: Vec<Value>,
     /// Rendered transcript, framed for the child once its directory is known.
     body: String,
+}
+
+struct GooseBinding {
+    provider: String,
+    store_profile: Option<String>,
+    override_provider: bool,
+    model: Option<String>,
+}
+
+impl GooseBinding {
+    fn inherit(
+        &self,
+        data: &mut crate::SessionData,
+        provider: &str,
+        native: bool,
+        model: Option<&str>,
+    ) {
+        if native && provider == "goose" && data.model_provider.as_deref() == Some(&self.provider) {
+            data.goose_store_profile = self.store_profile.clone();
+            data.goose_override_session_provider = self.override_provider;
+            // The child has not verified its own native fork/model startup yet.
+            data.goose_binding_pending = self.override_provider;
+            data.goose_binding_model = model.map(str::to_owned).or_else(|| self.model.clone());
+        }
+    }
 }
 
 /// Only conversation is carried. Status, model, permission, approval and transport
@@ -289,9 +316,20 @@ pub fn seed(
     } else {
         render(&carried, &parent.provider)
     };
+    let goose_binding = (parent.provider == "goose")
+        .then(|| {
+            data.model_provider.as_ref().map(|provider| GooseBinding {
+                provider: provider.clone(),
+                store_profile: data.goose_store_profile.clone(),
+                override_provider: data.goose_override_session_provider,
+                model: data.goose_binding_model.clone(),
+            })
+        })
+        .flatten();
     drop(window);
     drop(data);
     Ok(Seed {
+        goose_binding,
         lineage,
         carried,
         body,
@@ -347,6 +385,14 @@ pub fn apply(s: &Session, seed: Seed, child_cwd: &Path) -> Result<(), Error> {
     let lineage = seed.lineage;
     let mut data = s.data.lock().unwrap();
     let mut next = data.clone();
+    if let Some(binding) = &seed.goose_binding {
+        binding.inherit(
+            &mut next,
+            &s.provider,
+            lineage.source_session_id.is_some(),
+            s.initial_model.as_deref(),
+        );
+    }
     let mut events = Vec::with_capacity(carried.len() + 1);
     next.seq += 1;
     events.push(json!({"seq":next.seq,"kind":"fork","data":marker}));
@@ -434,8 +480,42 @@ mod tests {
     }
 
     #[test]
+    fn native_goose_fork_inherits_store_and_binding_only_for_same_profile() {
+        let binding = GooseBinding {
+            provider: "target".into(),
+            store_profile: Some("original".into()),
+            override_provider: true,
+            model: Some("saved".into()),
+        };
+        let fresh = || {
+            serde_json::from_value::<crate::SessionData>(json!({"status":"starting","seq":0,"requests":[],"models":null,"available_commands":[],"turn_active":false,"model_provider":"target"})).unwrap()
+        };
+        let mut child = fresh();
+        binding.inherit(&mut child, "goose", true, Some("child-choice"));
+        assert_eq!(child.goose_store_profile.as_deref(), Some("original"));
+        assert!(child.goose_override_session_provider);
+        assert!(child.goose_binding_pending);
+        assert_eq!(child.goose_binding_model.as_deref(), Some("child-choice"));
+        let mut child = fresh();
+        binding.inherit(&mut child, "goose", true, None);
+        assert_eq!(child.goose_binding_model.as_deref(), Some("saved"));
+        for (provider, native, profile) in [
+            ("goose", false, "target"),
+            ("claude", true, "target"),
+            ("goose", true, "other"),
+        ] {
+            let mut child = fresh();
+            child.model_provider = Some(profile.into());
+            binding.inherit(&mut child, provider, native, None);
+            assert!(child.goose_store_profile.is_none());
+            assert!(!child.goose_override_session_provider);
+        }
+    }
+
+    #[test]
     fn primer_names_the_source_and_flags_a_changed_directory() {
         let seed = Seed {
+            goose_binding: None,
             lineage: Lineage {
                 parent_id: Some("parent".into()),
                 parent_title: Some("Fork me".into()),
@@ -463,6 +543,7 @@ mod tests {
     #[test]
     fn primer_truncates_an_oversized_transcript_instead_of_growing_without_bound() {
         let seed = Seed {
+            goose_binding: None,
             lineage: Lineage::default(),
             carried: Vec::new(),
             body: "x".repeat(PRIMER_LIMIT * 2),

@@ -37,6 +37,19 @@ pub struct SessionData {
     pub last_prompt: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,
+    /// Original managed Goose history store; never changes after a rebind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goose_store_profile: Option<String>,
+    /// Desired native binding must be reapplied on every launch.
+    #[serde(default)]
+    pub goose_override_session_provider: bool,
+    /// A newly requested binding has not yet completed verified startup. This
+    /// alone distinguishes repairable startup failure from a later runtime error.
+    #[serde(default)]
+    pub goose_binding_pending: bool,
+    /// Desired model is separate from startup inventory responses, which may fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goose_binding_model: Option<String>,
     pub models: Value,
     #[serde(default)]
     pub permission_modes: Value,
@@ -140,4 +153,101 @@ pub struct RoleSnapshot {
     pub name: String,
     pub hash: String,
     pub instructions: String,
+}
+
+impl SessionData {
+    /// Commit a desired managed Goose binding while preserving the first store.
+    /// Callers validate endpoint kinds, host access and idle state before saving.
+    pub fn bind_goose_provider(
+        &mut self,
+        target: String,
+        model: String,
+    ) -> Result<(), &'static str> {
+        let original = self
+            .model_provider
+            .clone()
+            .ok_or("No managed provider binding")?;
+        self.goose_store_profile.get_or_insert(original);
+        self.goose_override_session_provider = true;
+        self.goose_binding_pending = true;
+        self.goose_binding_model = Some(model.clone());
+        self.model_provider = Some(target);
+        self.models = serde_json::json!({"configId":"model","currentValue":model,"options":[{"value":model,"name":model}]});
+        Ok(())
+    }
+
+    /// Startup inventory is not authority for the desired model: initialization
+    /// can fail after publishing a stale or empty model list.
+    pub fn observe_goose_model(&mut self, models: &Value) {
+        if self.goose_override_session_provider
+            && !matches!(self.status.as_str(), "starting" | "resuming")
+            && let Some(model) = models["currentValue"].as_str().filter(|m| !m.is_empty())
+        {
+            self.goose_binding_model = Some(model.to_owned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn legacy() -> SessionData {
+        serde_json::from_value(json!({"status":"idle","seq":0,"requests":[],"models":{"currentValue":"old-model"},"available_commands":[],"turn_active":false,"model_provider":"original","provider_session_id":"native-history"})).unwrap()
+    }
+
+    #[test]
+    fn binding_survives_save_and_rebind_without_moving_native_history() {
+        let mut data = legacy();
+        assert!(data.goose_store_profile.is_none());
+        assert!(!data.goose_override_session_provider);
+        assert!(!data.goose_binding_pending);
+        data.bind_goose_provider("second".into(), "second-model".into())
+            .unwrap();
+        let saved = serde_json::to_value(&data).unwrap();
+        let mut restored: SessionData = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.goose_store_profile.as_deref(), Some("original"));
+        assert_eq!(
+            restored.goose_binding_model.as_deref(),
+            Some("second-model")
+        );
+        assert!(restored.goose_override_session_provider);
+        assert!(restored.goose_binding_pending);
+        restored
+            .bind_goose_provider("third".into(), "third-model".into())
+            .unwrap();
+        assert_eq!(restored.goose_store_profile.as_deref(), Some("original"));
+        assert_eq!(
+            restored.provider_session_id.as_deref(),
+            Some("native-history")
+        );
+        assert_eq!(restored.models["currentValue"], "third-model");
+        restored.model_provider = None;
+        assert!(
+            restored
+                .bind_goose_provider("target".into(), "m".into())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn startup_failure_cannot_replace_desired_model_but_model_changes_do() {
+        let mut data = legacy();
+        data.bind_goose_provider("target".into(), "desired".into())
+            .unwrap();
+        for status in ["starting", "resuming"] {
+            data.status = status.into();
+            data.observe_goose_model(&json!({"currentValue":"stale-default"}));
+            assert_eq!(data.goose_binding_model.as_deref(), Some("desired"));
+        }
+        data.status = "configuring".into();
+        data.observe_goose_model(&json!({"currentValue":"new-choice"}));
+        assert_eq!(data.goose_binding_model.as_deref(), Some("new-choice"));
+        data.observe_goose_model(&Value::Null);
+        assert_eq!(data.goose_binding_model.as_deref(), Some("new-choice"));
+        let restored: SessionData =
+            serde_json::from_value(serde_json::to_value(&data).unwrap()).unwrap();
+        assert_eq!(restored.goose_binding_model.as_deref(), Some("new-choice"));
+    }
 }

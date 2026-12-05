@@ -650,6 +650,7 @@ impl Session {
     fn set_models(&self, models: Value) {
         let model_provider = {
             let mut data = self.data.lock().unwrap();
+            data.observe_goose_model(&models);
             data.models = models.clone();
             data.model_provider.clone()
         };
@@ -1206,6 +1207,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     include_str!("../../../web/model-providers.js"),
+                )
+            }),
+        )
+        .route(
+            "/session-model-provider.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/session-model-provider.js"),
                 )
             }),
         )
@@ -1807,6 +1817,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             post(relocation::set_additional),
         )
         .route("/api/sessions/{id}/model", post(set_model))
+        .route(
+            "/api/sessions/{id}/model-provider",
+            post(model_providers::rebind),
+        )
         .route(
             "/api/sessions/{id}/configuration",
             get(session_config::get).post(session_config::set),
@@ -3184,9 +3198,10 @@ async fn fork_session_locked(app: &App, id: &str, req: Fork, orchestrator_slot: 
                 .title
                 .clone()
                 .unwrap_or_else(|| parent.title.clone()),
-            data.models["currentValue"]
-                .as_str()
-                .map(str::to_owned)
+            data.goose_binding_model
+                .clone()
+                .filter(|_| data.goose_override_session_provider)
+                .or_else(|| data.models["currentValue"].as_str().map(str::to_owned))
                 .or_else(|| parent.initial_model.clone()),
             req.project_id.clone().or_else(|| data.project_id.clone()),
             // Every fork keeps the parent's exact role snapshot.
@@ -3770,6 +3785,10 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
             parked: false,
             requests: HashSet::new(),
             last_prompt: None,
+            goose_store_profile: None,
+            goose_override_session_provider: false,
+            goose_binding_pending: false,
+            goose_binding_model: None,
             models: Value::Null,
             permission_modes: Value::Null,
             session_config: Value::Null,

@@ -17,6 +17,7 @@ use goose::{
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     sync::{Arc, OnceLock},
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -65,6 +66,35 @@ fn system_prompt(p: &Value) -> Result<Option<String>> {
     }
     let text = text.join("\n\n");
     Ok((!text.trim().is_empty()).then_some(text))
+}
+
+// Opt-in is deliberately narrow: this bridge must never reinterpret a saved
+// subscription-provider session unless the managed OpenAI backend requested it.
+fn override_model(
+    guard: Option<&OsStr>,
+    provider: Option<&OsStr>,
+    model: Option<&OsStr>,
+) -> Result<Option<String>> {
+    let Some(guard) = guard else { return Ok(None) };
+    // Managed launches explicitly clear inherited opt-in with zero.
+    if guard == OsStr::new("0") {
+        return Ok(None);
+    }
+    if guard != OsStr::new("1") {
+        return Err(invalid(
+            "Invalid managed Goose session provider override flag",
+        ));
+    }
+    if provider != Some(OsStr::new("openai")) {
+        return Err(invalid(
+            "Managed Goose session provider override requires openai",
+        ));
+    }
+    let model = model
+        .and_then(OsStr::to_str)
+        .filter(|model| !model.trim().is_empty())
+        .ok_or_else(|| invalid("Managed Goose session provider override requires GOOSE_MODEL"))?;
+    Ok(Some(model.to_owned()))
 }
 
 fn fork_conversation(mut conversation: Conversation, boundary: &Value) -> Result<Conversation> {
@@ -160,6 +190,8 @@ impl Bridge {
             return self.fork(p, text).await;
         }
         if method == "session/load" {
+            self.apply_provider_override(field(&p, "sessionId")?)
+                .await?;
             self.apply_prompt(field(&p, "sessionId")?, text.clone())
                 .await?;
         }
@@ -175,6 +207,27 @@ impl Bridge {
                 .await?;
         }
         Ok(result)
+    }
+    async fn apply_provider_override(&self, id: &str) -> Result<()> {
+        let guard = std::env::var_os("AGENTWORKS_GOOSE_OVERRIDE_SESSION_PROVIDER");
+        let provider = std::env::var_os("GOOSE_PROVIDER");
+        let model = std::env::var_os("GOOSE_MODEL");
+        let Some(model) = override_model(guard.as_deref(), provider.as_deref(), model.as_deref())?
+        else {
+            return Ok(());
+        };
+        // Resolve from the target provider and current user configuration, never
+        // inherit the saved provider's limits or provider-specific parameters.
+        // Persist before load: Goose can resume a pending tool turn during load.
+        let config = goose::model_config::model_config_from_user_config("openai", &model)
+            .map_err(failure)?;
+        self.sessions
+            .update(id)
+            .provider_name("openai")
+            .model_config(config)
+            .apply()
+            .await
+            .map_err(failure)
     }
     async fn apply_prompt(&self, id: &str, text: Option<String>) -> Result<()> {
         self.sessions
@@ -216,6 +269,7 @@ impl Bridge {
                 .apply()
                 .await
                 .map_err(failure)?;
+            self.apply_provider_override(&child.id).await?;
             self.apply_prompt(&child.id, text).await?;
             p["sessionId"] = json!(child.id);
             let mut result = self.rpc("session/load", p).await?;
@@ -369,6 +423,32 @@ pub async fn run() -> Result<()> {
 mod tests {
     use super::*;
     use goose::conversation::message::Message;
+
+    #[test]
+    fn provider_override_requires_explicit_openai_opt_in_and_nonempty_model() {
+        let parse = |guard: Option<&str>, provider: Option<&str>, model: Option<&str>| {
+            override_model(
+                guard.map(OsStr::new),
+                provider.map(OsStr::new),
+                model.map(OsStr::new),
+            )
+        };
+        assert_eq!(parse(None, Some("chatgpt_codex"), None).unwrap(), None);
+        assert_eq!(
+            parse(Some("1"), Some("openai"), Some("desired-model")).unwrap(),
+            Some("desired-model".into())
+        );
+        assert_eq!(parse(Some("0"), Some("chatgpt_codex"), None).unwrap(), None);
+        for guard in ["", "true", "2"] {
+            assert!(parse(Some(guard), Some("openai"), Some("model")).is_err());
+        }
+        for provider in [None, Some(""), Some("chatgpt_codex"), Some("OpenAI")] {
+            assert!(parse(Some("1"), provider, Some("model")).is_err());
+        }
+        for model in [None, Some(""), Some(" \n\t")] {
+            assert!(parse(Some("1"), Some("openai"), model).is_err());
+        }
+    }
 
     #[test]
     fn system_prompts_validate_modes_and_content_and_clear_when_absent() {
