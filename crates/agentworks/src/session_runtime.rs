@@ -591,12 +591,15 @@ pub async fn run(
                 return Ok(());
             } else if !is_child && matches!(update["sessionUpdate"].as_str(), Some("config_option_update"|"current_mode_update")) {
                 crate::session_config::publish(&notify_s, &update);
+                // publish sends the normalized controls; the raw update has no
+                // transcript content and need not be persisted a second time.
+                return Ok(());
             }
-            if import_pending && notify_replaying.load(Ordering::SeqCst) && (is_child || !matches!(update["sessionUpdate"].as_str(),Some("available_commands_update"|"config_option_update"|"current_mode_update"))) {
+            if import_pending && notify_replaying.load(Ordering::SeqCst) {
                 let mut staged=notify_history.lock().unwrap();staged.1+=update.to_string().len();
                 if staged.1>32*1024*1024 || staged.0.len()>=50000 {staged.2=true;}else{staged.0.push(update.clone());}
             }
-            if !notify_replaying.load(Ordering::SeqCst) || (!import_pending && update["sessionUpdate"].as_str().is_some_and(|kind| kind.starts_with("async_task_"))) || (!is_child && matches!(update["sessionUpdate"].as_str(),Some("available_commands_update"|"config_option_update"|"current_mode_update"))) {
+            if !notify_replaying.load(Ordering::SeqCst) || (!import_pending && update["sessionUpdate"].as_str().is_some_and(|kind| kind.starts_with("async_task_"))) {
                 if !is_child {crate::limit_resume::observe(&notify_s, &update);crate::native_rename::observe(&notify_s, &update);}
                 crate::timeouts::observe(&notify_s.id,&update,crate::timeouts::now_ms());
                 notify_s.emit("acp",update);

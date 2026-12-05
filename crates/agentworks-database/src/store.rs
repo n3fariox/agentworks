@@ -32,10 +32,10 @@ pub struct Metadata {
     pub host_id: String,
     pub location_id: String,
 }
-// Raw command announcements duplicate the normalized `commands` event. Exclude
+// Raw settings announcements duplicate normalized controls events. Exclude
 // them before transcript read budgets, including for sessions saved by older builds.
-// IS comparisons keep events with missing fields eligible.
-const TRANSCRIPT_EVENT: &str = "NOT (json_extract(payload,'$.kind') IS 'acp' AND json_extract(payload,'$.data.sessionUpdate') IS 'available_commands_update')";
+// Missing fields keep non-settings events eligible.
+const TRANSCRIPT_EVENT: &str = "NOT (json_extract(payload,'$.kind') IS 'acp' AND COALESCE(json_extract(payload,'$.data.sessionUpdate'),'') IN ('available_commands_update','config_option_update','current_mode_update'))";
 
 /// The retained event window for `Store::recent` rows, with its serialized size.
 pub fn window(recent: Vec<String>) -> Result<(VecDeque<Value>, usize)> {
@@ -711,7 +711,7 @@ impl Store {
         Ok(sessions)
     }
     /// Stored payloads of a session's newest transcript events, newest first.
-    /// Raw command announcements are omitted; the normalized settings carry them.
+    /// Raw settings announcements are omitted; the normalized controls carry them.
     /// Parse with `window` after releasing the store, so other sessions can keep writing.
     pub fn recent(&self, id: &str) -> Result<Vec<String>> {
         let mut events = self
@@ -1457,51 +1457,72 @@ mod tests {
         std::fs::remove_file(path.with_extension("sqlite3.lock")).unwrap();
     }
     #[test]
-    fn command_announcements_do_not_consume_transcript_read_budgets() {
-        let store = Store::memory().unwrap();
-        store
-            .connection
-            .execute_batch("INSERT INTO sessions VALUES ('a','{}','{}');")
-            .unwrap();
-        let announcement = |seq| json!({"seq":seq,"kind":"acp","data":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help","description":"x".repeat(MAX_EVENT_BYTES + 1)}]}});
-        for event in [
-            announcement(1),
-            json!({"seq":2,"kind":"user","data":{"text":"hello"}}),
-            json!({"seq":3,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}),
-            announcement(4),
-            json!({"seq":5,"kind":"commands","data":[{"name":"help"}]}),
+    fn settings_announcements_do_not_consume_transcript_read_budgets() {
+        for update in [
+            "available_commands_update",
+            "config_option_update",
+            "current_mode_update",
         ] {
+            let store = Store::memory().unwrap();
             store
                 .connection
-                .execute(
-                    "INSERT INTO events VALUES ('a',?1,?2)",
-                    params![event["seq"].as_i64().unwrap(), event.to_string()],
-                )
+                .execute_batch("INSERT INTO sessions VALUES ('a','{}','{}');")
                 .unwrap();
+            let announcement = |seq| {
+                let mut data = match update {
+                    "available_commands_update" => {
+                        json!({"availableCommands":[{"name":"help","description":"x".repeat(MAX_EVENT_BYTES + 1)}]})
+                    }
+                    "config_option_update" => {
+                        json!({"configOptions":[{"id":"model","description":"x".repeat(MAX_EVENT_BYTES + 1)}]})
+                    }
+                    _ => json!({"currentModeId":"code"}),
+                };
+                data["sessionUpdate"] = json!(update);
+                json!({"seq":seq,"kind":"acp","data":data})
+            };
+            for event in [
+                announcement(1),
+                json!({"seq":2,"kind":"user","data":{"text":"hello"}}),
+                json!({"seq":3,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}),
+                announcement(4),
+                json!({"seq":5,"kind":"commands","data":[{"name":"help"}]}),
+                json!({"seq":6,"kind":"session_config","data":{}}),
+                json!({"seq":7,"kind":"models","data":{}}),
+                json!({"seq":8,"kind":"permission_modes","data":{}}),
+            ] {
+                store
+                    .connection
+                    .execute(
+                        "INSERT INTO events VALUES ('a',?1,?2)",
+                        params![event["seq"].as_i64().unwrap(), event.to_string()],
+                    )
+                    .unwrap();
+            }
+            let (events, _) = window(store.recent("a").unwrap()).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|e| e["seq"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                [2, 3, 5, 6, 7, 8]
+            );
+            // Invisible rows count against neither the row nor the byte limit.
+            let (page, more) = store.older_events("a", 5, 1, 1).unwrap();
+            assert_eq!(page[0]["seq"], 3);
+            assert!(more);
+            let (page, more) = store.older_events("a", 3, 1, 1).unwrap();
+            assert_eq!(page[0]["seq"], 2);
+            assert!(!more, "only an invisible announcement remains");
+            let (page, more) = store.older_events("a", 2, 1, 1).unwrap();
+            assert!(page.is_empty());
+            assert!(!more);
+            let count: i64 = store
+                .connection
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 8, "reading leaves stored events intact");
         }
-        let (events, _) = window(store.recent("a").unwrap()).unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .map(|e| e["seq"].as_u64().unwrap())
-                .collect::<Vec<_>>(),
-            [2, 3, 5]
-        );
-        // Invisible rows count against neither the row nor the byte limit.
-        let (page, more) = store.older_events("a", 5, 1, 1).unwrap();
-        assert_eq!(page[0]["seq"], 3);
-        assert!(more);
-        let (page, more) = store.older_events("a", 3, 1, 1).unwrap();
-        assert_eq!(page[0]["seq"], 2);
-        assert!(!more, "only an invisible announcement remains");
-        let (page, more) = store.older_events("a", 2, 1, 1).unwrap();
-        assert!(page.is_empty());
-        assert!(!more);
-        let count: i64 = store
-            .connection
-            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 5, "reading leaves stored events intact");
     }
 
     #[test]
