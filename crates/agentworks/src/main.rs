@@ -3382,7 +3382,12 @@ impl Create {
         }
     }
 
-    fn apply_default_model_provider(&mut self, default: Option<&str>, routed: bool) {
+    fn apply_default_model_provider(
+        &mut self,
+        default: Option<&str>,
+        routed: bool,
+        authorize: impl Fn(&str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.read_model_provider_input();
         if self.provider == "goose"
             && self.model_provider.is_none()
@@ -3391,8 +3396,18 @@ impl Create {
             && self.fork.is_none()
             && !routed
         {
-            self.model_provider = default.map(str::to_owned);
+            // A global preference is not an explicit request: unavailable profiles
+            // fall back to this host's environment. Keep the raw saved identity
+            // unchanged so its saved model cannot leak into that fallback.
+            self.model_provider = default
+                .filter(|id| authorize(id, self.host_id.as_deref().unwrap_or("local")).is_ok())
+                .map(str::to_owned);
         }
+        if let Some(id) = self.model_provider.as_deref() {
+            // Explicit (including internal/routed) choices must never fall back.
+            authorize(id, self.host_id.as_deref().unwrap_or("local"))?;
+        }
+        Ok(())
     }
 }
 
@@ -3555,7 +3570,12 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         .settings
         .default_model_provider
         .clone();
-    req.apply_default_model_provider(default_profile.as_deref(), routing_decision.is_some());
+    req.apply_default_model_provider(
+        default_profile.as_deref(),
+        routing_decision.is_some(),
+        agentworks_runtime::model_providers::authorize,
+    )
+    .map_err(|error| fail(StatusCode::BAD_REQUEST, error))?;
     let model_profile = model_providers::selected(
         app,
         req.host_id.as_deref().unwrap_or("local"),
@@ -4844,7 +4864,9 @@ mod tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             let mut request: Create = serde_json::from_value(input).unwrap();
-            request.apply_default_model_provider(Some("saved"), false);
+            request
+                .apply_default_model_provider(Some("saved"), false, |_, _| Ok(()))
+                .unwrap();
             assert_eq!(request.model_provider.as_deref(), expected);
         }
         assert!(
@@ -4863,7 +4885,9 @@ mod tests {
                 external_id: external.then(|| "imported".into()),
                 ..Default::default()
             };
-            request.apply_default_model_provider(Some("saved"), routed);
+            request
+                .apply_default_model_provider(Some("saved"), routed, |_, _| Ok(()))
+                .unwrap();
             assert!(request.model_provider.is_none());
         }
         let mut internal = Create {
@@ -4871,8 +4895,109 @@ mod tests {
             model_provider: Some("internal".into()),
             ..Default::default()
         };
-        internal.apply_default_model_provider(Some("saved"), false);
+        internal
+            .apply_default_model_provider(Some("saved"), false, |_, _| Ok(()))
+            .unwrap();
         assert_eq!(internal.model_provider.as_deref(), Some("internal"));
+    }
+
+    #[test]
+    fn remote_host_unavailable_default_falls_back_without_its_saved_model() {
+        // The saved global profile is local-only; another profile is available
+        // on the remote host. Exercise the same authorization boundary as create.
+        let authorize = |id: &str, host: &str| {
+            if (id == "saved" && host == "local") || (id == "remote" && host == "remote-host") {
+                Ok(())
+            } else {
+                Err("This provider is not available on this host".to_owned())
+            }
+        };
+        let saved_model = "saved-profile-model".to_owned();
+        for (choice, explicit_model, expected_profile, expected_model, denied) in [
+            (json!({}), None, None, None, false),
+            (
+                json!({}),
+                Some("requested-model"),
+                None,
+                Some("requested-model"),
+                false,
+            ),
+            (json!({"modelProvider": null}), None, None, None, false),
+            (
+                json!({"modelProvider": null}),
+                Some("requested-model"),
+                None,
+                Some("requested-model"),
+                false,
+            ),
+            (
+                json!({"modelProvider": "remote"}),
+                None,
+                Some("remote"),
+                Some("remote-profile-model"),
+                false,
+            ),
+            (
+                json!({"modelProvider": "remote"}),
+                Some("requested-model"),
+                Some("remote"),
+                Some("requested-model"),
+                false,
+            ),
+            (
+                json!({"modelProvider": "saved"}),
+                None,
+                Some("saved"),
+                None,
+                true,
+            ),
+            (
+                json!({"modelProvider": "saved"}),
+                Some("requested-model"),
+                Some("saved"),
+                None,
+                true,
+            ),
+        ] {
+            let mut input = json!({"provider":"goose", "cwd":"/tmp", "hostId":"remote-host", "model":explicit_model});
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(choice.as_object().unwrap().clone());
+            let mut request: Create = serde_json::from_value(input).unwrap();
+            let result = request.apply_default_model_provider(Some("saved"), false, authorize);
+            assert_eq!(request.model_provider.as_deref(), expected_profile);
+            if denied {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "This provider is not available on this host"
+                );
+                continue;
+            }
+            result.unwrap();
+            let profile = request
+                .model_provider
+                .as_ref()
+                .map(|_| json!({"defaultModel":"remote-profile-model"}));
+            assert_eq!(
+                initial_session_model(
+                    request.model,
+                    profile.as_ref(),
+                    Some(&saved_model),
+                    request.model_provider.as_deref(),
+                    Some("saved")
+                )
+                .as_deref(),
+                expected_model,
+            );
+        }
+        // The global default still applies where it is authorized.
+        let mut local: Create =
+            serde_json::from_value(json!({"provider":"goose", "cwd":"/tmp"})).unwrap();
+        local
+            .apply_default_model_provider(Some("saved"), false, authorize)
+            .unwrap();
+        assert_eq!(local.model_provider.as_deref(), Some("saved"));
     }
 
     #[test]

@@ -159,12 +159,10 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
       const result=await api(endpoint(selectedHost));if(generation!==createGeneration)return;
       profiles=result.profiles;select.replaceChildren(new Option('Host environment configuration',''));
       for(const p of profiles)select.append(new Option(p.name,p.id));
-      if(previous&&!profiles.some(p=>p.id===previous)&&previous===getDefault()){
-        const missing=new Option('Saved default provider · unavailable on this host',previous);missing.disabled=true;select.append(missing);
-      }
-      select.value=previous&&[...select.options].some(o=>o.value===previous)?previous:preferred!==undefined||getDefault()===null?'':profiles[0]?.id||'';
-      select.setCustomValidity(select.selectedOptions[0]?.disabled?'Choose a provider available on this host.':'');
-      $('create-model-provider-note').textContent=profiles.length?'Connection profiles are managed in Settings → Model providers.':'Add a provider in Settings, or use Goose configuration from this host’s environment.';
+      const unavailableDefault=previous&&previous===getDefault()&&!profiles.some(p=>p.id===previous);
+      select.value=previous&&profiles.some(p=>p.id===previous)?previous:unavailableDefault||preferred!==undefined||getDefault()===null?'':profiles[0]?.id||'';
+      select.setCustomValidity('');
+      $('create-model-provider-note').textContent=unavailableDefault?'Saved default provider is unavailable on this host; using host environment configuration.':profiles.length?'Connection profiles are managed in Settings → Model providers.':'Add a provider in Settings, or use Goose configuration from this host’s environment.';
     }catch(e){if(generation!==createGeneration)return;select.replaceChildren(new Option('Host environment configuration',''));$('create-model-provider-note').textContent=e.message;}
     finally{if(generation===createGeneration){select.disabled=false;selectionChanged();}}
   }

@@ -76,9 +76,9 @@ The subagent browser suite uses the linked Goose harness and a loopback model fi
 
 **Settings → Harnesses → Goose** pairs a **Default model provider** with an optional **Default model** override. Model discovery and cached suggestions use that selected profile. Leave the model blank to use the profile's own default. Save applies the combination to new sessions only; changing the provider clears the model override so an ID is not accidentally reused with another provider.
 
-The new-session **Model & role** section starts with this combination and allows either part to be changed. Choosing another profile uses that profile's default, not the saved combination's model. A default profile unavailable on the chosen host is marked unavailable and requires an explicit alternative rather than silently falling back.
+The new-session **Model & role** section starts with this combination and allows either part to be changed. Choosing another profile uses that profile's default, not the saved combination's model. When the saved default profile is unavailable on the chosen host, the picker explicitly notes that host environment configuration is used instead; the saved profile’s model override is not applied.
 
-Settings/status expose `defaultModelProvider` (profile ID or null); `defaultModels.goose` is its optional model override. Session API callers that omit `modelProvider` inherit the saved default; explicit `modelProvider: null` selects host environment configuration. An explicit session model wins over all defaults.
+Settings/status expose `defaultModelProvider` (profile ID or null); `defaultModels.goose` is its optional model override. Session API callers that omit `modelProvider` inherit the saved default only when it is authorized for the selected host, otherwise using host environment configuration without the saved profile’s model override. Explicit unavailable profile selections still fail authorization; explicit `modelProvider: null` selects host environment configuration. An explicit session model wins over all defaults.
 
 ### Change an existing session's provider
 

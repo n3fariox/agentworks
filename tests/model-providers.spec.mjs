@@ -1,5 +1,5 @@
 import {test,expect} from '@playwright/test';
-import {openCreateSections} from './support/create-sections.mjs';
+import {openCreateSections,choosePlace} from './support/create-sections.mjs';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {mkdtemp,readFile,writeFile,chmod,rm} from 'node:fs/promises';
@@ -202,6 +202,15 @@ test('save and restore a Goose provider/model combination without leaking it to 
   await expect(page.locator('#settings-dialog')).not.toBeVisible();
   const saved=await api('/api/settings');expect(saved.defaultModelProvider).toBe(b.id);expect(saved.defaultModels.goose).toBe('ui-fixture-other');
   await page.reload();await page.locator('#new-session').click();await page.locator('#provider').selectOption('goose');
+  await expect(page.locator('#create-model-provider')).toHaveValue(b.id);
+  await expect(page.locator('#create-model')).toHaveValue('ui-fixture-other');
+  // A local-only global preference must not block remote creation or leak its model.
+  await choosePlace(page,{host:remote.id});
+  await expect(page.locator('#create-model-provider')).toHaveValue('');
+  await expect(page.locator('#create-model')).toHaveValue('');
+  await expect(page.locator('#create-model-provider-note')).toContainText('using host environment');
+  expect(await page.locator('#create-model-provider').evaluate(node=>node.checkValidity())).toBe(true);
+  await choosePlace(page,{host:'local'});
   await expect(page.locator('#create-model-provider')).toHaveValue(b.id);
   await expect(page.locator('#create-model')).toHaveValue('ui-fixture-other');
   await page.locator('#create-model-provider').selectOption(a.id);
