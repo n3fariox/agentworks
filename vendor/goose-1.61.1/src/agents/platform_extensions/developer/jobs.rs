@@ -53,6 +53,25 @@ pub(super) async fn start(
     session_id: Option<&str>,
     tool_call_id: Option<&str>,
 ) -> CallToolResult {
+    start_with_watchdog(
+        command_line,
+        working_dir,
+        session_id,
+        tool_call_id,
+        WATCHDOG_SHELL,
+    )
+    .await
+}
+
+const WATCHDOG_SHELL: &str = "/bin/sh";
+
+async fn start_with_watchdog(
+    command_line: &str,
+    working_dir: Option<&Path>,
+    session_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    watchdog_shell: &str,
+) -> CallToolResult {
     let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
         return error("Background jobs need a session.");
     };
@@ -78,6 +97,27 @@ pub(super) async fn start(
         Ok(process) => process,
         Err(e) => return error(format!("Failed to spawn background job: {e}")),
     };
+    // `ShellProcess` starts each Unix shell as the leader of a new process group. The
+    // shell has not been waited on, so its group exists (at worst as a zombie) while the
+    // watchdog joins it.
+    let process_group = if cfg!(unix) {
+        process.child.id().map(|pid| pid as i32)
+    } else {
+        None
+    };
+    let watchdog = match process_group.map(|group| Watchdog::start(watchdog_shell, group)) {
+        None => None,
+        Some(Ok(watchdog)) => Some(watchdog),
+        // Without crash cleanup the job could outlive this process: fail closed.
+        Some(Err(e)) => {
+            if let Err(kill) = process.kill().await {
+                tracing::warn!(error = %kill, "stopping an unguarded background job failed");
+            }
+            return error(format!(
+                "Failed to start the background job's watchdog, so the job was stopped: {e}"
+            ));
+        }
+    };
     let stop = CancellationToken::new();
     let info = JobInfo {
         id: id.clone(),
@@ -90,19 +130,6 @@ pub(super) async fn start(
         started: Instant::now(),
         ended: None,
     };
-    // `ShellProcess` starts each Unix shell as the leader of a new process group.
-    let process_group = if cfg!(unix) {
-        process.child.id().map(|pid| pid as i32)
-    } else {
-        None
-    };
-    let watchdog = process_group.and_then(|group| match Watchdog::start(group) {
-        Ok(watchdog) => Some(watchdog),
-        Err(e) => {
-            tracing::warn!(job = %id, error = %e, "background job watchdog did not start");
-            None
-        }
-    });
     jobs::register(info, stop.clone(), process_group);
     let job_id = id.clone();
     // Owned by the runtime: dropping it (process exit) kills the job's process tree.
@@ -155,27 +182,30 @@ pub(super) async fn start(
 /// example when its supervisor kills it: the job leads its own process group, which a
 /// signal to ours does not reach, and destructors do not run on SIGKILL.
 ///
-/// The watchdog is a separate `/bin/sh` in a process group of its own that waits for
-/// end of file on a pipe only this process writes to. The kernel closes the pipe when
-/// this process exits however it exits, and the watchdog then kills the job's group.
-/// When the job ends normally, the watchdog is killed instead, so it never signals a
-/// process group whose ID may have been reused.
+/// The watchdog is a `/bin/sh` that joins the job's process group and waits for end of
+/// file on a pipe only this process writes to. The kernel closes the pipe when this
+/// process exits however it exits, and the watchdog then kills its own group, the
+/// job's. It never names the group by number: as a member, it keeps the group ID from
+/// being reused until it exits, even after the job's shell has exited and been reaped.
+/// When the job ends normally, this process kills the watchdog (its own unreaped child)
+/// instead. The supervisor's signal to this process's group does not reach it.
 struct Watchdog {
     child: Option<tokio::process::Child>,
     _pipe: Option<tokio::process::ChildStdin>,
 }
 
 impl Watchdog {
-    fn start(process_group: i32) -> std::io::Result<Self> {
-        let mut command = tokio::process::Command::new("/bin/sh");
+    fn start(shell: &str, process_group: i32) -> std::io::Result<Self> {
+        let mut command = tokio::process::Command::new(shell);
         command
-            .args(["-c", "cat >/dev/null; kill -9 -\"$1\" 2>/dev/null", "sh"])
-            .arg(process_group.to_string())
+            .args(["-c", "cat >/dev/null; kill -9 0"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(unix)]
-        command.process_group(0);
+        command.process_group(process_group);
+        #[cfg(not(unix))]
+        let _ = process_group;
         let mut child = command.spawn()?;
         let pipe = child.stdin.take();
         Ok(Self {
@@ -188,8 +218,8 @@ impl Watchdog {
 impl Drop for Watchdog {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            // Killed before the pipe closes, so it never acts on a reaped group.
-            // Tokio reaps the dropped child.
+            // Killed before the pipe closes, so it never kills the group. Tokio reaps
+            // the dropped child.
             let _ = child.start_kill();
         }
     }
@@ -353,25 +383,90 @@ mod tests {
         false
     }
 
+    fn process_group_of(pid: u32) -> i32 {
+        // SAFETY: getpgid only reads the group of the given process.
+        unsafe { libc::getpgid(pid as libc::pid_t) }
+    }
+
+    async fn watchdog_exits(watchdog: &mut Watchdog, secs: u64) -> bool {
+        let child = watchdog.child.as_mut().unwrap();
+        tokio::time::timeout(Duration::from_secs(secs), child.wait())
+            .await
+            .is_ok()
+    }
+
     #[tokio::test]
     async fn the_watchdog_kills_the_group_when_this_process_would_die() {
         let mut leader = group_leader();
-        let mut watchdog = Watchdog::start(leader.id() as i32).unwrap();
+        let mut watchdog = Watchdog::start(WATCHDOG_SHELL, leader.id() as i32).unwrap();
         // What the kernel does when this process exits: the write end closes.
         drop(watchdog._pipe.take());
         assert!(
             exits_within(&mut leader, 10).await,
             "the job group survived"
         );
+        assert!(watchdog_exits(&mut watchdog, 10).await);
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_pins_the_group_after_the_job_is_reaped() {
+        let mut leader = group_leader();
+        let group = leader.id() as i32;
+        let mut watchdog = Watchdog::start(WATCHDOG_SHELL, group).unwrap();
+        let watchdog_pid = watchdog.child.as_ref().unwrap().id().unwrap();
+        assert_eq!(process_group_of(watchdog_pid), group);
+        // The job's shell exits and is reaped: only the watchdog keeps the group, so
+        // its ID cannot name an unrelated group.
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert!(!watchdog_exits(&mut watchdog, 1).await);
+        assert_eq!(process_group_of(watchdog_pid), group);
+        let mut unrelated = group_leader();
+        drop(watchdog._pipe.take());
+        assert!(watchdog_exits(&mut watchdog, 10).await);
+        // Only its own group was signalled.
+        assert!(!exits_within(&mut unrelated, 1).await);
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
     }
 
     #[tokio::test]
     async fn a_dropped_watchdog_leaves_the_group_alone() {
         let mut leader = group_leader();
-        drop(Watchdog::start(leader.id() as i32).unwrap());
+        drop(Watchdog::start(WATCHDOG_SHELL, leader.id() as i32).unwrap());
         assert!(!exits_within(&mut leader, 1).await);
         leader.kill().unwrap();
         leader.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_without_a_watchdog_is_stopped_and_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("job-session-{}", jobs::new_id());
+        let pid_file = dir.path().join("pid");
+        let command = format!("echo $$ > {}; sleep 30", pid_file.display());
+        let result = start_with_watchdog(
+            &command,
+            Some(dir.path()),
+            Some(&session),
+            None,
+            "/nonexistent/watchdog-shell",
+        )
+        .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(result_text(&result).contains("watchdog"));
+        assert!(
+            jobs::list(&session).is_empty(),
+            "an unguarded job was registered"
+        );
+        // The shell may not have written its PID before it was killed; if it did, it
+        // must be gone.
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid.trim().parse::<libc::pid_t>() {
+                // SAFETY: signal 0 only checks whether the process exists.
+                assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the job survived");
+            }
+        }
     }
 
     #[tokio::test]
