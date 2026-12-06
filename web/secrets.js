@@ -307,7 +307,7 @@ export function setupSessionSecrets({$,api,el,getActive}){
     <p class="field-note" role="status" data-note></p>`;
   const q=s=>root.querySelector(s);
   const list=q('[data-list]'),add=q('[data-add]'),note=q('[data-note]');
-  let secrets=[],rows=[],session=null;
+  let secrets=[],rows=[],session=null,loaded=false,generation=0;
   const select=(options,value,label)=>{const node=el('select');node.setAttribute('aria-label',label);for(const [v,l] of options){const o=el('option','',l);o.value=v;node.append(o);}node.value=value;return node;};
   function render(){
     list.replaceChildren(...(rows.length?rows.map((row,index)=>{
@@ -332,22 +332,26 @@ export function setupSessionSecrets({$,api,el,getActive}){
     const secret=secrets.find(s=>s.id===add.value);if(!secret)return;
     rows.push({secretId:secret.id,name:secret.name,delivery:'tool',delegation:'restricted',approval:'none',origin:'human'});render();
   };
-  async function load(){
-    session=getActive();note.textContent='';rows=[];secrets=[];
-    root.hidden=!session;if(!session)return;
+  async function load(target=getActive()){
+    const current=++generation;
+    session=target;loaded=false;note.textContent='';rows=[];secrets=[];
+    root.hidden=!target;if(!target)return;
     try{
-      const result=await api(`/api/sessions/${encodeURIComponent(session.id)}/secrets`);
-      secrets=result.secrets;rows=result.assignments.map(a=>({...a}));
+      const result=await api(`/api/sessions/${encodeURIComponent(target.id)}/secrets`);
+      if(current!==generation)return;
+      secrets=result.secrets;rows=result.assignments.map(a=>({...a}));loaded=true;
       note.textContent='Environment variables are set when the harness starts. Changing them restarts an idle session, or a busy one after its turn. Tool-only changes apply to the next call.';
-    }catch(e){note.textContent='Cannot load secrets: '+e.message;}
+    }catch(e){if(current!==generation)return;note.textContent='Cannot load secrets: '+e.message;}
     render();
   }
-  async function save(){
-    if(!session)return;
+  async function save(target=session||getActive()){
+    if(!target)return;
     try{
+      if(!loaded||target.id!==session?.id)throw new Error('Reload session secrets before saving.');
+      const current=generation;
       const body={assignments:rows.map(({secretId,delivery,delegation,approval})=>({secretId,delivery,delegation,approval}))};
-      const result=await api(`/api/sessions/${encodeURIComponent(session.id)}/secrets`,{method:'PUT',body:JSON.stringify(body)});
-      rows=result.assignments.map(a=>({...a}));render();
+      const result=await api(`/api/sessions/${encodeURIComponent(target.id)}/secrets`,{method:'PUT',body:JSON.stringify(body)});
+      if(current===generation){rows=result.assignments.map(a=>({...a}));render();}
     }catch(e){note.textContent='Secrets not saved: '+e.message;throw e;}
   }
   function notice(kind,d){

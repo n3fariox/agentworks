@@ -1752,7 +1752,7 @@ $('dismiss-create').onclick=()=>$('create-dialog').close();
 $('menu').onclick=()=>document.body.classList.toggle('menu-open');$('session-home').onclick=()=>{if(history.state?.agentworks==='chat')history.back();else showBrowser();};$('session-search').onclick=()=>$('palette-search').click();$('scrim').onclick=()=>document.body.classList.remove('menu-open');
 const modelProviders=setupModelProviders({$,api,el,socketUrl,getHosts:()=>hosts,getDefault:()=>config?.defaultModelProvider,selectionChanged:()=>{resetCreateModels();providerNote();}});
 const sessionModelProvider=setupSessionModelProvider({$,api,getActive:()=>active,getStatus:()=>connected?status:'disconnected',getModel:()=>modelConfig?.currentValue,modelCatalog,toast});
-$('change-model-provider').onclick=sessionModelProvider.open;
+$('change-model-provider').onclick=()=>sessionModelProvider.open();
 $('provider').onchange=()=>{providerNote();resetCreateModels();modelProviders.loadCreate();updateRoleNote();};
 $('create-role').onchange=()=>updateRoleNote();
 $('directory').onchange=resetCreateModels;
@@ -2443,10 +2443,18 @@ setupContextMenu({onError:message=>toast(message),resolve(target){
     return {origin:row,focus:row.querySelector('.session-select')||row,label:`Actions for ${session.title}`,actions:[
       {label:'Fork session…',run:()=>openFork(session)},
       {label:'Rename session…',run:()=>openRename(session)},
-      {label:session.archived?'Unarchive session':'Archive session',run:()=>archiveSession(session)},
+      {label:'Session settings…',run:()=>timeoutControls.open(session)},
+      ...(session.provider==='goose'&&session.modelProvider?[{label:'Change model provider…',disabled:!['idle','error'].includes(sessionActionStatus(session))||!!session.archived||!!session.providerHistoryDeletion,run:()=>sessionModelProvider.open(session)}]:[]),
+      {label:'Change directory…',disabled:!canRestartSession(session),run:()=>changeDirectory(session)},
+      ...(supportsAdditional(session)?[{label:'Additional directories…',disabled:!canRestartSession(session),run:()=>additionalDirectories.open(session)}]:[]),
+      {label:'Restart harness',disabled:!canRestartSession(session),run:()=>sessionLifecycle(session,'restart')},
+      ...(['suspended','error'].includes(sessionActionStatus(session))?[{label:'Resume session',disabled:!!session.archived||!!session.providerHistoryDeletion,run:()=>sessionLifecycle(session,'resume')}]:[]),
+      {label:'Suspend harness',disabled:['suspended','closed'].includes(sessionActionStatus(session)),run:()=>sessionLifecycle(session,'suspend')},
+      {label:session.archived?'Unarchive session':'Archive session',disabled:!session.archived&&['running','waiting','cancelling','busy'].includes(sessionActionStatus(session)),run:()=>archiveSession(session)},
       ...(session.archived&&session.worktree?.owned&&!session.worktree.removed?[{label:'Remove worktree…',danger:true,run:()=>removeRetainedWorktree(session)}]:[]),
+      ...(session.providerCapabilities?.delete?[{label:'Delete everywhere…',danger:true,run:()=>deleteSession(session,true)}]:[]),
       {label:'Delete history…',danger:true,run:()=>deleteSession(session)},
-    ]};
+    ].filter(action=>session.id!==orchestratorId||!['Fork session…','Change model provider…','Change directory…','Additional directories…','Archive session','Unarchive session','Remove worktree…','Delete everywhere…','Delete history…'].includes(action.label))};
   }
   const heading=target.closest('.tree-heading[data-project-id]');
   if(heading){
@@ -2471,30 +2479,38 @@ setupContextMenu({onError:message=>toast(message),resolve(target){
     }},
   ]};
 }});
-$('suspend-session').onclick=async()=>{
-  const id=active?.id;if(!id)return;
-  try{const updated=await api(`/api/sessions/${id}/suspend`,{method:'POST',body:'{}'});if(active?.id===id){Object.assign(active,updated);status=updated.status;updateControls();}await refreshSessions();}catch(e){toast(e);}
-};
-
-$('restart-session').onclick=async()=>{
-  const id=active?.id;if(!id)return;
-  try{await api(`/api/sessions/${id}/restart`,{method:'POST',body:'{}'});$('lifecycle-menu').open=false;toast('Restarting harness…','success');}catch(e){toast(e);}
-};
+function sessionActionStatus(session){return active?.id===session.id?status:session.status;}
+function canRestartSession(session){return ['idle','suspended','error'].includes(sessionActionStatus(session))&&!session.archived&&!session.providerHistoryDeletion;}
+async function sessionLifecycle(session,action){
+  if(!session)return;
+  const id=session.id;
+  try{
+    const updated=await api(`/api/sessions/${id}/${action}`,{method:'POST',body:'{}'});
+    if(active?.id===id&&updated?.id===id){Object.assign(active,updated);status=updated.status;updateControls();}
+    if(active?.id===id)$('lifecycle-menu').open=false;
+    if(action==='restart')toast('Restarting harness…','success');
+    await refreshSessions();
+  }catch(e){toast(e);}
+}
+$('suspend-session').onclick=()=>sessionLifecycle(active,'suspend');
+$('restart-session').onclick=()=>sessionLifecycle(active,'restart');
 $('additional-directories').onclick=()=>{$('lifecycle-menu').open=false;additionalDirectories.open();};
 // Unknown until the harness first initializes; the server checks again when it starts.
-function supportsAdditional(){const caps=active?.providerCapabilities;return !caps||typeof caps!=='object'||!!caps.additionalDirectories;}
+function supportsAdditional(session=active){const caps=session?.providerCapabilities;return !caps||typeof caps!=='object'||!!caps.additionalDirectories;}
 // The conversation stays; the harness reopens it in the chosen folder.
-$('change-directory').onclick=async()=>{
-  const session=active;if(!session)return;
+async function changeDirectory(session=active){
+  if(!session)return;
   $('lifecycle-menu').open=false;
   const hostId=session.hostId||'local',host=hosts.find(h=>h.id===hostId);
   const path=await directoryPicker.pick({hostId,hostName:host?.name||'Local',start:session.cwd});
-  if(!path||active?.id!==session.id)return;
+  if(!path)return;
   try{
     const result=await api(`/api/sessions/${session.id}/directory`,{method:'POST',body:JSON.stringify({cwd:path})});
     toast(result.unchanged?'Already in that directory':result.restarted?'Moving the session and restarting its harness…':'Directory changed; it applies when the harness resumes','success');
   }catch(e){toast(e);}
 };
+
+$('change-directory').onclick=()=>changeDirectory();
 
 $('dismiss-lifecycle').onclick=()=>{$('lifecycle-menu').open=false;$('lifecycle-menu').querySelector('summary').focus();};
 $('lifecycle-menu').addEventListener('keydown',event=>{if(event.key==='Escape'){$('dismiss-lifecycle').click();event.stopPropagation();}});

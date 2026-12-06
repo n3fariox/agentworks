@@ -23,8 +23,8 @@ export function setupAdditionalDirectories({$,api,picker,getActive,host,toast}){
     toast(result.unchanged?'Additional directories unchanged':result.restarted?'Saved; restarting the harness with the new directories…':'Saved; the directories apply when the harness resumes','success');
     return result;
   }
-  function open(){
-    session=getActive();if(!session)return;
+  function open(target=getActive()){
+    session=target;if(!session)return;
     saved=[...(session.additionalDirectories||[])];
     list.replaceChildren();for(const path of saved)addRow(path);
     $('additional-directories-error').textContent='';refresh();dialog.showModal();

@@ -240,6 +240,8 @@ body[data-code-wrap=scroll] .tool-card pre,body[data-code-wrap=scroll] .approval
 .context-menu button{display:block;width:100%;border:0;border-radius:5px;background:transparent;text-align:left;padding:11px 13px;font-size:12px}
 .context-menu button:hover,.context-menu button:focus-visible{background:#292631;outline:2px solid var(--accent);outline-offset:-2px}
 .context-menu button.danger{color:#ed9b9b}
+.context-menu button:disabled{opacity:.45;cursor:not-allowed}
+.context-menu button:disabled:hover{background:transparent;outline:none}
 .session-item,.tree-heading[data-project-id]{-webkit-touch-callout:none;user-select:none}
 
 /* Settings use the available width, with persistent actions and one scroll area. */

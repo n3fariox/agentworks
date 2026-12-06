@@ -8,13 +8,13 @@ export function setupContextMenu({resolve,onError}){
     const context=resolve(target);if(!context)return false;
     close();origin=context.origin;focusTarget=context.focus||origin;menu.setAttribute('aria-label',context.label);
     for(const action of context.actions){
-      const button=document.createElement('button');button.type='button';button.role='menuitem';button.textContent=action.label;button.classList.toggle('danger',!!action.danger);
+      const button=document.createElement('button');button.type='button';button.role='menuitem';button.textContent=action.label;button.disabled=!!action.disabled;if(action.title)button.title=action.title;button.classList.toggle('danger',!!action.danger);
       button.onclick=async()=>{close(true);try{await action.run();}catch(error){onError(error.message);}};menu.append(button);
     }
     menu.hidden=false;
     menu.style.left=Math.max(8,Math.min(x,innerWidth-menu.offsetWidth-8))+'px';
     menu.style.top=Math.max(8,Math.min(y,innerHeight-menu.offsetHeight-8))+'px';
-    menu.querySelector('button')?.focus({preventScroll:true});return true;
+    menu.querySelector('button:not(:disabled)')?.focus({preventScroll:true});return true;
   }
   document.addEventListener('contextmenu',event=>{
     if(suppressed&&suppressed.until>Date.now()&&suppressed.target.contains(event.target)){event.preventDefault();return;}
@@ -31,11 +31,11 @@ export function setupContextMenu({resolve,onError}){
   document.addEventListener('click',event=>{
     if(suppressed&&suppressed.until>Date.now()&&suppressed.target.contains(event.target)){event.preventDefault();event.stopImmediatePropagation();suppressed=null;}
   },true);
-  document.addEventListener('scroll',()=>{cancelHold();close();},true);
+  document.addEventListener('scroll',event=>{cancelHold();if(!menu.contains(event.target))close();},true);
   window.addEventListener('resize',()=>{cancelHold();close();});
   document.addEventListener('keydown',event=>{
     if(!menu.hidden){
-      const buttons=[...menu.querySelectorAll('button')],index=buttons.indexOf(document.activeElement);
+      const buttons=[...menu.querySelectorAll('button:not(:disabled)')],index=buttons.indexOf(document.activeElement);
       if(event.key==='Escape'||event.key==='Tab'){close(event.key==='Escape');if(event.key==='Escape')event.preventDefault();}
       else if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){
         event.preventDefault();buttons[event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length]?.focus();

@@ -13,15 +13,35 @@ test.beforeAll(async()=>{
   await new Promise(ok=>server.listen(0,'127.0.0.1',ok));base=`http://127.0.0.1:${server.address().port}`;
 });
 test.afterAll(async()=>{await new Promise(ok=>server.close(ok));});
-async function fixture(page,{withProjects=false}={}){
+// Keep runtime failures visible rather than masking them with permissive mocks.
+const diagnostics=new WeakMap();
+test.beforeEach(async({page})=>{
+  const errors={page:[],console:[]};diagnostics.set(page,errors);
+  page.on('pageerror',error=>errors.page.push(error.message));
+  page.on('console',message=>{if(message.type()==='error')errors.console.push(message.text());});
+});
+test.afterEach(async({page},testInfo)=>{
+  const errors=diagnostics.get(page);
+  if(errors.page.length||errors.console.length)await testInfo.attach('browser-errors',{body:JSON.stringify(errors,null,2),contentType:'application/json'});
+  expect(errors.page,'Unexpected browser runtime errors').toEqual([]);
+});
+async function fixture(page,{withProjects=false,targetStatus='idle',targetProvider='demo',targetModelProvider, targetCaps={}}={}){
   const sessions=[{id:'one',title:'Current session',provider:'demo',cwd:'/repo',status:'idle',hostId:'local'},
-    {id:'two',title:'Other session',provider:'demo',cwd:'/repo',status:'idle',hostId:'local',model:'demo/quick'}];
+    {id:'two',title:'Other session',provider:targetProvider,cwd:'/repo',status:targetStatus,hostId:'local',model:'demo/quick',modelProvider:targetModelProvider,providerCapabilities:targetCaps}];
   const projects=withProjects?[{id:"alpha",name:"Alpha"},{id:"beta",name:"Beta"}]:[];
   if(withProjects){sessions[0].projectId="alpha";sessions[1].projectId="beta";}
+  const policy={totalSeconds:900,inactivityWarningSeconds:120,inactivityTimeoutSeconds:null,totalIncludesHumanWait:true,cancelGraceSeconds:10};
+  const profiles=[{id:'profile-a',name:'Provider A',kind:'openai-compatible',defaultModel:'model-a',hostIds:['local']},{id:'profile-b',name:'Provider B',kind:'openai-compatible',defaultModel:'model-b',hostIds:['local']}];
+  for(const session of sessions)Object.assign(session,{timeouts:null,effectiveTimeouts:policy});
+  const secretData={secrets:[{id:'fixture-secret',name:'Fixture secret',readable:true}],assignments:[]};
   const writes=[];
-  const snapshot=session=>({kind:'snapshot',session,events:[{seq:1,kind:'user',data:{text:'Original question'}},{seq:2,kind:'acp',data:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'A useful answer'}}},{seq:3,kind:'turn_end',data:{stopReason:'end_turn'}}],approvals:[],commands:[]});
+  const snapshot=session=>({kind:'snapshot',session,providerCapabilities:session.providerCapabilities||{},events:[{seq:1,kind:'user',data:{text:'Original question'}},{seq:2,kind:'acp',data:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'A useful answer'}}},{seq:3,kind:'turn_end',data:{stopReason:'end_turn'}}],approvals:[],commands:[]});
   await page.addInitScript(()=>localStorage.setItem('agentworks-session','one'));
-  await page.routeWebSocket('**/api/sessions/*/events',ws=>ws.send(JSON.stringify(snapshot(sessions[0]))));
+  await page.routeWebSocket('**/api/sessions/*/events',ws=>{
+    const id=new URL(ws.url()).pathname.split('/')[3],session=sessions.find(s=>s.id===id);
+    if(!session)throw new Error('Unexpected snapshot session '+id);
+    ws.send(JSON.stringify(snapshot(session)));
+  });
   await page.route('**/api/**',async route=>{
     const req=route.request(),path=new URL(req.url()).pathname,method=req.method();
     const json=data=>route.fulfill({json:data});
@@ -39,12 +59,30 @@ async function fixture(page,{withProjects=false}={}){
       }
       return json(project||{});
     }
+    const endpoint=path.match(/^\/api\/sessions\/([^/]+)\/(restart|suspend|resume|model-provider|timeouts|secrets)$/);
+    if(endpoint){
+      const [,id,action]=endpoint,session=sessions.find(s=>s.id===id);
+      if(!session)throw new Error('Unknown target '+id);
+      const body=req.postData()?req.postDataJSON():null;
+      if(method!=='GET')writes.push({path,method,body});
+      if(action==='secrets')return json(method==='GET'?secretData:{...secretData,assignments:body.assignments});
+      if(action==='timeouts'){
+        if(method!=='GET')Object.assign(session,{timeouts:body.policy,effectiveTimeouts:body.policy||policy});
+        return json({timeouts:session.timeouts,effective:session.effectiveTimeouts});
+      }
+      if(action==='model-provider')Object.assign(session,body);
+      session.status=action==='suspend'?'suspended':'idle';
+      return json(session);
+    }
+    if(path==='/api/timeouts')return json({default:policy});
+    if(path==='/api/model-providers')return json({profiles});
+    if(path==='/api/models')return json({options:[{id:'model-a',name:'Model A'},{id:'model-b',name:'Model B'}]});
     if(method==='PATCH'||method==='DELETE'){
       writes.push({path,method,body:req.postDataJSON()});const id=path.split('/').pop(),session=sessions.find(s=>s.id===id);
       if(method==='PATCH')Object.assign(session,req.postDataJSON());else sessions.splice(sessions.indexOf(session),1);
       return json(session||{});
     }
-    if(path==='/api/status')return json({roots:['/repo'],providers:[{id:'demo',name:'Demo agent',installed:true}],defaultModels:{}});
+    if(path==='/api/status')return json({roots:['/repo'],providers:[{id:'demo',name:'Demo agent',installed:true},{id:'goose',name:'Goose',installed:true}],defaultModels:{}});
     if(path==='/api/catalog')return json({projects,hosts:[{id:'local',name:'Local'}],locations:[]});
     if(path==='/api/sessions')return json(sessions);
     if(path==='/api/automations')return json([]);
@@ -181,4 +219,120 @@ test('project long press works in host view without toggling the group; edit use
   await page.locator('#delete-project').click();await expect(page.locator('#project-remove-title')).toHaveText('Delete Beta');expect(writes).toHaveLength(0);
   await page.locator('#dismiss-project-remove').click();await expect(page.locator('#project-dialog')).toBeVisible();
   await page.locator('#archive-project').click();await expect(page.locator('#project-remove-title')).toHaveText('Archive Beta');expect(writes).toHaveLength(0);
+});
+
+for(const [label,action,status] of [['Restart harness','restart','idle'],['Suspend harness','suspend','idle'],['Resume session','resume','suspended']]){
+  test(`${label} targets a non-active session without switching chats`,async({page})=>{
+    const writes=await fixture(page,{targetStatus:status});
+    await row(page).click({button:'right'});
+    const items=menu(page).getByRole('menuitem');
+    await expect(items.nth(0)).toHaveText(/Fork/);await expect(items.nth(1)).toHaveText('Rename session…');
+    await expect(items.last()).toHaveText('Delete history…');
+    await menu(page).getByRole('menuitem',{name:label,exact:true}).click();
+    await expect.poll(()=>writes.length).toBe(1);
+    expect(writes[0]).toMatchObject({path:`/api/sessions/two/${action}`,method:'POST'});
+    await expect(page.locator('#header-title')).toHaveText('Current session');
+  });
+}
+
+test('busy Restart is disabled and keyboard navigation skips disabled actions',async({page})=>{
+  const writes=await fixture(page,{targetStatus:'busy'});
+  await row(page).locator('.session-select').focus();await page.keyboard.press('Shift+F10');
+  const restart=menu(page).getByRole('menuitem',{name:'Restart harness',exact:true});
+  await expect(restart).toBeDisabled();
+  // Traverse all menu items and prove no disabled action can receive focus.
+  const count=await menu(page).getByRole('menuitem').count();
+  const visited=new Set();
+  for(let i=0;i<count;i++){
+    const focused=menu(page).locator(':focus');
+    await expect(focused).toBeEnabled();visited.add(await focused.textContent());
+    await page.keyboard.press('ArrowDown');
+  }
+  expect(visited.has('Restart harness')).toBe(false);expect(visited.has('Delete history…')).toBe(true);
+  await page.keyboard.press('End');await expect(menu(page).getByRole('menuitem',{name:'Delete history…'})).toBeFocused();
+  await page.keyboard.press('Home');await expect(menu(page).getByRole('menuitem').first()).toBeFocused();
+  expect(writes).toEqual([]);await expect(page.locator('#header-title')).toHaveText('Current session');
+});
+
+test('Session settings pins timeout and secret saves to the pressed session across active changes',async({page})=>{
+  const writes=await fixture(page);
+  await row(page).click({button:'right'});await menu(page).getByRole('menuitem',{name:'Session settings…',exact:true}).click();
+  await expect(page.locator('#session-settings-dialog')).toBeVisible();
+  await expect(page.locator('#session-settings-scope')).toContainText('Other session');
+  await expect(page.locator('#header-title')).toHaveText('Current session');
+  const controls=page.locator('[data-timeout-scope="session"]');
+  await controls.getByLabel('Override the global default for this session').check();
+  await controls.getByLabel('Total turn limit (seconds)').fill('3600');
+  await page.locator('#session-secret-controls').getByLabel('Secret to add').selectOption('fixture-secret');
+  await page.locator('#session-secret-controls').getByRole('button',{name:'Add',exact:true}).click();
+  // Simulate selection while the modal remains open (normal pointer input is inert).
+  await row(page).locator('.session-select').evaluate(node=>node.click());
+  await expect(page.locator('#header-title')).toHaveText('Other session');
+  await page.locator('[data-session-id="one"] .session-select').evaluate(node=>node.click());
+  await expect(page.locator('#header-title')).toHaveText('Current session');
+  await page.locator('#save-session-settings').click();
+  await expect(page.locator('#session-settings-dialog')).toBeHidden();
+  expect(writes).toHaveLength(2);
+  expect(writes[0]).toMatchObject({path:'/api/sessions/two/timeouts',method:'PUT',body:{policy:{totalSeconds:3600}}});
+  expect(writes[1]).toMatchObject({path:'/api/sessions/two/secrets',method:'PUT',body:{assignments:[{secretId:'fixture-secret',delivery:'tool',delegation:'restricted',approval:'none'}]}});
+  await expect(page.locator('#header-title')).toHaveText('Current session');
+});
+
+test('Change model provider opens the managed Goose target and rebinds without switching chats',async({page})=>{
+  const writes=await fixture(page,{targetProvider:'goose',targetModelProvider:'profile-a',targetCaps:{resume:true}});
+  await row(page).click({button:'right'});await menu(page).getByRole('menuitem',{name:'Change model provider…',exact:true}).click();
+  await expect(page.locator('#session-provider-dialog')).toBeVisible();
+  await expect(page.locator('#session-provider-profile')).toHaveValue('profile-a');
+  await expect(page.locator('#header-title')).toHaveText('Current session');
+  await page.locator('#session-provider-profile').selectOption('profile-b');
+  await expect(page.locator('#session-provider-model')).toHaveValue('model-b');
+  await page.locator('#apply-session-provider').click();
+  await expect(page.locator('#session-provider-dialog')).toBeHidden();
+  expect(writes).toEqual([{path:'/api/sessions/two/model-provider',method:'POST',body:{modelProvider:'profile-b',model:'model-b'}}]);
+  await expect(page.locator('#header-title')).toHaveText('Current session');
+});
+
+test('a tall session action menu scrolls without dismissing on a short screen',async({page})=>{
+  await page.setViewportSize({width:1280,height:380});await fixture(page,{targetProvider:'goose',targetModelProvider:'profile-a',targetCaps:{additionalDirectories:true,delete:{}}});
+  await row(page).evaluate(node=>node.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:100,clientY:150})));
+  await expect(menu(page)).toBeVisible();
+  await menu(page).evaluate(node=>{node.scrollTop=node.scrollHeight;});
+  await expect(menu(page)).toBeVisible();
+  await page.keyboard.press('End');await expect(menu(page).getByRole('menuitem',{name:'Delete history…',exact:true})).toBeFocused();
+  await expect(menu(page)).toBeVisible();
+  const bounds=await menu(page).boundingBox();expect(bounds.y+bounds.height).toBeLessThanOrEqual(380);
+});
+
+test('additional directories save against the pressed session without switching chats',async({page})=>{
+  await fixture(page,{targetCaps:{additionalDirectories:true}});
+  let saved;
+  await page.route('**/api/sessions/two/additional-directories',route=>{saved=route.request().postDataJSON();return route.fulfill({json:{restarted:true}});});
+  await row(page).click({button:'right'});await menu(page).getByRole('menuitem',{name:'Additional directories…',exact:true}).click();
+  await page.locator('#additional-directories-add').click();
+  await page.locator('#additional-directories-list input').fill('/repo/extra');
+  await page.locator('#additional-directories-save').click();
+  await expect(page.locator('#additional-directories-dialog')).toBeHidden();
+  expect(saved).toEqual({directories:['/repo/extra']});await expect(page.locator('#header-title')).toHaveText('Current session');
+});
+
+test('provider-history deletion is capability gated and confirms the pressed session',async({page})=>{
+  const writes=await fixture(page,{targetCaps:{delete:{}}});
+  await row(page).click({button:'right'});
+  page.once('dialog',dialog=>{expect(dialog.message()).toContain('Other session');expect(dialog.message()).toContain('provider');return dialog.dismiss();});
+  await menu(page).getByRole('menuitem',{name:'Delete everywhere…',exact:true}).click();expect(writes).toHaveLength(0);
+  await page.locator('[data-session-id="one"]').click({button:'right'});
+  await expect(menu(page).getByRole('menuitem',{name:'Delete everywhere…',exact:true})).toHaveCount(0);
+  await expect(page.locator('#header-title')).toHaveText('Current session');
+});
+
+test('change directory uses the pressed session and leaves the current chat open',async({page})=>{
+  await fixture(page);
+  await page.route('**/api/directories?*',route=>route.fulfill({json:{path:'/repo/new',root:'/repo',parent:'/repo',entries:[]}}));
+  let saved;
+  await page.route('**/api/sessions/two/directory',route=>{saved=route.request().postDataJSON();return route.fulfill({json:{restarted:true}});});
+  await row(page).click({button:'right'});await menu(page).getByRole('menuitem',{name:'Change directory…',exact:true}).click();
+  await expect(page.locator('#directory-picker-current')).toHaveText('/repo/new');
+  await page.locator('#directory-picker-select').click();
+  await expect.poll(()=>saved).toEqual({cwd:'/repo/new'});
+  await expect(page.locator('#header-title')).toHaveText('Current session');
 });
