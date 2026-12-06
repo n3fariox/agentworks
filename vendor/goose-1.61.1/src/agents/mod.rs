@@ -1,4 +1,5 @@
 mod active_run;
+pub mod agentworks_jobs;
 pub mod agentworks_subagents;
 pub mod context_report;
 pub mod execute_commands;

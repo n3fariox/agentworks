@@ -2117,6 +2117,7 @@ mod tests {
             .shell(ShellParams {
                 command: "path-probe".to_string(),
                 timeout_secs: None,
+                background: false,
             })
             .await;
         let stdout = shell.structured_content.unwrap()["stdout"]

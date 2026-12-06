@@ -17,15 +17,16 @@ use oi_kit_providers::typesafe::{TypeSafeProvider, TYPESAFE_DEFAULT_HOST};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::state_machine::{
-    recipe_unsupported_message, AgentworksCompactionReporter, CompactionMode, CompactionOperation,
-    ContextRelevanceOperation, DoctorOperation, ExpiredToolsOperation, FinalOutputOperation,
-    GooseEffect, GooseExtensions, GooseFinalOutputSchemaSource, GooseInferenceProvider,
-    GooseInferenceRequestPreparer, GooseSkillSource, GooseToolApproval, InferenceRunner,
-    McpPromptOperation, Operation, PlatformExtensionOperation, ProjectOperation, RecipeOperation,
-    RetryOperation, SkillOperation, SlashCommandOperation, StateMachine, StatusOperation, Step,
-    StopHookOperation, SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation,
-    ToolApprovalOperation, ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation,
-    UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    recipe_unsupported_message, AgentworksCompactionReporter, Background, BackgroundDelivery,
+    BackgroundHold, CompactionMode, CompactionOperation, ContextRelevanceOperation,
+    DoctorOperation, ExpiredToolsOperation, FinalOutputOperation, GooseEffect, GooseExtensions,
+    GooseFinalOutputSchemaSource, GooseInferenceProvider, GooseInferenceRequestPreparer,
+    GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
+    PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation, SkillOperation,
+    SlashCommandOperation, StateMachine, StatusOperation, Step, StopHookOperation,
+    SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation,
+    ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
+    UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
@@ -130,6 +131,15 @@ pub(crate) fn build_state_machine(
         context_relevance,
     } = config;
     let manages_own_context = provider.manages_own_context();
+    let max_subagents = Config::global()
+        .get_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")
+        .unwrap_or(NonZeroUsize::new(5).unwrap());
+    // Agentworks patch: background subagents and background-job results.
+    let background = Arc::new(Background::new(
+        subagent_runner.clone(),
+        max_subagents,
+        steer_queue.clone(),
+    ));
     let deferral = Arc::new(ToolDeferral::new(defer_tools, always_load_tools));
 
     let skills: Arc<dyn Operation<Session, GooseEffect> + '_> = Arc::new(
@@ -206,13 +216,10 @@ pub(crate) fn build_state_machine(
         )),
         Arc::new(UnhandledToolCallsOperation::new()),
         Arc::new(
-            SubagentOperation::new(Arc::new(subagent_runner)).with_max_concurrency(
-                Config::global()
-                    .get_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")
-                    .unwrap_or(NonZeroUsize::new(5).unwrap()),
-            ),
+            SubagentOperation::new(Arc::new(subagent_runner)).with_max_concurrency(max_subagents),
         ),
         Arc::new(SteerOperation::new(steer_queue)),
+        Arc::new(BackgroundDelivery(Arc::clone(&background))),
         Arc::new(ToolPairCompactionOperation::new(
             provider.clone(),
             model_config.clone(),
@@ -224,6 +231,7 @@ pub(crate) fn build_state_machine(
         Arc::new(RetryOperation::new(retry_timeout, on_failure_timeout)),
         Arc::new(EmptyResponseOperation),
         Arc::new(ThinkingRecoveryOperation),
+        Arc::new(BackgroundHold(background)),
         Arc::new(StopHookOperation::new(hook_manager, stop_hook_block_cap)),
         Arc::new(ExitOnErrorOperation),
         Arc::new(MaxTurnsOperation::new(max_turns)),

@@ -56,7 +56,23 @@ Same-host, same-profile automatic forks copy Goose's native session, retain its 
 
 Goose capabilities determine the remaining lifecycle and model controls. Provider-specific subscription quotas and native CLI history imports are not implemented for Goose.
 
-Foreground Goose subagents appear in separate `Sub:` tabs with their replies, tool activity, and running or final state. The parent waits for its children before continuing. Approvals retain Goose's existing forwarding through the parent; messages and Stop target the main agent. Browser reloads retain recorded child activity, and native session loads replay child transcripts from Goose's store. Older child histories without a recorded outcome show Idle. Background and nested delegation are not added by this integration.
+Foreground Goose subagents appear in separate `Sub:` tabs with their replies, tool activity, and running or final state. The parent waits for its children before continuing. Approvals retain Goose's existing forwarding through the parent; messages and Stop target the main agent. Browser reloads retain recorded child activity, and native session loads replay child transcripts from Goose's store. Older child histories without a recorded outcome show Idle. Nested delegation is not supported.
+
+### Background subagents
+
+`delegate` accepts `background: true`. The tool returns at once and the parent keeps working while the child runs in its own `Sub:` tab, exactly as a foreground child does. When the child finishes, its result is added to the parent's conversation as a message only the model sees, at the next point between model calls, and the parent continues from it. If the parent finishes its reply while children of that turn are still running, the turn stays open until the next child finishes (or a steering message or an ended background job arrives), so the result always reaches the model. The session therefore shows as running until every background child has reported. Approvals from a background child are forwarded through the parent, as for foreground children; while the parent itself is mid-request, a forwarded approval appears when that request returns.
+
+Background children belong to the turn that started them. **Stop** cancels them with the turn, and the model is told which ones did not finish. A running background child cannot be resumed with `delegate` until it has reported. `GOOSE_MAX_CONCURRENT_SUBAGENTS` (default 5) limits running background children separately from foreground ones; further delegations wait for a free slot.
+
+### Background jobs
+
+`shell` accepts `background: true` for servers, watchers and long builds or test runs. The command starts at once with stdout and stderr appended to one output file in a private temporary directory, and the tool returns the job ID and that file's path. `job_status` lists the session's jobs, or reports one job's state, exit code, runtime and last output lines, optionally waiting up to 600 seconds for it to exit. `job_kill` stops a job and its child processes. While jobs run, each model request carries a short note listing them.
+
+Jobs outlive the turn, and the turn does not wait for them. When a job exits, the model is told (command, exit code, runtime, output file and the last 20 output lines) at the next point between model calls. A job that exits while the session is idle is reported at the start of the next turn; it does not start a turn by itself. Stop does not end jobs.
+
+The bridge reports jobs through the [Background jobs](BACKGROUND-JOBS.md) AIR `asyncTasks` extension when the client advertises it, as Agentworks does, so they appear in the Background jobs panel with their output file and can be stopped individually there. A job's spawn is sent after its launching tool call's final update, so the tool card precedes the job. A job started by a subagent is reported on that child session and can be stopped through the root.
+
+Jobs end with the harness process. Each Unix job leads its own process group, which the supervisor's signal to the harness group does not reach, so a small `/bin/sh` watchdog in a separate process group holds a pipe from the harness and kills the job's group when that pipe closes, however the harness exits (including SIGKILL). When a job ends normally its watchdog is killed instead. On Windows, each job's Job Object ends its process tree when the harness exits. Job records and outputs are not kept across harness restarts.
 
 ## Verification
 
@@ -65,6 +81,7 @@ npm run build
 target/debug/agentworks --probe goose
 npm run test:goose
 npm run test:goose-subagents
+npm run test:goose-background
 ```
 
 The smoke test uses a temporary server provider store and remote conversation store, a project, a database, and a loopback OpenAI-compatible fixture. It exercises shared provider/key management, host assignment and revocation, keyless isolation, model discovery without inference, streamed replies, a built-in shell permission request and execution, process restart with native conversation loading, cancellation, role persistence, exact native forks and profile-bound remote execution through a fake SSH worker. It does not use a paid provider. Set `AGENTWORKS_GOOSE_TEST_PORT` to change its default port 4497, or `AGENTWORKS_TEST_BINARY` to select another built binary.
@@ -72,6 +89,8 @@ The smoke test uses a temporary server provider store and remote conversation st
 Provider settings and session selection have desktop/mobile browser checks: `npx playwright test tests/model-providers.spec.mjs`.
 
 The subagent browser suite uses the linked Goose harness and a loopback model fixture on port 4498. It checks concurrent children with colliding tool IDs, streamed replies, approvals, failure/cancellation, browser reload, process restart, native child replay, and clients without subagent support. It requires Playwright Chromium and accepts `AGENTWORKS_TEST_BINARY`.
+
+The background suite (port 4495, `AGENTWORKS_GOOSE_BACKGROUND_TEST_PORT`) uses the same kind of fixture. It checks that a background child runs while the parent replies, forwards its approval while the turn is held, and continues the turn with its result; that Stop cancels a background child; that a background job outlives its turn, is reported in the Background jobs panel and reaches the next turn after exiting while idle; stopping a job from the panel; and that stopping the service ends running jobs.
 ### Default provider/model combination
 
 **Settings → Harnesses → Goose** pairs a **Default model provider** with an optional **Default model** override. Model discovery and cached suggestions use that selected profile. Leave the model blank to use the profile's own default. Save applies the combination to new sessions only; changing the provider clears the model override so an ID is not accidentally reused with another provider.

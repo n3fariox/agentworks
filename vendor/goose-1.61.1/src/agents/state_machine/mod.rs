@@ -5,6 +5,7 @@
 //! `StateMachine::run`. Goose's concrete operations remain internal because their
 //! configuration is part of `Agent::reply`, not the state-machine protocol.
 
+mod agentworks_background;
 mod agentworks_compaction;
 mod effects;
 mod inference_preparation;
@@ -56,6 +57,10 @@ pub(crate) use tool_confirmation::{
     persist_tool_confirmation_decision,
 };
 
+pub(crate) use agentworks_background::{
+    is_running as background_subagent_running, BACKGROUND_META_KEY,
+};
+pub(super) use agentworks_background::{Background, BackgroundDelivery, BackgroundHold};
 pub(super) use agentworks_compaction::AgentworksCompactionReporter;
 pub(super) use inference_preparation::GooseInferenceRequestPreparer;
 pub(super) use oi_kit_agent::compaction::{CompactionMode, CompactionOperation};

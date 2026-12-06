@@ -1,5 +1,6 @@
 mod edit;
 pub mod image;
+mod jobs;
 pub mod shell;
 mod shell_output_streaming;
 mod shell_process;
@@ -158,6 +159,34 @@ impl DeveloperClient {
                 Some(false),
                 Some(true),
             )),
+            // Agentworks patch: background shell jobs.
+            Tool::new(
+                "job_status".to_string(),
+                "Report background jobs started with `shell` `background: true`: their \
+                 state, exit code, runtime and last output lines. Give `job_id` and \
+                 `wait_secs` to wait for a job to exit."
+                    .to_string(),
+                Self::schema::<jobs::JobStatusParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Job Status".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
+            Tool::new(
+                "job_kill".to_string(),
+                "Stop a running background job and its child processes.".to_string(),
+                Self::schema::<jobs::JobKillParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Kill Job".to_string()),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(false),
+            )),
             Tool::new(
                 "tree".to_string(),
                 "List a directory tree with line counts. Traversal respects .gitignore rules. \
@@ -205,6 +234,18 @@ impl PlatformExtension for DeveloperClient {
         let working_dir = ctx.working_dir.as_deref();
         match name {
             "shell" => match Self::parse_args::<ShellParams>(arguments) {
+                Ok(params) if params.background => {
+                    if params.command.trim().is_empty() {
+                        return Ok(ShellTool::error_result("Command cannot be empty.", None));
+                    }
+                    Ok(jobs::start(
+                        &params.command,
+                        working_dir,
+                        Some(&ctx.session_id),
+                        ctx.tool_call_request_id.as_deref(),
+                    )
+                    .await)
+                }
                 Ok(params) => Ok(self
                     .shell_tool
                     .shell_with_cwd_and_emitter(
@@ -216,6 +257,18 @@ impl PlatformExtension for DeveloperClient {
                     )
                     .await),
                 Err(error) => Ok(ShellTool::error_result(&format!("Error: {error}"), None)),
+            },
+            "job_status" => match Self::parse_args::<jobs::JobStatusParams>(arguments) {
+                Ok(params) => Ok(jobs::status(&ctx.session_id, params, cancel_token).await),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
+            "job_kill" => match Self::parse_args::<jobs::JobKillParams>(arguments) {
+                Ok(params) => Ok(jobs::kill(&ctx.session_id, params)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
             },
             "write" => match Self::parse_args::<FileWriteParams>(arguments) {
                 Ok(params) => Ok(self.edit_tools.file_write_with_cwd(params, working_dir)),
@@ -269,7 +322,18 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
 
-        assert_eq!(names, vec!["write", "edit", "shell", "tree", "read_image"]);
+        assert_eq!(
+            names,
+            vec![
+                "write",
+                "edit",
+                "shell",
+                "job_status",
+                "job_kill",
+                "tree",
+                "read_image"
+            ]
+        );
     }
 
     #[test]

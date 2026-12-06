@@ -25,7 +25,20 @@ Goose 1.61.1 stores foreground child sessions but exposes their activity to the 
 - `src/acp/server/agentworks_subagents.rs`, `server.rs`: expose registration and reuse native ACP message/tool conversion for the observer. Child usage and decision requests are excluded, avoiding duplicate usage or approvals.
 - `crates/agentworks-goose-acp/src/subagents.rs`: the host negotiates `clientCapabilities.subagents`, sends modern ACP child announcements before activity, and replays directly owned native child histories on load. An interrupted stored `running` state becomes Cancelled; histories without an outcome remain Idle. Existing Agentworks runtime routing and tabs are reused.
 
-`npm run test:goose-subagents` checks the real linked runtime with a loopback model fixture, including two children reusing tool IDs, approvals, live messages/tools, terminal states, native replay, restart, and clients without subagent support. Carry these hooks forward on upgrades; this patch adds neither background nor nested execution.
+`npm run test:goose-subagents` checks the real linked runtime with a loopback model fixture, including two children reusing tool IDs, approvals, live messages/tools, terminal states, native replay, restart, and clients without subagent support. Carry these hooks forward on upgrades; this patch adds no nested execution. Background execution is the next patch.
+
+### Background subagents and background jobs
+
+Upstream removed background subagents in aaif-goose/goose#12729 (they ran outside the state machine and were polled with `load`). Goose 1.61.1 has neither background delegation nor background shell commands. The patch adds both on top of the state machine, so delivery goes through ordinary operations:
+
+- `src/agents/state_machine/agentworks_background.rs` (new): `BackgroundDelivery` (after `SteerOperation`) starts background children requested in the current turn through the existing `ForegroundSubagentRunner`, with the turn's cancellation token, forwards their decision requests, and appends finished child outcomes and ended jobs as one agent-only user message (operation note `agentworks_background.delivered`) whenever the conversation is between model calls (the turn's prompt, tool results, or a final reply). It also lists running jobs in the MOIM. `BackgroundHold` (before `StopHookOperation`, so turn-end operations see the result first) waits, when the model would end the turn while children of that turn run, for the next outcome, a queued steering message or an ended job. `finalize_cancellation` reports unfinished children as cancelled. A process-wide set of running background children lets `delegate` refuse to resume one.
+- `src/agents/state_machine/mod.rs`, `src/agents/state_machine_builder.rs`: register the module and the two operations; `GOOSE_MAX_CONCURRENT_SUBAGENTS` is read once and applied to both foreground and background children.
+- `src/agents/platform_extensions/summon.rs`: `delegate` accepts `background`, also with `resume`. Background results carry `agentworks_background_subagent: true` instead of `foreground_subagent: true`, so `SubagentOperation` ignores them.
+- `src/agents/agentworks_jobs.rs` (new): the process-wide job registry (state, exit code, output file, launching tool call, delivered flag), an optional observer for the embedding bridge, `stop`, and `kill_all_now`.
+- `src/agents/platform_extensions/developer/jobs.rs` (new), `mod.rs`, `shell.rs`: `shell` `background: true` starts the command through the existing `build_shell_command` and `ShellProcess` (own process group or Job Object) with output to a file, plus the `job_status` and `job_kill` tools. On Unix a `/bin/sh` watchdog in its own process group kills the job's group when the harness exits without cleanup. `ShellParams` gains `background` (test literals in `src/hooks/mod.rs` and `tests/developer_shell_cleanup.rs` updated).
+- `crates/agentworks-goose-acp/src/jobs.rs`: the bridge advertises AIR `asyncTasks` back when the client asks, reports jobs as `async_task_spawned` / `async_task_state_update` after the launching tool call's final update, and handles `_session/async_task/stop` for jobs of the root session or its subagents.
+
+`npm run test:goose-background` exercises both features end to end with a loopback model fixture.
 
 ### ACP compaction updates
 

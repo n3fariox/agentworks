@@ -186,6 +186,13 @@ pub struct ShellParams {
     /// If omitted, defaults to DEFAULT_EXTENSION_TIMEOUT.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Run the command as a background job and return at once with its job ID and
+    /// output file. Use for servers, watchers and long builds or test runs you do not
+    /// need to wait for. `timeout_secs` does not apply. Check or wait for it with
+    /// `job_status` and stop it with `job_kill`; you are told when it exits.
+    #[serde(default)]
+    #[schemars(default)]
+    pub background: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -544,7 +551,7 @@ async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
 ///
 /// On Unix the default shell (`bash`, falling back to `sh`) is likewise invoked
 /// as `<shell> -c <line>`.
-async fn build_shell_command(
+pub(super) async fn build_shell_command(
     command_line: &str,
     working_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
@@ -844,6 +851,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo hello".to_string(),
                 timeout_secs: None,
+                background: false,
             })
             .await;
 
@@ -875,6 +883,7 @@ mod tests {
                 ShellParams {
                     command: "printf 'out-1\\nout-2\\n'; printf 'err-1\\nerr-2\\n' >&2".to_string(),
                     timeout_secs: None,
+                    background: false,
                 },
                 None,
                 None,
@@ -898,6 +907,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo fail && exit 7".to_string(),
                 timeout_secs: None,
+                background: false,
             })
             .await;
 
@@ -915,6 +925,7 @@ mod tests {
                 ShellParams {
                     command: "pwd".to_string(),
                     timeout_secs: None,
+                    background: false,
                 },
                 Some(dir.path()),
                 None,
@@ -993,6 +1004,7 @@ mod tests {
                 ShellParams {
                     command: "sleep 30".to_string(),
                     timeout_secs: None,
+                    background: false,
                 },
                 None,
                 None,
@@ -1199,6 +1211,7 @@ mod tests {
                 .shell(ShellParams {
                     command: command.to_string(),
                     timeout_secs: None,
+                    background: false,
                 })
                 .await;
             assert_eq!(
@@ -1242,6 +1255,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo before && sleep 300 & echo bgpid:$! && echo after".to_string(),
                 timeout_secs: None,
+                background: false,
             })
             .await;
 
@@ -1297,6 +1311,7 @@ mod tests {
             .shell(ShellParams {
                 command: "sleep 30".to_string(),
                 timeout_secs: Some(1),
+                background: false,
             })
             .await;
 

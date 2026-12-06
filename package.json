@@ -12,6 +12,7 @@
     "verify": "node scripts/verify.mjs",
     "test:goose": "node scripts/goose-smoke.mjs",
     "test:goose-subagents": "playwright test tests/goose-subagents.spec.mjs",
+    "test:goose-background": "playwright test tests/goose-background.spec.mjs",
     "test:opencode": "node scripts/opencode-smoke.mjs",
     "test:signin": "node scripts/signin-smoke.mjs",
     "test:capabilities": "node scripts/capabilities-smoke.mjs",

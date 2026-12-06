@@ -1,6 +1,8 @@
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::platform_extensions::PlatformExtension;
-use crate::agents::state_machine::DELEGATED_META_KEY;
+use crate::agents::state_machine::{
+    background_subagent_running, BACKGROUND_META_KEY, DELEGATED_META_KEY,
+};
 use crate::agents::tool_execution::ToolCallContext;
 use crate::config::paths::Paths;
 use crate::config::{resolve_extensions_for_new_session, Config, GooseMode};
@@ -56,6 +58,9 @@ pub struct DelegateParams {
     pub context: Option<String>,
     pub working_dir: Option<String>,
     pub resume: Option<String>,
+    /// Agentworks patch: run without waiting; the result is delivered when it finishes.
+    #[serde(default)]
+    pub background: bool,
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
@@ -332,6 +337,36 @@ fn delegated_result(text: String, subagent_id: &str) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)]).with_meta(Some(meta))
 }
 
+/// Agentworks patch: a background delegation is not waited for by `SubagentOperation`;
+/// the background operation starts it and delivers its outcome.
+fn background_result(subagent_id: &str, resumed: bool) -> CallToolResult {
+    let verb = if resumed { "Resumed" } else { "Started" };
+    let mut meta = MetaObject::new();
+    meta.0.insert(
+        "subagent_session_id".to_string(),
+        serde_json::Value::String(subagent_id.to_string()),
+    );
+    meta.0.insert(
+        BACKGROUND_META_KEY.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    CallToolResult::success(vec![ContentBlock::text(format!(
+        "{verb} subagent {subagent_id} in the background. Its result is delivered to you \
+         automatically when it finishes, so continue with other work and do not poll for it."
+    ))])
+    .with_meta(Some(meta))
+}
+
+fn delegation_result(subagent_id: &str, resumed: bool, background: bool) -> CallToolResult {
+    match (background, resumed) {
+        (true, _) => background_result(subagent_id, resumed),
+        (false, true) => delegated_result(format!("Resumed subagent {subagent_id}"), subagent_id),
+        (false, false) => {
+            delegated_result(format!("Delegated to subagent {subagent_id}"), subagent_id)
+        }
+    }
+}
+
 fn build_instructions_with_context(context: &str, instructions: &str) -> String {
     let mut result = format!("# Reference Context\n\n{}", context);
     if !instructions.is_empty() {
@@ -522,7 +557,11 @@ impl SummonClient {
                 },
                 "resume": {
                     "type": "string",
-                    "description": "Subagent ID of an earlier delegate to continue. Only `instructions` can be combined with it."
+                    "description": "Subagent ID of an earlier delegate to continue. Only `instructions` and `background` can be combined with it."
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Run the delegate in the background (default: false). You keep working instead of waiting, and its result arrives as a message when it finishes."
                 }
             }
         });
@@ -538,7 +577,8 @@ impl SummonClient {
              Effective Delegation:\n\
              - Delegates know only instructions + source content\n\
              - Delegates cannot coordinate. Same-file work = conflicts.\n\
-             - You get a delegate's result back once it finishes.\n\n\
+             - You get a delegate's result back once it finishes. Foreground delegates block until then; \
+             with `background: true` you keep working and the result arrives as a message.\n\n\
              Research (read-only): delegates explore and report back.\n\
              Work (writes): partition files strictly - no two delegates touch the same file."
                 .to_string(),
@@ -879,7 +919,8 @@ impl SummonClient {
         if let Some(subagent_id) = &params.resume {
             return self
                 .resume_subagent(subagent_id, params.instructions, &session.id)
-                .await;
+                .await
+                .map(|()| delegation_result(subagent_id, true, params.background));
         }
         self.create_subagent(params, &session).await
     }
@@ -889,7 +930,12 @@ impl SummonClient {
         subagent_id: &str,
         instructions: Option<String>,
         parent_id: &str,
-    ) -> Result<CallToolResult, String> {
+    ) -> Result<(), String> {
+        if background_subagent_running(subagent_id) {
+            return Err(format!(
+                "Subagent {subagent_id} is still running in the background; its result is delivered when it finishes"
+            ));
+        }
         let session_manager = &self.context.session_manager;
         let subagent = session_manager
             .get_session(subagent_id, true)
@@ -919,10 +965,7 @@ impl SummonClient {
             .await
             .map_err(|e| format!("Failed to save the resume instructions: {e}"))?;
 
-        Ok(delegated_result(
-            format!("Resumed subagent {subagent_id}"),
-            subagent_id,
-        ))
+        Ok(())
     }
 
     async fn create_subagent(
@@ -930,6 +973,7 @@ impl SummonClient {
         params: DelegateParams,
         parent: &Session,
     ) -> Result<CallToolResult, String> {
+        let params_background = params.background;
         let mut recipe = self
             .build_delegate_recipe(&params, &parent.id, &parent.working_dir)
             .await?;
@@ -1008,10 +1052,7 @@ impl SummonClient {
             .await
             .map_err(|e| format!("Failed to save delegate task: {e}"))?;
 
-        Ok(delegated_result(
-            format!("Delegated to subagent {}", child.id),
-            &child.id,
-        ))
+        Ok(delegation_result(&child.id, false, params_background))
     }
 
     fn validate_resume_params(&self, params: &DelegateParams) -> Result<(), String> {

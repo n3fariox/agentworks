@@ -22,6 +22,7 @@ use std::{
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+mod jobs;
 mod subagents;
 mod usage;
 
@@ -163,6 +164,7 @@ struct Bridge {
     sessions: SessionManager,
     lifecycle: tokio::sync::Mutex<()>,
     subagents: Arc<subagents::Subagents>,
+    jobs: Arc<jobs::Jobs>,
 }
 impl Bridge {
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -184,10 +186,15 @@ impl Bridge {
             if tool_labels(std::env::var_os(TOOL_LABELS_ENV).as_deref()) {
                 label_tool_calls(&mut p);
             }
+            let request = p.clone();
             let mut result = self.rpc(method, p).await?;
+            self.jobs.negotiate(&request, &mut result);
             result["agentCapabilities"]["sessionCapabilities"]["systemPrompt"] = json!({});
             result["agentCapabilities"]["sessionCapabilities"]["fork"] = json!({});
             return Ok(result);
+        }
+        if method == "_session/async_task/stop" {
+            return self.jobs.stop(&self.sessions, &p).await;
         }
         if !matches!(method, "session/new" | "session/load" | "session/fork") {
             return self.rpc(method, p).await;
@@ -333,6 +340,12 @@ pub async fn run() -> Result<()> {
             })
         }), std::env::var("AGENTWORKS_CODEX_API_URL").ok()).map_err(failure)?;
     }
+    let jobs = Arc::new(jobs::Jobs::new(outer.clone()));
+    let observed_jobs = jobs.clone();
+    goose::agents::agentworks_jobs::set_observer(Arc::new(move |event| {
+        observed_jobs.observe(event);
+    }))
+    .map_err(failure)?;
     let connection = server.create_connection().await.map_err(failure)?;
     let observed_subagents = subagents.clone();
     connection
@@ -350,6 +363,7 @@ pub async fn run() -> Result<()> {
     let (read, write) = tokio::io::split(client_io);
     let requests = outer.clone();
     let notifications = outer.clone();
+    let forwarded_jobs = jobs.clone();
     let result = Client
         .builder()
         .on_receive_request(
@@ -379,10 +393,16 @@ pub async fn run() -> Result<()> {
                         .unwrap()
                         .attach(&mut notification.params["update"]);
                 }
+                let params =
+                    (notification.method == "session/update").then(|| notification.params.clone());
                 notifications
                     .get()
                     .ok_or_else(|| failure("ACP client is not connected"))?
-                    .send_notification(notification)
+                    .send_notification(notification)?;
+                if let Some(params) = params {
+                    forwarded_jobs.forwarded(&params);
+                }
+                Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
         )
@@ -394,6 +414,7 @@ pub async fn run() -> Result<()> {
                     sessions: SessionManager::new(Paths::data_dir()),
                     lifecycle: tokio::sync::Mutex::new(()),
                     subagents,
+                    jobs,
                 });
                 let requests = bridge.clone();
                 let notifications = bridge.clone();
@@ -433,6 +454,7 @@ pub async fn run() -> Result<()> {
         .await;
     serving.abort();
     let _ = serving.await;
+    goose::agents::agentworks_jobs::kill_all_now();
     result
 }
 

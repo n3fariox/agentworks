@@ -1,8 +1,9 @@
 # Background jobs
 
 Agentworks negotiates the optional, versioned AIR `asyncTasks` ACP extension with
-compatible adapters. The [Rust Codex adapter](RUST-CODEX-ACP.md) and the Rust Claude
-adapter (`claude-rust`, see [RUST-CLAUDE-ACP.md](RUST-CLAUDE-ACP.md)) implement it.
+compatible adapters. The [Rust Codex adapter](RUST-CODEX-ACP.md), the Rust Claude
+adapter (`claude-rust`, see [RUST-CLAUDE-ACP.md](RUST-CLAUDE-ACP.md)) and the
+[embedded Goose harness](RUST-GOOSE-ACP.md#background-jobs) implement it.
 Ordinary tool activity remains available for other harnesses.
 
 **Background jobs** appears above the composer when the session has reported jobs.
