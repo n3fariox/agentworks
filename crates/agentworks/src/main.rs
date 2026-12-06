@@ -778,6 +778,11 @@ fn session(app: &App, id: &str) -> Result<Arc<Session>, (StatusCode, String)> {
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Session not found"))
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before the PATH change below: a session MCP server gets the session's environment as is.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "mcp-launch") {
+        return agentworks_worker::mcp_launch(&args[2..]);
+    }
     add_mise_shims_to_path();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -919,6 +924,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             .settings
             .goose_tool_labels
             .unwrap_or(false),
+    );
+    mcp::set_session_servers(
+        app.catalog
+            .lock()
+            .unwrap()
+            .data
+            .settings
+            .session_mcp_servers
+            .clone()
+            .filter(|servers| {
+                mcp::validate_session_servers(servers)
+                    .inspect_err(|e| tracing::warn!("Ignoring saved session MCP servers: {e}"))
+                    .is_ok()
+            })
+            .unwrap_or_default(),
     );
     let mut session_sources = Vec::new();
     for (metadata, mut data) in restored {
@@ -2179,7 +2199,7 @@ async fn get_settings(State(app): State<App>) -> Json<Value> {
     let roots = effective_roots(&app);
     let settings = app.catalog.lock().unwrap().data.settings.clone();
     Json(
-        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"gooseToolLabels":settings.goose_tool_labels.unwrap_or(false),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default()}),
+        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"gooseToolLabels":settings.goose_tool_labels.unwrap_or(false),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default(),"sessionMcpServers":settings.session_mcp_servers.unwrap_or_default()}),
     )
 }
 
@@ -2364,6 +2384,10 @@ async fn save_settings(State(app): State<App>, Json(mut settings): Json<Settings
         // Set from Settings → Secrets, which saves on its own.
         settings.secrets_lock_minutes = current.secrets_lock_minutes;
         settings.mcp_servers = current.mcp_servers.clone();
+        settings.session_mcp_servers = settings
+            .session_mcp_servers
+            .take()
+            .or_else(|| current.session_mcp_servers.clone());
         settings.git = settings.git.take().or(current.git.clone());
         settings.hidden_providers = settings
             .hidden_providers
@@ -2445,13 +2469,18 @@ fn persist_settings(
         git.validate()
             .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     }
+    if let Some(servers) = &next.session_mcp_servers {
+        mcp::validate_session_servers(servers).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    }
     let policy = next.timeouts.clone().unwrap_or_default();
     let goose_tool_labels = next.goose_tool_labels.unwrap_or(false);
+    let session_servers = next.session_mcp_servers.clone().unwrap_or_default();
     catalog
         .settings(next)
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not save settings"))?;
     timeouts::set_default(policy);
     session_runtime::set_goose_tool_labels(goose_tool_labels);
+    mcp::set_session_servers(session_servers);
     Ok(())
 }
 #[derive(Deserialize)]

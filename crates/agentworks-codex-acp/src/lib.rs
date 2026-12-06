@@ -1042,7 +1042,9 @@ fn session_config(p: &Value) -> Result<Value> {
     for server in p["mcpServers"].as_array().into_iter().flatten() {
         let value = match server["type"].as_str() {
             None | Some("stdio") => {
-                json!({"command":field(server,"command")?,"args":server["args"].as_array().cloned().unwrap_or_default(),"env":name_values(&server["env"]),"tool_timeout_sec":MCP_TOOL_TIMEOUT_SECONDS})
+                // Codex starts stdio servers with only a few variables; ACP harnesses
+                // pass on their whole environment, so forward every inherited name.
+                json!({"command":field(server,"command")?,"args":server["args"].as_array().cloned().unwrap_or_default(),"env":name_values(&server["env"]),"env_vars":inherited_names(),"tool_timeout_sec":MCP_TOOL_TIMEOUT_SECONDS})
             }
             Some("http") => {
                 json!({"url":field(server,"url")?,"http_headers":name_values(&server["headers"]),"tool_timeout_sec":MCP_TOOL_TIMEOUT_SECONDS})
@@ -1055,6 +1057,13 @@ fn session_config(p: &Value) -> Result<Value> {
         config.insert("mcp_servers".into(), json!(servers));
     }
     Ok(json!(config))
+}
+fn inherited_names() -> Vec<String> {
+    let mut names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .collect();
+    names.sort();
+    names
 }
 fn name_values(values: &Value) -> Map<String, Value> {
     values
@@ -1306,5 +1315,10 @@ mod session_config_tests {
             );
         }
         assert_eq!(config["mcp_servers"]["agentworks"]["env"]["K"], "v");
+        let inherited = config["mcp_servers"]["agentworks"]["env_vars"]
+            .as_array()
+            .unwrap();
+        assert!(inherited.contains(&json!("PATH")));
+        assert!(config["mcp_servers"]["remote"].get("env_vars").is_none());
     }
 }

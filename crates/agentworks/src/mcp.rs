@@ -14,7 +14,100 @@ use tokio::{
     net::TcpListener,
 };
 
+/// A stdio MCP server that every local session's harness launches itself, one
+/// process per session, in the session's working directory and environment.
+/// Unlike the gateway's upstream servers, calls are not proxied or approved by
+/// Agentworks, and sessions on remote hosts do not get it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionServer {
+    pub name: String,
+    pub command: std::path::PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+static SESSION_SERVERS: std::sync::RwLock<Vec<SessionServer>> = std::sync::RwLock::new(Vec::new());
+
+/// Publishes the saved list; harnesses pick it up when they next start.
+pub fn set_session_servers(servers: Vec<SessionServer>) {
+    *SESSION_SERVERS.write().unwrap() = servers;
+}
+
+pub fn validate_session_servers(servers: &[SessionServer]) -> Result<(), String> {
+    if servers.len() > 16 {
+        return Err("Configure at most 16 session MCP servers".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    for server in servers {
+        let name = &server.name;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!(
+                "Invalid session MCP server name {name:?}: use 1-64 letters, digits, '-' or '_'"
+            ));
+        }
+        if name == "agentworks" || !names.insert(name.as_str()) {
+            return Err(format!(
+                "Session MCP server name {name:?} is reserved or repeated"
+            ));
+        }
+        if !server.command.is_absolute() {
+            return Err(format!(
+                "Session MCP server {name:?} needs an absolute command path"
+            ));
+        }
+        if server.args.len() > 64 || server.args.iter().any(|a| a.len() > 4096) {
+            return Err(format!(
+                "Session MCP server {name:?} has too many or too long arguments"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Harnesses do not agree on where they start stdio servers (Antigravity uses its
+/// own working directory), so each one starts through `agentworks mcp-launch`,
+/// which enters the session directory and then replaces itself with the server.
+fn session_servers(
+    host_id: &str,
+    cwd: &std::path::Path,
+    launcher: &std::path::Path,
+) -> Vec<McpServer> {
+    if host_id != "local" {
+        return Vec::new();
+    }
+    let cwd = cwd.to_string_lossy().into_owned();
+    SESSION_SERVERS
+        .read()
+        .unwrap()
+        .iter()
+        .map(|server| {
+            let args = ["mcp-launch".to_owned(), cwd.clone()]
+                .into_iter()
+                .chain([server.command.to_string_lossy().into_owned()])
+                .chain(server.args.iter().cloned())
+                .collect();
+            McpServer::Stdio(McpServerStdio::new(server.name.clone(), launcher).args(args))
+        })
+        .collect()
+}
+
 pub fn configuration(s: &Session) -> Vec<McpServer> {
+    let mut servers = bridge(s);
+    servers.extend(session_servers(
+        &s.host_id,
+        &s.cwd(),
+        &std::env::current_exe().expect("executable path"),
+    ));
+    servers
+}
+
+fn bridge(s: &Session) -> Vec<McpServer> {
     let (command, endpoint) = if s.host_id == "local" {
         (
             std::env::current_exe().expect("executable path"),
@@ -657,6 +750,35 @@ pub async fn serve_bridge(app: App, listener: TcpListener) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_servers_launch_in_the_session_directory_on_the_local_host_only() {
+        let server = |name: &str, command: &str| SessionServer {
+            name: name.into(),
+            command: command.into(),
+            args: vec!["--flag".into()],
+        };
+        assert!(validate_session_servers(&[server("bazel", "/bin/bazel-mcp")]).is_ok());
+        for invalid in [
+            vec![server("agentworks", "/bin/x")],
+            vec![server("bazel", "bazel-mcp")],
+            vec![server("has space", "/bin/x")],
+            vec![server("bazel", "/bin/a"), server("bazel", "/bin/b")],
+        ] {
+            assert!(validate_session_servers(&invalid).is_err());
+        }
+        // The only test that sets the list; the others leave it empty.
+        set_session_servers(vec![server("bazel", "/bin/bazel-mcp")]);
+        let launcher = std::path::Path::new("/opt/agentworks");
+        let cwd = std::path::Path::new("/work/tree");
+        assert!(session_servers("rock", cwd, launcher).is_empty());
+        let local = serde_json::to_value(session_servers("local", cwd, launcher)).unwrap();
+        set_session_servers(Vec::new());
+        assert_eq!(
+            local,
+            json!([{"name":"bazel","command":"/opt/agentworks","args":["mcp-launch","/work/tree","/bin/bazel-mcp","--flag"],"env":[]}])
+        );
+    }
 
     #[test]
     fn ticket_tools_require_project_opt_in_and_keep_existing_grants() {

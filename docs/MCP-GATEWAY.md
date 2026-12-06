@@ -136,5 +136,31 @@ For command servers, replace `type`, `url`, and `headersFromEnv` with:
 The gateway currently supports up to eight configured servers, 256 tools per
 server, 32 outstanding/recent calls per session, and 1 MiB tool results.
 
+## Session-launched servers (local host)
+
+Some stdio servers must run as the session itself: in its working directory,
+with its full environment. They also may run longer than the gateway allows. Listed
+under `sessionMcpServers` in the settings, they skip the gateway. Each local
+session's harness launches its own process next to the Agentworks bridge, with no
+Agentworks approval step. The harness's own tool permissions apply. Sessions on
+remote hosts never get them. A change applies when a harness next starts.
+
+There is no form for them yet. `PUT /api/settings` replaces the other settings
+too, so read them first and send them back with the list:
+
+```sh
+curl -s http://<service>/api/settings \
+  | jq '.sessionMcpServers = [{"name":"bazel","command":"/home/me/.cargo/bin/bazel-mcp","args":[]}]' \
+  | curl -X PUT http://<service>/api/settings -H 'content-type: application/json' -d @-
+```
+
+Omitting `sessionMcpServers` keeps the saved list, and `[]` clears it. Names use
+letters, digits, `-` and `_`, and `agentworks` is reserved. Commands are absolute
+paths. Every server starts through `agentworks mcp-launch <session dir> <command>
+[args...]`, which enters the session directory and then becomes the server.
+Antigravity otherwise starts servers in its own directory. Codex passes only a few
+variables to its MCP servers, so `codex-acp` forwards every inherited name through
+`env_vars`. The demo harness records servers but never starts them.
+
 Verification: after building, run `npm run test:mcp-upstreams`. To use a Bazel
 binary, set `AGENTWORKS_BINARY=.bazel/bin/crates/agentworks/agentworks`.

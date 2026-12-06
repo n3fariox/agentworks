@@ -63,6 +63,10 @@ pub use agentworks_runtime::remote::{DEFAULT_REMOTE_COMMAND, Host};
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<crate::mcp_upstreams::Server>,
+    /// Stdio servers each local session's harness launches itself, beside the
+    /// Agentworks bridge. Absent in a settings request keeps the saved list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mcp_servers: Option<Vec<crate::mcp::SessionServer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<agentworks_workspace::config::Settings>,
     pub roots: Option<Vec<PathBuf>>,
@@ -1379,6 +1383,7 @@ mod tests {
         catalog
             .settings(Settings {
                 mcp_servers: Vec::new(),
+                session_mcp_servers: None,
                 roots: Some(vec![PathBuf::from("/projects")]),
                 default_models: HashMap::from([("codex".into(), "example-model".into())]),
                 default_model_provider: Some("saved-profile".into()),

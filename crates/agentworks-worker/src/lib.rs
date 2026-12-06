@@ -66,6 +66,7 @@ pub async fn dispatch(args: &[String]) -> Option<Result<(), Box<dyn Error>>> {
             Ok(())
         }
         "mcp" => mcp_proxy::stdio().await.map_err(|e| e.to_string().into()),
+        "mcp-launch" => mcp_launch(&args[2..]),
         "agent" => {
             // Worker cleanup completes inside run(). Tokio stdin uses an uncancellable
             // blocking reader, so runtime shutdown can hang while a dead peer still
@@ -83,6 +84,30 @@ pub async fn dispatch(args: &[String]) -> Option<Result<(), Box<dyn Error>>> {
         "--probe" => probe(args.get(2).map(String::as_str).unwrap_or("demo")).await,
         _ => return None,
     })
+}
+
+/// `mcp-launch <dir> <command> [args...]`: runs a session MCP server in `dir` with
+/// this process's environment and stdio. Harnesses pass no working directory for
+/// stdio servers, and some start them in their own.
+pub fn mcp_launch(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let [dir, command, rest @ ..] = args else {
+        return Err("Usage: mcp-launch <directory> <command> [arguments...]".into());
+    };
+    let mut child = std::process::Command::new(command);
+    child.args(rest).current_dir(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let error = child.exec();
+        Err(format!("Could not start {command} in {dir}: {error}").into())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = child
+            .status()
+            .map_err(|error| format!("Could not start {command} in {dir}: {error}"))?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
 }
 
 #[cfg(feature = "goose")]
