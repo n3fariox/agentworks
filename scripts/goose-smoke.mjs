@@ -37,9 +37,14 @@ const fixture=createServer(async(req,res)=>{
   const text=JSON.stringify(lastUser?.content);
   if(text.includes('slow-fixture')&&!text.includes('hello after cancellation')){slowStarted=true;return;}
   let delta,finish='stop';
-  if(text.includes('tool-fixture')&&!text.includes('hello after cancellation')&&body.messages.at(-1).role!=='tool'){
+  const system=JSON.stringify(body.messages.filter(m=>m.role==='system'));
+  if(system.includes('Summarize this tool call'))delta={role:'assistant',content:'writing fixture result file'};
+  else if(system.includes('Summarize this sequence of tool calls'))delta={role:'assistant',content:'UNEXPECTED_CHAIN_SUMMARY'};
+  else if(text.includes('tool-fixture')&&!text.includes('hello after cancellation')&&body.messages.at(-1).role!=='tool'){
    const shell=body.tools.find(t=>t.function.name==='shell');assert(shell,'built-in shell must be available');
    delta={role:'assistant',tool_calls:[{index:0,id:'fixture-shell',type:'function',function:{name:shell.function.name,arguments:JSON.stringify({command:'printf embedded-goose > goose-result.txt'})}}]};
+   // Two calls form a chain, which upstream Goose would also summarize.
+   if(text.includes('labelled'))delta.tool_calls.push({index:1,id:'fixture-shell-2',type:'function',function:{name:shell.function.name,arguments:JSON.stringify({command:'printf again > goose-result.txt'})}});
    finish='tool_calls';
   }else delta={role:'assistant',content:'GOOSE_FIXTURE_OK'};
   res.writeHead(200,{'Content-Type':'text/event-stream'});
@@ -123,8 +128,36 @@ async function directProtocolChecks(){
   assert.equal(stale[1].error,'Compaction was interrupted');
  }finally{lines.close();await stopChild(child,{signal:'SIGTERM'});}
 }
+// Settings → Harnesses → Goose → tool labels: one marked label per call, no chain summaries.
+async function toolLabelChecks(){
+ const child=spawn(resolve(process.env.AGENTWORKS_TEST_BINARY||'target/debug/agentworks'),['goose-acp'],{env:{...env,GOOSE_PATH_ROOT:join(dir,'label-acp'),AGENTWORKS_GOOSE_TOOL_LABELS:'1'},stdio:['pipe','pipe','pipe']});
+ let next=0,stderr='';const pending=new Map(),updates=[];child.stderr.on('data',b=>stderr+=b);
+ const lines=createInterface({input:child.stdout});lines.on('line',line=>{
+  const value=JSON.parse(line),waiter=pending.get(value.id);
+  if(waiter&&!value.method){pending.delete(value.id);value.error?waiter.reject(Error(JSON.stringify(value.error))):waiter.resolve(value.result);}
+  else if(value.method==='session/update')updates.push(value.params.update);
+  else if(value.method&&value.id!==undefined)child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:value.id,result:{outcome:{outcome:'cancelled'}}})+'\n');
+ });
+ const rpc=(method,params)=>new Promise((resolve,reject)=>{const id=++next;const timer=setTimeout(()=>{pending.delete(id);reject(Error('Goose ACP timeout: '+method+' '+stderr));},30000);pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v);},reject:e=>{clearTimeout(timer);reject(e);}});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
+ try{
+  await rpc('initialize',{protocolVersion:1,clientCapabilities:{}});
+  const created=await rpc('session/new',{cwd:project,mcpServers:[]});
+  await rpc('session/prompt',{sessionId:created.sessionId,prompt:[{type:'text',text:'tool-fixture labelled'}]});
+  await until(()=>updates.filter(u=>u._meta?.goose?.generatedTitle).length===2);
+  const label=updates.find(u=>u._meta?.goose?.generatedTitle);
+  assert.equal(label.sessionUpdate,'tool_call_update');
+  assert.equal(label.title,'writing fixture result file');
+  assert.equal(label._meta.goose.generatedTitle,label.title);
+  const initial=updates.find(u=>u.sessionUpdate==='tool_call'&&u.toolCallId===label.toolCallId);
+  assert(initial&&!initial._meta.goose.generatedTitle,'the first title is the mechanical one');
+  await new Promise(r=>setTimeout(r,500)); // A chain summary would be requested right after the turn.
+  assert(!requests.some(r=>JSON.stringify(r.messages).includes('Summarize this sequence of tool calls')),'chain summaries are skipped');
+  assert(!JSON.stringify(updates).includes('toolChainSummary'));
+ }finally{lines.close();await stopChild(child,{signal:'SIGTERM'});}
+}
 try{
  await directProtocolChecks();
+ await toolLabelChecks();
  await start();
  const inferenceBeforeDiscovery=requests.length;
  const status=await api('/api/status');assert(status.providers.some(p=>p.id==='goose'&&p.installed));

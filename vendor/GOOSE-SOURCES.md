@@ -45,3 +45,11 @@ Upstream Goose builds a session's model options from a cached provider inventory
 
 - `src/acp/server.rs`: when `AGENTWORKS_GOOSE_SESSION_INVENTORY=1`, every session start refreshes the inventory, whatever its age. `prepare_acp_session` waits up to 5 seconds (`SESSION_INVENTORY_REFRESH_WAIT`) for the refresh before it builds the session's model options. If the wait times out, the session uses the cached list, and the refresh keeps running and stores its result for the next session. Without the variable, upstream behavior is unchanged. Upstream 1.61 (aaif-goose/goose#13740) only makes the separate `providers/inventory/refresh` request wait; session start still refreshes in a detached task only when the cache is stale.
 - Agentworks sets the variable only for OpenAI-compatible profiles (`configure_connection` in `crates/agentworks-runtime/src/model_providers.rs`). Model discovery for those profiles reads the endpoint's `/models` directly, without starting Goose.
+
+### Tool call labels
+
+Upstream Goose can ask the session model for a short label per tool call (`src/tool_call_labels.rs`) when the client sets `clientCapabilities._meta.goose.toolCallLabelEnrichment`. The tool call first carries Goose's mechanical title (`shell · cargo test`), and a later `tool_call_update` replaces it. Clients cannot tell a generated title from a mechanical one, and the same flag also requests a summary for each run of tool calls, which costs another model request.
+
+- `src/acp/server/tool_calls/enrichment.rs`, `conversion.rs`: a generated title is also sent as `_meta.goose.generatedTitle`, both in the live update and when a stored label is replayed as the initial title on load.
+- `src/acp/server.rs`: chain summaries are skipped when `clientCapabilities._meta["agentworks/toolChainSummaries"]` is `false`. Without it, upstream behavior is unchanged.
+- The bridge (`crates/agentworks-goose-acp/src/lib.rs`) sets both flags when `AGENTWORKS_GOOSE_TOOL_LABELS=1`. Agentworks sets that variable from Settings → Harnesses → Goose → Generate tool call labels (`gooseToolLabels`, off by default). The header pipeline reads the label as the tool's description.

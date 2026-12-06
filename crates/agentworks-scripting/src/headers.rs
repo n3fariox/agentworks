@@ -84,15 +84,18 @@ impl HeaderTracker {
                 title: None,
                 kind: None,
                 raw_input: Value::Null,
+                label: None,
             },
             evaluated: None,
             parent: None,
         });
         tool.seq = tool.seq.max(seq);
         // Output-only updates cannot change the header.
+        let label = data["_meta"]["goose"]["generatedTitle"].as_str();
         let describes = ["title", "kind", "rawInput"]
             .iter()
-            .any(|field| !data[field].is_null());
+            .any(|field| !data[field].is_null())
+            || label.is_some();
         if !describes && tool.evaluated.is_some() {
             return None;
         }
@@ -104,6 +107,9 @@ impl HeaderTracker {
         }
         if !data["rawInput"].is_null() {
             tool.call.raw_input = data["rawInput"].clone();
+        }
+        if let Some(label) = label {
+            tool.call.label = Some(label.to_owned());
         }
         if let (Some(acp), Some(parent)) = (
             data["acpSessionId"].as_str(),
@@ -260,6 +266,42 @@ mod tests {
             t.update("s", "codex", "/p", 5, &codex, None).unwrap()["data"]["header"],
             "kill -INT $PID +2"
         );
+    }
+
+    #[test]
+    fn antigravity_tool_summaries_become_headers() {
+        let mut t = tracker();
+        let call = json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"ls -lh /models && df -h /models",
+            "name":"run_command","kind":"execute","rawInput":{"CommandLine":"ls -lh /models && df -h /models",
+            "toolSummary":"Verify downloads and disk space"}});
+        assert_eq!(
+            t.update("s", "antigravity", "/p", 1, &call, None).unwrap()["data"]["header"],
+            "Verify downloads and disk space"
+        );
+        // Calls without a summary keep the harness title.
+        let bare = json!({"sessionUpdate":"tool_call","toolCallId":"b","title":"Run manage_task",
+            "rawInput":{"Action":"status"}});
+        assert!(t.update("s", "antigravity", "/p", 2, &bare, None).is_none());
+    }
+
+    #[test]
+    fn goose_generated_labels_replace_command_headers() {
+        let mut t = tracker();
+        let command = "cd /p && cargo test --workspace";
+        let call = json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"shell · cd /p && cargo test --workspace",
+            "rawInput":{"command":command},"_meta":{"goose":{"toolCall":{"toolName":"shell"}}}});
+        assert_eq!(
+            t.update("s", "goose", "/p", 1, &call, None).unwrap()["data"]["header"],
+            "cargo test --workspace"
+        );
+        let labelled = json!({"sessionUpdate":"tool_call_update","toolCallId":"a","title":"running workspace tests",
+            "_meta":{"goose":{"generatedTitle":"running workspace tests"}}});
+        assert_eq!(
+            t.update("s", "goose", "/p", 2, &labelled, None).unwrap()["data"]["header"],
+            serde_json::Value::Null,
+            "the header defers to a title that already is the label"
+        );
+        assert!(!t.headers.lock().unwrap()["s"].contains_key("a"));
     }
 
     #[test]

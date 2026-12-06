@@ -68,6 +68,20 @@ fn system_prompt(p: &Value) -> Result<Option<String>> {
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
+/// Set by Agentworks when Settings → Harnesses → Goose enables tool labels.
+pub const TOOL_LABELS_ENV: &str = "AGENTWORKS_GOOSE_TOOL_LABELS";
+fn tool_labels(flag: Option<&OsStr>) -> bool {
+    flag == Some(OsStr::new("1"))
+}
+// Goose then asks the session model for a short label per tool call, marked as
+// `_meta.goose.generatedTitle`. Chain summaries are skipped: nothing shows them,
+// and each would cost another model request.
+fn label_tool_calls(p: &mut Value) {
+    let meta = &mut p["clientCapabilities"]["_meta"];
+    meta["goose"]["toolCallLabelEnrichment"] = json!(true);
+    meta["agentworks/toolChainSummaries"] = json!(false);
+}
+
 // Opt-in is deliberately narrow: this bridge must never reinterpret a saved
 // subscription-provider session unless the managed OpenAI backend requested it.
 fn override_model(
@@ -166,6 +180,9 @@ impl Bridge {
             // Goose's older schema drops `session.compaction`; our Goose patch reads this.
             if p["clientCapabilities"]["session"]["compaction"].is_object() {
                 p["clientCapabilities"]["_meta"]["agentworks/compaction"] = json!(true);
+            }
+            if tool_labels(std::env::var_os(TOOL_LABELS_ENV).as_deref()) {
+                label_tool_calls(&mut p);
             }
             let mut result = self.rpc(method, p).await?;
             result["agentCapabilities"]["sessionCapabilities"]["systemPrompt"] = json!({});
@@ -423,6 +440,20 @@ pub async fn run() -> Result<()> {
 mod tests {
     use super::*;
     use goose::conversation::message::Message;
+
+    #[test]
+    fn tool_labels_are_opt_in_and_keep_other_client_metadata() {
+        assert!(tool_labels(Some(OsStr::new("1"))));
+        assert!(!tool_labels(Some(OsStr::new("0"))));
+        assert!(!tool_labels(None));
+        let mut p = json!({"clientCapabilities":{"_meta":{"terminal_output":true}}});
+        label_tool_calls(&mut p);
+        assert_eq!(
+            p["clientCapabilities"]["_meta"],
+            json!({"terminal_output":true,"goose":{"toolCallLabelEnrichment":true},
+                "agentworks/toolChainSummaries":false})
+        );
+    }
 
     #[test]
     fn provider_override_requires_explicit_openai_opt_in_and_nonempty_model() {

@@ -333,6 +333,8 @@ pub struct AcpConnection {
     client_supports_compaction: OnceCell<bool>,
     client_supports_recipe_param_requests: OnceCell<bool>,
     client_requests_tool_call_label_enrichment: OnceCell<bool>,
+    // Agentworks: label enrichment without the extra chain-summary requests.
+    client_skips_tool_chain_summaries: OnceCell<bool>,
     client_cx: OnceCell<ConnectionTo<Client>>,
     session_name_update_tx:
         std::sync::OnceLock<mpsc::UnboundedSender<crate::session::SessionNameUpdate>>,
@@ -1036,6 +1038,7 @@ impl AcpConnection {
             client_supports_compaction: OnceCell::new(),
             client_supports_recipe_param_requests: OnceCell::new(),
             client_requests_tool_call_label_enrichment: OnceCell::new(),
+            client_skips_tool_chain_summaries: OnceCell::new(),
             client_cx: OnceCell::new(),
             session_name_update_tx: std::sync::OnceLock::new(),
             thinking_effort_update_tx,
@@ -1526,7 +1529,9 @@ impl AcpConnection {
         session_id: &SessionId,
         cx: &ConnectionTo<Client>,
     ) {
-        if !self.requests_tool_call_label_enrichment() {
+        if !self.requests_tool_call_label_enrichment()
+            || self.client_skips_tool_chain_summaries.get() == Some(&true)
+        {
             return;
         }
 
@@ -1868,6 +1873,12 @@ impl AcpConnection {
         let _ = self.client_supports_compaction.set(
             args.client_capabilities.meta.as_ref().is_some_and(|meta| {
                 meta.get("agentworks/compaction") == Some(&serde_json::Value::Bool(true))
+            }),
+        );
+
+        let _ = self.client_skips_tool_chain_summaries.set(
+            args.client_capabilities.meta.as_ref().is_some_and(|meta| {
+                meta.get("agentworks/toolChainSummaries") == Some(&serde_json::Value::Bool(false))
             }),
         );
 

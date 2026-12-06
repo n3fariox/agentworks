@@ -9,8 +9,9 @@ ToolContext = record(provider = str, cwd = str, state = dict[str, typing.Any])
 
 # A summary of the tool's latest ACP fields. Strings are bounded by the host.
 # `command` is the shell command (argv lists are joined), `description` is
-# the harness's own short explanation when one is given, and `input` holds
-# the remaining top-level scalar `rawInput` fields.
+# the harness's own short explanation when one is given (Claude's
+# `description`, Antigravity's `toolSummary` or a Goose generated label),
+# and `input` holds the remaining top-level scalar `rawInput` fields.
 ToolCall = record(
     kind = str,
     title = str,

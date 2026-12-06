@@ -79,6 +79,9 @@ pub struct Settings {
     pub codex_default_permission_mode: Option<crate::permission_modes::CodexDefault>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_default_permission_mode: Option<crate::permission_modes::AntigravityDefault>,
+    /// Goose asks its session model for a short label per tool call; absent is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goose_tool_labels: Option<bool>,
     /// L-07 saved default; absent keeps the built-in default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<crate::timeouts::Policy>,
@@ -1383,6 +1386,7 @@ mod tests {
                 claude_default_permission_mode: None,
                 codex_default_permission_mode: None,
                 antigravity_default_permission_mode: None,
+                goose_tool_labels: Some(true),
                 default_communication_role: None,
                 notifications: Default::default(),
                 max_active_sessions: Some(48),
@@ -1401,6 +1405,7 @@ mod tests {
         assert_eq!(reopened.data.settings.max_active_sessions, Some(48));
         assert_eq!(reopened.data.settings.secrets_lock_minutes, Some(15));
         assert_eq!(reopened.data.settings.idle_sleep_minutes, Some(0));
+        assert_eq!(reopened.data.settings.goose_tool_labels, Some(true));
         assert_eq!(reopened.data.projects[0].name, "Renamed");
         assert!(reopened.data.projects[0].archived);
         assert_eq!(

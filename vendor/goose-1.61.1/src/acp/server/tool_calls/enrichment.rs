@@ -13,6 +13,7 @@ use tokio::spawn;
 use super::chain::ReadyToolChain;
 
 const TOOL_CHAIN_SUMMARY_META_KEY: &str = "toolChainSummary";
+pub(crate) const GENERATED_TITLE_META_KEY: &str = "generatedTitle";
 
 pub(crate) fn tool_chain_summary(chain_summary: &ToolChainSummary) -> (String, Value) {
     (
@@ -52,10 +53,20 @@ pub(crate) fn spawn_tool_title_enrichment(
         )
         .await
         {
-            let _ = tool_call_notifier.send_update(ToolCallUpdate::new(
-                ToolCallId::new(tool_request.id),
-                ToolCallUpdateFields::new().title(title),
-            ));
+            // Agentworks: mark the title as generated so clients can tell it from
+            // the mechanical default title.
+            let mut meta = Meta::default();
+            meta.insert(
+                "goose".to_string(),
+                json!({ (GENERATED_TITLE_META_KEY): &title }),
+            );
+            let _ = tool_call_notifier.send_update(
+                ToolCallUpdate::new(
+                    ToolCallId::new(tool_request.id),
+                    ToolCallUpdateFields::new().title(title),
+                )
+                .meta(Some(meta)),
+            );
         }
     });
 }

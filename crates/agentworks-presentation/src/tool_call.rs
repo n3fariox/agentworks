@@ -45,6 +45,8 @@ pub struct ToolCall {
     pub title: Option<String>,
     pub kind: Option<String>,
     pub raw_input: Value,
+    /// A label the harness generated outside `rawInput` (Goose `_meta.goose.generatedTitle`).
+    pub label: Option<String>,
 }
 
 impl ToolCall {
@@ -57,7 +59,8 @@ impl ToolCall {
         };
         let mut input = Map::new();
         for (name, value) in raw.into_iter().flatten() {
-            if input.len() >= 24 || matches!(name.as_str(), "command" | "description") {
+            if input.len() >= 24 || matches!(name.as_str(), "command" | "description" | "toolSummary")
+            {
                 continue;
             }
             match value {
@@ -74,7 +77,11 @@ impl ToolCall {
             "kind": self.kind.as_deref().unwrap_or("other"),
             "title": bounded(self.title.as_deref().unwrap_or(""), 2048),
             "command": raw.and_then(|r| r.get("command")).and_then(command).map(|c| bounded(&c, 2048)),
-            "description": text("description", 512),
+            // Claude explains a call in `description`, Antigravity in `toolSummary`;
+            // Goose may generate a label.
+            "description": text("description", 512)
+                .or_else(|| text("toolSummary", 512))
+                .or_else(|| self.label.as_deref().map(|l| bounded(l, 512))),
             "input": input,
         })
     }
@@ -95,6 +102,7 @@ mod tests {
         let call = ToolCall {
             title: Some("é".repeat(2100)),
             kind: None,
+            label: None,
             raw_input: json!({
                 "command": ["/bin/bash", "-lc", "cd /w && cargo test"],
                 "description": "d".repeat(600),
@@ -112,5 +120,33 @@ mod tests {
         assert!(summary["input"]["payload"].is_null());
         assert_eq!(header(&"é".repeat(201)).unwrap().chars().count(), 200);
         assert_eq!(header(" \n "), None);
+    }
+
+    #[test]
+    fn antigravity_tool_summary_is_the_description() {
+        let call = ToolCall {
+            title: Some("ls -lh /models".into()),
+            kind: Some("execute".into()),
+            raw_input: json!({"CommandLine": "ls -lh /models", "toolSummary": "Verify downloads"}),
+            label: None,
+        };
+        let summary = call.summary();
+        assert_eq!(summary["description"], "Verify downloads");
+        assert!(summary["input"]["toolSummary"].is_null());
+        assert_eq!(summary["input"]["CommandLine"], "ls -lh /models");
+        let both = ToolCall {
+            title: None,
+            kind: None,
+            raw_input: json!({"description": "Claude", "toolSummary": "Antigravity"}),
+            label: Some("generated".into()),
+        };
+        assert_eq!(both.summary()["description"], "Claude");
+        let goose = ToolCall {
+            title: Some("shell · ls".into()),
+            kind: None,
+            raw_input: json!({"command": "ls"}),
+            label: Some("listing project files".into()),
+        };
+        assert_eq!(goose.summary()["description"], "listing project files");
     }
 }

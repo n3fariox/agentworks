@@ -159,7 +159,7 @@ Focused Rust checks: `bazel test //crates/agentworks:unit_test --test_arg=browse
 
 ## Embedded Goose
 
-After building, `npm run test:goose` runs the linked Goose harness against a loopback OpenAI-compatible fixture with temporary stores. It covers shared profiles, host assignments/revocation, ephemeral remote credentials, private keys, discovery, streaming, shell approvals, native resume after restart, cancellation, and a manual `/compact` reported as ACP compaction updates, without a paid model call. `npx playwright test tests/model-providers.spec.mjs` checks the Settings editor and session picker on desktop and mobile. See [Goose setup](RUST-GOOSE-ACP.md).
+After building, `npm run test:goose` runs the linked Goose harness against a loopback OpenAI-compatible fixture with temporary stores. It covers shared profiles, host assignments/revocation, ephemeral remote credentials, private keys, discovery, streaming, shell approvals, native resume after restart, cancellation, a manual `/compact` reported as ACP compaction updates, and opt-in tool call labels without chain summaries, without a paid model call. `npx playwright test tests/model-providers.spec.mjs` checks the Settings editor and session picker on desktop and mobile. See [Goose setup](RUST-GOOSE-ACP.md).
 
 `npm run test:goose-subagents` runs real foreground Goose children against a loopback model fixture, including concurrent child tabs, tool ID isolation, approvals, failure/cancellation, restart, native replay, and capability negotiation. It uses port 4498 and requires Playwright Chromium. Both Goose suites accept `AGENTWORKS_TEST_BINARY`.
 

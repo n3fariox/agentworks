@@ -96,6 +96,25 @@ fn session_connection(
     Ok(Some(connection))
 }
 
+/// Settings → Harnesses → Goose → tool labels; read at each Goose start.
+static GOOSE_TOOL_LABELS: AtomicBool = AtomicBool::new(false);
+pub fn set_goose_tool_labels(on: bool) {
+    GOOSE_TOOL_LABELS.store(on, Ordering::Relaxed);
+}
+/// The Goose bridge's tool-label opt-in. Local starts always set it, so an
+/// exported value cannot override the setting; remote starts send it only when on,
+/// because older workers refuse spawn environments.
+fn goose_launch_environment(provider: &str, remote: bool) -> Option<(String, String)> {
+    let on = GOOSE_TOOL_LABELS.load(Ordering::Relaxed);
+    (provider == "goose" && (on || !remote)).then(|| {
+        (
+            // `agentworks_goose_acp::TOOL_LABELS_ENV`; this crate does not link Goose.
+            "AGENTWORKS_GOOSE_TOOL_LABELS".to_owned(),
+            if on { "1" } else { "0" }.to_owned(),
+        )
+    })
+}
+
 fn profile_agent(
     provider: &str,
     host_profile: bool,
@@ -561,13 +580,18 @@ pub async fn run(
             login
         };
         s.startup("Starting the agent");
+        let mut vars = secrets.vars.clone();
+        vars.extend(
+            goose_launch_environment(&s.provider, false)
+                .map(|(name, value)| (name, zeroize::Zeroizing::new(value))),
+        );
         let agent = profile_agent(
             &s.provider,
             host_profile,
             session_connection(&s)?,
             Some(&s.id),
             login,
-            &secrets.vars,
+            &vars,
         )?
         .with_debug(|line, direction| {
             if matches!(direction, agent_client_protocol::LineDirection::Stderr) {
@@ -580,10 +604,12 @@ pub async fn run(
             .and_then(|hosts| hosts.live(&s.host_id))
             .ok_or("The remote host is not connected.")?;
         let connection = session_connection(&s)?;
+        let labels = goose_launch_environment(&s.provider, true);
         let environment: std::collections::BTreeMap<&str, &str> = secrets
             .vars
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
+            .chain(labels.iter().map(|(name, value)| (name.as_str(), value.as_str())))
             .collect();
         s.startup("Starting the agent on the host");
         let (lines, guard) = live.spawn_session(
@@ -978,6 +1004,21 @@ fn attachment_block(attachment: crate::attachments::Payload) -> ContentBlock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn goose_tool_labels_follow_the_setting_and_spare_old_workers() {
+        use super::{goose_launch_environment as env, set_goose_tool_labels};
+        let var = |value: &str| Some(("AGENTWORKS_GOOSE_TOOL_LABELS".to_owned(), value.to_owned()));
+        set_goose_tool_labels(false);
+        assert_eq!(env("goose", false), var("0"), "local starts clear inherited opt-ins");
+        assert_eq!(env("goose", true), None);
+        assert_eq!(env("claude", false), None);
+        set_goose_tool_labels(true);
+        assert_eq!(env("goose", false), var("1"));
+        assert_eq!(env("goose", true), var("1"));
+        assert_eq!(env("codex", true), None);
+        set_goose_tool_labels(false);
+    }
+
     #[test]
     fn opening_policy_requires_capability_and_preserves_saved_or_host_permissions() {
         let mut data: crate::SessionData = serde_json::from_value(serde_json::json!({

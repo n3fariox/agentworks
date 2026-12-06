@@ -1,5 +1,6 @@
 # Built-in tool card headers. Shipped with Agentworks and seeded into the
-# scripts table. Claude describes each shell command in `description`; Codex
+# scripts table. Claude describes each shell command in `description` and
+# Antigravity each tool call in `toolSummary` (both arrive as `description`); Codex
 # sends only the command, which is reduced to its first meaningful step.
 # Returning None keeps the harness title. Raw tool data is never changed.
 load("@agentworks//tool.star", "ToolCall", "ToolContext")

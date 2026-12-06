@@ -102,16 +102,27 @@ fn build_initial_tool_call(tool_request: &ToolRequest, include_generated_title: 
         .and_then(|tc| tc.arguments.as_ref())
         .map(|a| serde_json::Value::Object(a.clone()));
     let default_tool_call_title = default_tool_title(&tool_name, args_value.as_ref());
-    let goose_meta = goose_tool_call_meta(tool_request);
+    let mut goose_meta = goose_tool_call_meta(tool_request);
 
-    let initial_title = if include_generated_title {
-        tool_request
-            .generated_title()
-            .map(str::to_string)
-            .unwrap_or(default_tool_call_title)
-    } else {
-        default_tool_call_title
-    };
+    let generated_title = include_generated_title
+        .then(|| tool_request.generated_title())
+        .flatten();
+    // Agentworks: mark a replayed generated title as in the live enrichment update.
+    if let (Some(title), Some(goose)) = (
+        generated_title,
+        goose_meta
+            .as_mut()
+            .and_then(|meta| meta.get_mut("goose"))
+            .and_then(serde_json::Value::as_object_mut),
+    ) {
+        goose.insert(
+            super::enrichment::GENERATED_TITLE_META_KEY.to_string(),
+            serde_json::Value::String(title.to_string()),
+        );
+    }
+    let initial_title = generated_title
+        .map(str::to_string)
+        .unwrap_or(default_tool_call_title);
 
     let mut tool_call = ToolCall::new(ToolCallId::new(tool_request.id.clone()), initial_title)
         .status(ToolCallStatus::Pending);
@@ -455,6 +466,15 @@ mod tests {
             let tool_call = build_initial_tool_call(&request, true);
 
             assert_eq!(tool_call.title, "running focused tests");
+            // Agentworks: the replayed label is marked as generated.
+            assert_eq!(
+                tool_call.meta.as_ref().unwrap()["goose"]["generatedTitle"],
+                "running focused tests"
+            );
+            let plain = build_initial_tool_call(&request, false);
+            assert!(plain.meta.as_ref().unwrap()["goose"]
+                .get("generatedTitle")
+                .is_none());
         }
 
         #[test]
