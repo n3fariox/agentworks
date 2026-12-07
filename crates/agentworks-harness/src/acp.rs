@@ -74,6 +74,15 @@ pub struct Settings {
     pub default_model: Option<String>,
     /// A model provider profile this harness cannot use yet.
     pub unsupported_profile: Option<String>,
+    /// An OpenAI-compatible endpoint profile.
+    pub endpoint: Option<Endpoint>,
+}
+
+/// An OpenAI-compatible endpoint from a model provider profile.
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    pub base_url: String,
+    pub api_key: Option<String>,
 }
 
 impl Settings {
@@ -84,8 +93,16 @@ impl Settings {
         let profile = var("GOOSE_PROVIDER");
         let managed_chatgpt = var("AGENTWORKS_CODEX_MANAGED").as_deref() == Some("1")
             && profile.as_deref() == Some("chatgpt_codex");
-        let unsupported_profile = profile.filter(|kind| kind != "chatgpt_codex");
-        let profile_model = var("GOOSE_MODEL").filter(|_| managed_chatgpt);
+        // An OpenAI-compatible profile names its endpoint.
+        let endpoint = var("OPENAI_BASE_URL")
+            .filter(|_| profile.as_deref() == Some("openai"))
+            .map(|base_url| Endpoint {
+                base_url,
+                api_key: var("OPENAI_API_KEY"),
+            });
+        let unsupported_profile = profile
+            .filter(|kind| kind != "chatgpt_codex" && !(kind == "openai" && endpoint.is_some()));
+        let profile_model = var("GOOSE_MODEL").filter(|_| managed_chatgpt || endpoint.is_some());
         let home = var("AGENTWORKS_HARNESS_HOME")
             .map(PathBuf::from)
             .or_else(|| {
@@ -99,6 +116,7 @@ impl Settings {
             managed_chatgpt,
             default_model: var("AGENTWORKS_HARNESS_MODEL").or(profile_model),
             unsupported_profile,
+            endpoint,
         }
     }
 }
@@ -285,12 +303,21 @@ impl Server {
             .iter()
             .map(|skill| json!({"name": skill.name, "description": skill.description, "input": {"hint": "what to do"}}))
             .collect();
+        // Also refuses a profile this harness cannot use.
+        let default = self.default_model()?;
+        // The model and effort last chosen, while that model is still offered.
+        let (model, effort) = match history.settings() {
+            Some((model, effort)) if self.models.iter().any(|m| m.value == model) => {
+                (model.to_owned(), effort.and_then(Effort::parse))
+            }
+            _ => (default, None),
+        };
         let state = State {
             history,
             project,
             instructions: Instructions::parse(&params["systemPrompt"])?,
-            model: self.default_model()?,
-            effort: None,
+            model,
+            effort,
             meter: Meter::new(None),
         };
         let options = config_options(&self.models, &state);
@@ -430,6 +457,12 @@ impl Server {
             }
             other => return Err(invalid(format!("Unknown option {other}"))),
         }
+        // Remembered for when the session is loaded again.
+        let settings = Item::Settings {
+            model: state.model.clone(),
+            effort: state.effort.map(|e| e.as_str().to_owned()),
+        };
+        state.history.push(settings).map_err(failure)?;
         Ok(json!({"configOptions": config_options(&self.models, &state)}))
     }
 
@@ -440,6 +473,16 @@ impl Server {
             .find(|m| m.value == value)
             .map(|m| m.reference.as_str())
             .ok_or_else(|| invalid(format!("Unknown model {value}")))?;
+        if let (Some(endpoint), Some(model)) = (
+            &self.settings.endpoint,
+            reference.strip_prefix(provider::ENDPOINT_PREFIX),
+        ) {
+            return Ok(RigModel::endpoint(
+                &endpoint.base_url,
+                endpoint.api_key.as_deref(),
+                model,
+            ));
+        }
         let mut connection = Connection::default();
         if self.settings.managed_chatgpt && reference.starts_with("chatgpt/") {
             let token = cx
@@ -577,12 +620,7 @@ fn prompt_text(blocks: &Value) -> Result<String> {
 }
 
 fn config_options(models: &[ModelInfo], state: &State) -> Value {
-    let effort = state.effort.map_or("default", |effort| match effort {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-        Effort::Max => "max",
-    });
+    let effort = state.effort.map_or("default", Effort::as_str);
     json!([
         {
             "id": "model", "name": "Model", "category": "model", "type": "select",
@@ -700,6 +738,23 @@ fn live(update: &Update) -> Vec<Value> {
             output,
             is_error,
         } => vec![tool_result(id, output, *is_error)],
+        Update::Retry {
+            attempt,
+            delay,
+            reason,
+        } => vec![text_chunk(
+            "agent_thought_chunk",
+            &format!(
+                "The model call failed ({}); trying again in {}s (attempt {attempt} of {}).\n",
+                reason.chars().take(200).collect::<String>(),
+                delay.as_secs_f32().ceil(),
+                crate::agent::MAX_RETRIES
+            ),
+        )],
+        Update::Compacted { replaced } => vec![text_chunk(
+            "agent_thought_chunk",
+            &format!("Summarized {replaced} earlier items to stay within the context window.\n"),
+        )],
         Update::Meter(meter) => meter.window.map_or_else(Vec::new, |size| {
             let mut update =
                 json!({"sessionUpdate": "usage_update", "used": meter.context, "size": size});
@@ -737,7 +792,7 @@ fn replay(item: &Item) -> Vec<Value> {
             "agent_thought_chunk",
             &format!("Context summary of {replaced} earlier items:\n{text}"),
         )],
-        Item::Session { .. } | Item::Note { .. } => vec![],
+        Item::Session { .. } | Item::Note { .. } | Item::Settings { .. } => vec![],
     }
 }
 
@@ -746,8 +801,34 @@ pub async fn run() -> Result<()> {
     run_with(Settings::from_env()).await
 }
 
+/// The models a session can pick: the endpoint's own list (or its profile's
+/// model, if the list cannot be read), else the catalog's reachable ones.
+async fn models(settings: &Settings) -> Vec<ModelInfo> {
+    let Some(endpoint) = &settings.endpoint else {
+        return provider::available_models(settings.managed_chatgpt);
+    };
+    let listed = provider::endpoint_models(&endpoint.base_url, endpoint.api_key.as_deref())
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("agentworks harness: {error}");
+            Vec::new()
+        });
+    let ids = if listed.is_empty() {
+        settings.default_model.iter().cloned().collect()
+    } else {
+        listed
+    };
+    ids.into_iter()
+        .map(|id| ModelInfo {
+            reference: format!("{}{id}", provider::ENDPOINT_PREFIX),
+            name: id.clone(),
+            value: id,
+        })
+        .collect()
+}
+
 pub async fn run_with(settings: Settings) -> Result<()> {
-    let models = provider::available_models(settings.managed_chatgpt);
+    let models = models(&settings).await;
     let server = Arc::new(Server {
         settings,
         async_tasks: AtomicBool::new(false),
@@ -945,6 +1026,7 @@ mod tests {
                 managed_chatgpt: false,
                 default_model: None,
                 unsupported_profile: None,
+                endpoint: None,
             },
             models: vec![],
             sessions: Mutex::default(),

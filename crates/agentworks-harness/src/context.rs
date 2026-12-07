@@ -121,7 +121,7 @@ fn list(items: &[Item]) -> String {
                     preview(text)
                 )
             }
-            Item::Session { .. } => continue,
+            Item::Session { .. } | Item::Settings { .. } => continue,
         };
         out.push_str(&format!("#{index} {line}\n"));
     }

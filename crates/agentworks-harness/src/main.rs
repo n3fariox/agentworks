@@ -126,6 +126,19 @@ async fn run(args: Args) -> Result<(), String> {
                     eprintln!("  {mark} [{id}]\n    {first}");
                 }
                 Update::Meter(meter) => eprintln!("\n{}", meter.line()),
+                Update::Retry {
+                    attempt,
+                    delay,
+                    reason,
+                } => {
+                    eprintln!(
+                        "\n[retry {attempt} in {:.1}s: {reason}]",
+                        delay.as_secs_f32()
+                    )
+                }
+                Update::Compacted { replaced } => {
+                    eprintln!("\n[compacted {replaced} earlier items]")
+                }
             }
             let _ = out.flush();
         }

@@ -44,6 +44,13 @@ pub enum Item {
     Note { text: String },
     /// What the model wrote in place of `replaced` earlier items.
     Summary { text: String, replaced: usize },
+    /// The session's model and reasoning effort from here on; never sent
+    /// to the model.
+    Settings {
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -172,6 +179,14 @@ impl History {
         self.cwd.as_deref()
     }
 
+    /// The model and effort last chosen, if any.
+    pub fn settings(&self) -> Option<(&str, Option<&str>)> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Settings { model, effort } => Some((model.as_str(), effort.as_deref())),
+            _ => None,
+        })
+    }
+
     /// The first thing the person typed, for listings.
     pub fn title(&self) -> Option<String> {
         self.items.iter().find_map(|item| match item {
@@ -191,6 +206,14 @@ impl History {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid range"));
         }
         let mut items = self.items.clone();
+        // The session's settings outlive whatever replaces their range.
+        let settings = items[range.clone()]
+            .iter()
+            .rev()
+            .find(|item| matches!(item, Item::Settings { .. }))
+            .cloned();
+        let mut with = with;
+        with.extend(settings);
         items.splice(range, with);
         if let Some(path) = &self.file {
             let mut text = Vec::new();
@@ -335,6 +358,30 @@ mod tests {
             [summary, Item::User { text: "c".into() }]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_survive_a_splice_and_the_last_one_counts() {
+        let mut history = History::in_memory();
+        let settings = |model: &str| Item::Settings {
+            model: model.into(),
+            effort: Some("high".into()),
+        };
+        history.push(Item::User { text: "a".into() }).unwrap();
+        history.push(settings("m1")).unwrap();
+        history.push(settings("m2")).unwrap();
+        history.push(Item::User { text: "b".into() }).unwrap();
+        assert_eq!(history.settings(), Some(("m2", Some("high"))));
+        let summary = Item::Summary {
+            text: "s".into(),
+            replaced: 3,
+        };
+        history.splice(1..4, vec![summary.clone()]).unwrap();
+        assert_eq!(
+            history.items()[1..],
+            [summary, settings("m2"), Item::User { text: "b".into() }]
+        );
+        assert_eq!(history.settings(), Some(("m2", Some("high"))));
     }
 
     #[test]

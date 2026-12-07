@@ -15,12 +15,17 @@ use rig_core::{
         request::FinishReason,
     },
     driver::DynModel,
+    error::ProviderError,
     operation::Completion,
-    providers::registry::ConnectOptions,
+    providers::{openai::OpenAIConfig, registry::ConnectOptions},
     streaming::{Item as StreamItem, PartKind, StreamEvent},
 };
 use serde_json::Value;
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// A tool the model may call.
@@ -40,6 +45,15 @@ pub enum Effort {
 }
 
 impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         Some(match text {
             "low" => Self::Low,
@@ -98,19 +112,81 @@ pub struct Reply {
     pub finish: Finish,
 }
 
-#[derive(Clone, Debug)]
-pub struct Error(String);
+/// A failed model call, and what it says about trying again.
+#[derive(Clone, Debug, Default)]
+pub struct Error {
+    message: String,
+    /// A transient failure (rate limit, overload, dropped connection).
+    pub retryable: bool,
+    /// The wait the provider asked for.
+    pub retry_after: Option<Duration>,
+    /// The request did not fit the model's context window.
+    pub overflow: bool,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for Error {}
 
 fn error(e: impl fmt::Display) -> Error {
-    Error(e.to_string())
+    Error::new(e.to_string())
+}
+
+fn provider_error(e: ProviderError) -> Error {
+    let report = e.report();
+    Error {
+        message: e.to_string(),
+        retryable: e.is_retryable(),
+        retry_after: report.retry_after(SystemTime::now()),
+        overflow: report.is_context_overflow(),
+    }
+}
+
+/// How [`RigModel::endpoint`] names its models.
+pub const ENDPOINT_PREFIX: &str = "endpoint/";
+
+/// The ids an OpenAI-compatible endpoint lists at `<base_url>/models`.
+pub async fn endpoint_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>, Error> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let mut request = reqwest::Client::new()
+        .get(&url)
+        .timeout(Duration::from_secs(15));
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| Error::new(format!("{url} could not be reached")))?;
+    if !response.status().is_success() {
+        return Err(Error::new(format!("{url} answered {}", response.status())));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| Error::new(format!("{url} did not answer with JSON")))?;
+    let mut ids: Vec<String> = body["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// A model the harness can run turns against.
@@ -217,6 +293,21 @@ impl RigModel {
         let model = Catalog::builtin()
             .connect_with(reference, options)
             .map_err(error)?;
+        Ok(Self::wrap(reference, model))
+    }
+
+    /// `model` at an OpenAI-compatible endpoint, over Chat Completions.
+    pub fn endpoint(base_url: &str, api_key: Option<&str>, model: &str) -> Self {
+        let mut config = OpenAIConfig::new(api_key.unwrap_or_default().to_owned());
+        config.base_url = base_url.trim_end_matches('/').to_owned();
+        let connected = config
+            .connect(rig_reqwest::ReqwestClient::default())
+            .chat(model)
+            .erase();
+        Self::wrap(&format!("{ENDPOINT_PREFIX}{model}"), connected)
+    }
+
+    fn wrap(reference: &str, model: DynModel<Completion>) -> Self {
         let context_window = model
             .spec()
             .and_then(|spec| spec.context_window)
@@ -227,13 +318,13 @@ impl RigModel {
         let probe = CompletionRequest::new("probe")
             .options(GenerationOptions::default().cache_key("probe"));
         let cache_key = model.check(&probe).is_ok();
-        Ok(Self {
+        Self {
             name: reference.to_owned(),
             model,
             context_window,
             cache,
             cache_key,
-        })
+        }
     }
 }
 
@@ -252,10 +343,10 @@ impl ModelPort for RigModel {
         events: UnboundedSender<Event>,
     ) -> Result<BoxFuture<'static, Result<Reply, Error>>, Error> {
         let request = build_request(request, self.cache, self.cache_key)?;
-        let mut stream = self.model.stream(request).map_err(error)?;
+        let mut stream = self.model.stream(request).map_err(provider_error)?;
         Ok(Box::pin(async move {
             while let Some(item) = stream.next().await {
-                let event = match item.map_err(error)? {
+                let event = match item.map_err(provider_error)? {
                     StreamItem::Event(StreamEvent::Text { text, .. }) => Event::Text(text),
                     StreamItem::Event(StreamEvent::Reasoning { text, .. }) => {
                         Event::Reasoning(text)
@@ -272,7 +363,7 @@ impl ModelPort for RigModel {
                 // A closed receiver means nobody is watching; keep reading.
                 let _ = events.send(event);
             }
-            let response = stream.finish().await.map_err(error)?;
+            let response = stream.finish().await.map_err(provider_error)?;
             let finish = match response.finish_reason() {
                 Some(FinishReason::ToolCalls) => Finish::ToolCalls,
                 Some(FinishReason::Length) => Finish::Length,
@@ -404,7 +495,7 @@ fn to_messages(system: &str, items: &[Item]) -> Result<Vec<Arc<Message>>, Error>
                 result.is_error = *is_error;
                 results.push(UserContent::ToolResult(result));
             }
-            Item::Session { .. } => {}
+            Item::Session { .. } | Item::Settings { .. } => {}
             Item::Assistant { parts, native } => {
                 flush(&mut messages, &mut results, &mut texts);
                 messages.push(Arc::new(assistant_message(parts, native.as_ref())?));

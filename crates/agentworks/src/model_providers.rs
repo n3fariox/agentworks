@@ -147,14 +147,18 @@ pub async fn selected(
         .iter()
         .find(|p| p["id"] == id)
         .cloned();
-    // The harness reaches ChatGPT through the server's token; other kinds are Goose's.
+    // The harness reaches ChatGPT through the server's token and endpoints
+    // directly; Claude Code sign-ins are Goose's.
     if provider == "harness"
-        && profile
-            .as_ref()
-            .is_some_and(|p| p["kind"] != "chatgpt_codex")
+        && profile.as_ref().is_some_and(|p| {
+            !matches!(
+                p["kind"].as_str(),
+                Some("chatgpt_codex" | "openai-compatible")
+            )
+        })
     {
         return Err(bad(
-            "The Agentworks harness can only use ChatGPT model providers so far",
+            "The Agentworks harness can use ChatGPT and OpenAI-compatible model providers",
         ));
     }
     Ok(profile)
