@@ -110,7 +110,7 @@ async fn run(args: Args) -> Result<(), String> {
                     let first = output.lines().take(6).collect::<Vec<_>>().join("\n    ");
                     eprintln!("  {mark} [{id}]\n    {first}");
                 }
-                Update::Meter(line) => eprintln!("\n{line}"),
+                Update::Meter(meter) => eprintln!("\n{}", meter.line()),
             }
             let _ = out.flush();
         }

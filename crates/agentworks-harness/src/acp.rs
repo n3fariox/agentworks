@@ -1,0 +1,740 @@
+//! The harness as an ACP v1 agent on stdio: `agentworks harness-acp`.
+//!
+//! Sessions are history files under `<home>/sessions`; loading one replays
+//! it as session updates. Model and reasoning effort are session config
+//! options. The model list comes from the Rig catalog: providers with a key
+//! in the environment, plus the ChatGPT plan's models when Agentworks manages
+//! a ChatGPT sign-in for this session (a `chatgpt_codex` model provider), in
+//! which case each turn asks the client for a fresh access token.
+use crate::{
+    agent::{Agent, Error as TurnError, Meter, Update},
+    history::{History, Item, Part},
+    provider::{self, Connection, Effort, Event, Finish, ModelInfo, RigModel},
+    tools::{self, Tools},
+};
+use agent_client_protocol::{
+    Agent as AgentRole, Client, ConnectionTo, Error, Stdio, UntypedMessage,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// `agentworks_runtime::codex_auth::TOKEN_METHOD`, named here so the harness
+/// does not depend on the runtime crate.
+const TOKEN_METHOD: &str = "_agentworks/codex/token";
+const EFFORTS: [(&str, &str); 5] = [
+    ("default", "Model default"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("max", "Max"),
+];
+
+fn failure(message: impl ToString) -> Error {
+    Error::internal_error().data(message.to_string())
+}
+
+fn invalid(message: impl ToString) -> Error {
+    Error::invalid_params().data(message.to_string())
+}
+
+fn message(method: &str, params: Value) -> UntypedMessage {
+    UntypedMessage {
+        method: method.into(),
+        params,
+    }
+}
+
+fn field<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
+    params[key]
+        .as_str()
+        .ok_or_else(|| invalid(format!("Missing {key}")))
+}
+
+/// How this process reaches models.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// Where session histories are kept.
+    pub home: PathBuf,
+    /// Agentworks hands out ChatGPT access tokens on request.
+    pub managed_chatgpt: bool,
+    /// The model new sessions start on, when available.
+    pub default_model: Option<String>,
+    /// A model provider profile this harness cannot use yet.
+    pub unsupported_profile: Option<String>,
+}
+
+impl Settings {
+    /// From the environment Agentworks starts the harness with.
+    pub fn from_env() -> Self {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        // Agentworks applies a model provider profile as Goose settings.
+        let profile = var("GOOSE_PROVIDER");
+        let managed_chatgpt = var("AGENTWORKS_CODEX_MANAGED").as_deref() == Some("1")
+            && profile.as_deref() == Some("chatgpt_codex");
+        let unsupported_profile = profile.filter(|kind| kind != "chatgpt_codex");
+        let profile_model = var("GOOSE_MODEL").filter(|_| managed_chatgpt);
+        let home = var("AGENTWORKS_HARNESS_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                var("HOME")
+                    .or_else(|| var("USERPROFILE"))
+                    .map(|home| PathBuf::from(home).join(".agentworks-harness"))
+            })
+            .unwrap_or_else(|| PathBuf::from(".agentworks-harness"));
+        Self {
+            home,
+            managed_chatgpt,
+            default_model: var("AGENTWORKS_HARNESS_MODEL").or(profile_model),
+            unsupported_profile,
+        }
+    }
+}
+
+struct Session {
+    cwd: PathBuf,
+    state: AsyncMutex<State>,
+    /// Set while a prompt runs; `session/cancel` fires it.
+    cancel: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+struct State {
+    history: History,
+    /// The model option's value; see [`ModelInfo::value`].
+    model: String,
+    effort: Option<Effort>,
+    meter: Meter,
+}
+
+struct Server {
+    settings: Settings,
+    models: Vec<ModelInfo>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+}
+
+impl Server {
+    fn sessions_dir(&self) -> PathBuf {
+        self.settings.home.join("sessions")
+    }
+
+    fn session(&self, params: &Value) -> Result<Arc<Session>> {
+        let id = field(params, "sessionId")?;
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| invalid(format!("Unknown session {id}")))
+    }
+
+    fn default_model(&self) -> Result<String> {
+        if let Some(kind) = &self.settings.unsupported_profile {
+            return Err(failure(format!(
+                "The Agentworks harness cannot use `{kind}` model providers yet; choose a \
+                 ChatGPT provider or host environment configuration."
+            )));
+        }
+        let wanted = self.settings.default_model.as_deref();
+        wanted
+            .filter(|w| self.models.iter().any(|m| m.value == *w))
+            .or_else(|| self.models.first().map(|m| m.value.as_str()))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                failure(
+                    "No model is available. Choose a ChatGPT model provider for this session, \
+                     or set a provider's API key (such as ANTHROPIC_API_KEY) on the host.",
+                )
+            })
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<Value> {
+        match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
+                    "sessionCapabilities": {"list": {}, "close": {}},
+                },
+                "agentInfo": {"name": "agentworks-harness", "version": env!("CARGO_PKG_VERSION")},
+                "authMethods": [],
+            })),
+            "session/new" => self.new_session(&params),
+            "session/load" => self.load_session(&params, cx),
+            "session/list" => self.list_sessions(&params),
+            "session/prompt" => self.prompt(&params, cx).await,
+            "session/set_config_option" => self.set_config_option(&params).await,
+            "session/close" => {
+                let id = field(&params, "sessionId")?;
+                if let Some(session) = self.sessions.lock().unwrap().remove(id)
+                    && let Some(cancel) = session.cancel.lock().unwrap().take()
+                {
+                    let _ = cancel.send(());
+                }
+                Ok(json!({}))
+            }
+            _ => Err(Error::method_not_found()),
+        }
+    }
+
+    fn open(&self, history: History, cwd: PathBuf) -> Result<Value> {
+        let state = State {
+            history,
+            model: self.default_model()?,
+            effort: None,
+            meter: Meter::new(None),
+        };
+        let options = config_options(&self.models, &state);
+        let id = state.history.id().to_owned();
+        let session = Arc::new(Session {
+            cwd,
+            state: AsyncMutex::new(state),
+            cancel: Mutex::new(None),
+        });
+        self.sessions.lock().unwrap().insert(id.clone(), session);
+        Ok(json!({"sessionId": id, "configOptions": options}))
+    }
+
+    fn new_session(&self, params: &Value) -> Result<Value> {
+        let cwd = absolute_dir(field(params, "cwd")?)?;
+        // Make sure a model exists before creating a file for the session.
+        self.default_model()?;
+        let history = History::create_in(&self.sessions_dir(), &cwd).map_err(failure)?;
+        self.open(history, cwd)
+    }
+
+    fn history_path(&self, id: &str) -> Result<PathBuf> {
+        let valid = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !valid {
+            return Err(invalid("Invalid session id"));
+        }
+        Ok(self.sessions_dir().join(format!("{id}.jsonl")))
+    }
+
+    fn load_session(&self, params: &Value, cx: &ConnectionTo<Client>) -> Result<Value> {
+        let id = field(params, "sessionId")?;
+        let cwd = absolute_dir(field(params, "cwd")?)?;
+        let path = self.history_path(id)?;
+        if !path.is_file() {
+            return Err(Error::resource_not_found(Some(id.to_owned())));
+        }
+        let history = History::open(&path).map_err(failure)?;
+        if history.cwd().is_some_and(|saved| saved != cwd) {
+            return Err(invalid(format!(
+                "Session {id} belongs to {}",
+                history.cwd().unwrap().display()
+            )));
+        }
+        for item in history.items() {
+            for update in replay(item) {
+                send_update(cx, id, update)?;
+            }
+        }
+        let mut response = self.open(history, cwd)?;
+        response.as_object_mut().unwrap().remove("sessionId");
+        Ok(response)
+    }
+
+    fn list_sessions(&self, params: &Value) -> Result<Value> {
+        let cwd = params["cwd"].as_str().map(PathBuf::from);
+        let mut found = Vec::new();
+        let entries = match std::fs::read_dir(self.sessions_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({"sessions": []}));
+            }
+            Err(error) => return Err(failure(error)),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            // A file that does not read as a history is not listed.
+            let Ok(history) = History::open(&path) else {
+                continue;
+            };
+            let Some(session_cwd) = history.cwd() else {
+                continue;
+            };
+            if cwd.as_deref().is_some_and(|wanted| wanted != session_cwd) {
+                continue;
+            }
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            let mut info = json!({"sessionId": history.id(), "cwd": session_cwd});
+            if let Some(title) = history.title() {
+                info["title"] = json!(title);
+            }
+            found.push((modified, info));
+        }
+        found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        Ok(json!({"sessions": found.into_iter().map(|(_, info)| info).collect::<Vec<_>>()}))
+    }
+
+    async fn set_config_option(&self, params: &Value) -> Result<Value> {
+        let session = self.session(params)?;
+        let mut state = session
+            .state
+            .try_lock()
+            .map_err(|_| invalid("Wait for the running prompt to finish"))?;
+        let value = field(params, "value")?;
+        match field(params, "configId")? {
+            "model" => {
+                if !self.models.iter().any(|m| m.value == value) {
+                    return Err(invalid(format!("Unknown model {value}")));
+                }
+                state.model = value.to_owned();
+            }
+            "effort" => {
+                state.effort = match value {
+                    "default" => None,
+                    other => Some(
+                        Effort::parse(other)
+                            .ok_or_else(|| invalid(format!("Unknown effort {other}")))?,
+                    ),
+                };
+            }
+            other => return Err(invalid(format!("Unknown option {other}"))),
+        }
+        Ok(json!({"configOptions": config_options(&self.models, &state)}))
+    }
+
+    async fn connect(&self, value: &str, cx: &ConnectionTo<Client>) -> Result<RigModel> {
+        let reference = self
+            .models
+            .iter()
+            .find(|m| m.value == value)
+            .map(|m| m.reference.as_str())
+            .ok_or_else(|| invalid(format!("Unknown model {value}")))?;
+        let mut connection = Connection::default();
+        if self.settings.managed_chatgpt && reference.starts_with("chatgpt/") {
+            let token = cx
+                .send_request(message(TOKEN_METHOD, json!({})))
+                .block_task()
+                .await
+                .map_err(|_| {
+                    Error::auth_required()
+                        .data("Could not obtain a ChatGPT token. Check the sign-in in Settings → Model providers.")
+                })?;
+            connection.api_key = token["access_token"].as_str().map(str::to_owned);
+            connection.account_id = token["account_id"].as_str().map(str::to_owned);
+            if connection.api_key.is_none() {
+                return Err(Error::auth_required().data("Agentworks returned no ChatGPT token"));
+            }
+        }
+        RigModel::connect(reference, &connection).map_err(failure)
+    }
+
+    async fn prompt(&self, params: &Value, cx: &ConnectionTo<Client>) -> Result<Value> {
+        let session = self.session(params)?;
+        let id = field(params, "sessionId")?.to_owned();
+        let text = prompt_text(&params["prompt"])?;
+        let mut state = session
+            .state
+            .try_lock()
+            .map_err(|_| invalid("A prompt is already running in this session"))?;
+        let model = self.connect(&state.model, cx).await?;
+        let window = provider::ModelPort::context_window(&model);
+        let mut agent = Agent::new(Arc::new(model), Tools::new(&session.cwd));
+        agent.effort = state.effort;
+        agent.meter = std::mem::replace(&mut state.meter, Meter::new(None));
+        agent.meter.window = window;
+
+        let (updates, mut received) = mpsc::unbounded_channel();
+        let forward = {
+            let cx = cx.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                while let Some(update) = received.recv().await {
+                    for update in live(&update) {
+                        if send_update(&cx, &id, update).is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+        };
+        let (cancel, cancelled) = oneshot::channel();
+        *session.cancel.lock().unwrap() = Some(cancel);
+        let state = &mut *state;
+        let result = tokio::select! {
+            result = agent.turn(&mut state.history, text, updates) => Some(result),
+            _ = cancelled => None,
+        };
+        session.cancel.lock().unwrap().take();
+        state.meter = agent.meter;
+        // The turn's sender is gone, so the forwarder drains and ends.
+        let _ = forward.await;
+        let stop = match result {
+            None => "cancelled",
+            Some(Ok(end)) => match end.finish {
+                Finish::Length => "max_tokens",
+                Finish::Stop | Finish::ToolCalls | Finish::Other(_) => "end_turn",
+            },
+            Some(Err(TurnError::TooManySteps(_))) => "max_turn_requests",
+            Some(Err(error)) => return Err(failure(error)),
+        };
+        Ok(json!({"stopReason": stop}))
+    }
+}
+
+fn absolute_dir(cwd: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(cwd);
+    if !path.is_absolute() {
+        return Err(invalid("cwd must be an absolute path"));
+    }
+    if !path.is_dir() {
+        return Err(invalid(format!("{cwd} is not a directory")));
+    }
+    Ok(path)
+}
+
+fn send_update(cx: &ConnectionTo<Client>, id: &str, update: Value) -> Result<()> {
+    cx.send_notification(message(
+        "session/update",
+        json!({"sessionId": id, "update": update}),
+    ))
+}
+
+/// The prompt's content as text. Embedded resources are inlined; links are
+/// passed as references for the model to open.
+fn prompt_text(blocks: &Value) -> Result<String> {
+    let blocks = blocks.as_array().ok_or_else(|| invalid("Missing prompt"))?;
+    let mut parts = Vec::new();
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("text") => parts.push(block["text"].as_str().unwrap_or_default().to_owned()),
+            Some("resource_link") => parts.push(format!(
+                "[Attached: {}]",
+                block["uri"].as_str().unwrap_or_default()
+            )),
+            Some("resource") => {
+                let resource = &block["resource"];
+                let uri = resource["uri"].as_str().unwrap_or_default();
+                match resource["text"].as_str() {
+                    Some(text) => parts.push(format!("<file uri=\"{uri}\">\n{text}\n</file>")),
+                    None => parts.push(format!("[Attached binary resource: {uri}]")),
+                }
+            }
+            Some(other) => {
+                return Err(invalid(format!(
+                    "This harness does not accept {other} content yet"
+                )));
+            }
+            None => return Err(invalid("A prompt block has no type")),
+        }
+    }
+    if parts.iter().all(|p| p.trim().is_empty()) {
+        return Err(invalid("The prompt is empty"));
+    }
+    Ok(parts.join("\n\n"))
+}
+
+fn config_options(models: &[ModelInfo], state: &State) -> Value {
+    let effort = state.effort.map_or("default", |effort| match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        Effort::Max => "max",
+    });
+    json!([
+        {
+            "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": state.model,
+            "options": models.iter().map(|m| json!({"value": m.value, "name": m.name, "description": m.reference})).collect::<Vec<_>>(),
+        },
+        {
+            "id": "effort", "name": "Reasoning effort", "category": "thought_level", "type": "select",
+            "currentValue": effort,
+            "options": EFFORTS.iter().map(|(value, name)| json!({"value": value, "name": name})).collect::<Vec<_>>(),
+        },
+    ])
+}
+
+fn text_chunk(kind: &str, text: &str) -> Value {
+    json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+}
+
+fn tool_title(name: &str, arguments: &Value) -> String {
+    let command = (name == tools::SHELL)
+        .then(|| arguments["command"].as_str())
+        .flatten();
+    match command {
+        Some(command) => {
+            let line = command.lines().next().unwrap_or_default();
+            match line.char_indices().nth(120) {
+                Some((cut, _)) => format!("{}…", &line[..cut]),
+                None if command.lines().nth(1).is_some() => format!("{line} …"),
+                None => line.to_owned(),
+            }
+        }
+        None => name.to_owned(),
+    }
+}
+
+fn tool_call(id: &str, name: &str, arguments: &Value, status: &str) -> Value {
+    json!({
+        "sessionUpdate": "tool_call", "toolCallId": id,
+        "title": tool_title(name, arguments),
+        "kind": if name == tools::SHELL { "execute" } else { "other" },
+        "status": status, "rawInput": arguments,
+    })
+}
+
+fn tool_result(id: &str, output: &str, is_error: bool) -> Value {
+    json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": id,
+        "status": if is_error { "failed" } else { "completed" },
+        "content": [{"type": "content", "content": {"type": "text", "text": output}}],
+    })
+}
+
+/// A live turn update as ACP session updates.
+fn live(update: &Update) -> Vec<Value> {
+    match update {
+        Update::Model(Event::Text(text)) => vec![text_chunk("agent_message_chunk", text)],
+        Update::Model(Event::Reasoning(text)) => vec![text_chunk("agent_thought_chunk", text)],
+        Update::Model(Event::ToolCall { .. }) => vec![],
+        Update::ToolStart {
+            id,
+            name,
+            arguments,
+        } => vec![tool_call(id, name, arguments, "in_progress")],
+        Update::ToolEnd {
+            id,
+            output,
+            is_error,
+        } => vec![tool_result(id, output, *is_error)],
+        Update::Meter(meter) => meter.window.map_or_else(Vec::new, |size| {
+            let mut update =
+                json!({"sessionUpdate": "usage_update", "used": meter.context, "size": size});
+            if meter.unpriced == 0 {
+                update["cost"] = json!({"amount": meter.cost, "currency": "USD"});
+            }
+            vec![update]
+        }),
+    }
+}
+
+/// A saved item as the session updates that show it again.
+fn replay(item: &Item) -> Vec<Value> {
+    match item {
+        Item::User { text } => vec![text_chunk("user_message_chunk", text)],
+        Item::Assistant { parts, .. } => parts
+            .iter()
+            .map(|part| match part {
+                Part::Text { text } => text_chunk("agent_message_chunk", text),
+                Part::Reasoning { text } => text_chunk("agent_thought_chunk", text),
+                Part::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => tool_call(id, name, arguments, "pending"),
+            })
+            .collect(),
+        Item::ToolResult {
+            call_id,
+            output,
+            is_error,
+            ..
+        } => vec![tool_result(call_id, output, *is_error)],
+        Item::Session { .. } | Item::Note { .. } => vec![],
+    }
+}
+
+/// Serve ACP on stdin and stdout until the client disconnects.
+pub async fn run() -> Result<()> {
+    run_with(Settings::from_env()).await
+}
+
+pub async fn run_with(settings: Settings) -> Result<()> {
+    let models = provider::available_models(settings.managed_chatgpt);
+    let server = Arc::new(Server {
+        settings,
+        models,
+        sessions: Mutex::default(),
+    });
+    let requests = server.clone();
+    let notifications = server.clone();
+    AgentRole
+        .builder()
+        .name("agentworks-harness")
+        .on_receive_request(
+            async move |request: UntypedMessage, responder, cx| {
+                let server = requests.clone();
+                let client = cx.clone();
+                cx.spawn(async move {
+                    responder.respond_with_result(
+                        server
+                            .request(&request.method, request.params, &client)
+                            .await,
+                    )
+                })
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |notification: UntypedMessage, _cx| {
+                if notification.method == "session/cancel"
+                    && let Ok(session) = notifications.session(&notification.params)
+                    && let Some(cancel) = session.cancel.lock().unwrap().take()
+                {
+                    let _ = cancel.send(());
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(Stdio::new(), move |cx: ConnectionTo<Client>| async move {
+            cx.incoming_closed().await;
+            Ok(())
+        })
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn prompts_inline_resources_and_reject_images() {
+        let text = prompt_text(&json!([
+            {"type": "text", "text": "Review this"},
+            {"type": "resource", "resource": {"uri": "file:///a.rs", "text": "fn a() {}"}},
+            {"type": "resource_link", "uri": "file:///b.rs", "name": "b.rs"},
+        ]))
+        .unwrap();
+        assert_eq!(
+            text,
+            "Review this\n\n<file uri=\"file:///a.rs\">\nfn a() {}\n</file>\n\n[Attached: file:///b.rs]"
+        );
+        assert!(
+            prompt_text(&json!([{"type": "image", "data": "", "mimeType": "image/png"}])).is_err()
+        );
+        assert!(prompt_text(&json!([{"type": "text", "text": "  "}])).is_err());
+    }
+
+    #[test]
+    fn replays_a_saved_exchange() {
+        let items = [
+            Item::Session {
+                id: "s".into(),
+                cwd: None,
+            },
+            Item::User { text: "hi".into() },
+            Item::Assistant {
+                parts: vec![
+                    Part::Reasoning {
+                        text: "think".into(),
+                    },
+                    Part::ToolCall {
+                        id: "c1".into(),
+                        name: tools::SHELL.into(),
+                        arguments: json!({"command": "ls -la\necho done"}),
+                    },
+                ],
+                native: None,
+            },
+            Item::ToolResult {
+                call_id: "c1".into(),
+                name: tools::SHELL.into(),
+                output: "exit status: 1".into(),
+                is_error: true,
+            },
+            Item::Note {
+                text: "[meter]".into(),
+            },
+        ];
+        let updates: Vec<Value> = items.iter().flat_map(replay).collect();
+        let kinds: Vec<&str> = updates
+            .iter()
+            .map(|u| u["sessionUpdate"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "user_message_chunk",
+                "agent_thought_chunk",
+                "tool_call",
+                "tool_call_update"
+            ]
+        );
+        assert_eq!(updates[2]["title"], "ls -la …");
+        assert_eq!(updates[2]["kind"], "execute");
+        assert_eq!(updates[3]["status"], "failed");
+    }
+
+    #[test]
+    fn usage_reports_cost_only_when_every_call_was_priced() {
+        let mut meter = Meter::new(Some(1000));
+        meter.record(&provider::Usage {
+            input: 90,
+            output: 10,
+            cost: Some(0.5),
+            ..Default::default()
+        });
+        let update = live(&Update::Meter(meter.clone()));
+        assert_eq!(update[0]["used"], 100);
+        assert_eq!(update[0]["size"], 1000);
+        assert_eq!(update[0]["cost"]["amount"], 0.5);
+        meter.record(&provider::Usage::default());
+        let update = live(&Update::Meter(meter));
+        assert!(update[0].get("cost").is_none());
+    }
+
+    #[test]
+    fn config_options_name_the_current_choices() {
+        let models = vec![ModelInfo {
+            value: "gpt-5.6-sol".into(),
+            reference: "chatgpt/gpt-5.6-sol".into(),
+            name: "GPT-5.6 Sol".into(),
+        }];
+        let state = State {
+            history: History::in_memory(),
+            model: "gpt-5.6-sol".into(),
+            effort: Some(Effort::High),
+            meter: Meter::new(None),
+        };
+        let options = config_options(&models, &state);
+        assert_eq!(options[0]["category"], "model");
+        assert_eq!(options[0]["currentValue"], "gpt-5.6-sol");
+        assert_eq!(
+            options[0]["options"][0]["description"],
+            "chatgpt/gpt-5.6-sol"
+        );
+        assert_eq!(options[1]["category"], "thought_level");
+        assert_eq!(options[1]["currentValue"], "high");
+    }
+
+    #[test]
+    fn session_ids_cannot_leave_the_sessions_directory() {
+        let server = Server {
+            settings: Settings {
+                home: PathBuf::from("/h"),
+                managed_chatgpt: false,
+                default_model: None,
+                unsupported_profile: None,
+            },
+            models: vec![],
+            sessions: Mutex::default(),
+        };
+        assert!(server.history_path("../etc/passwd").is_err());
+        assert!(server.history_path("a/b").is_err());
+        assert_eq!(
+            server.history_path("44b50f91-6b32").unwrap(),
+            Path::new("/h/sessions/44b50f91-6b32.jsonl")
+        );
+    }
+}

@@ -111,6 +111,16 @@ Session permission modes advertised by the native harness appear beside the mode
 
 Goose is linked into the Agentworks binary and runs through its `goose-acp` entry point. Use **Settings → Model providers** to add an OpenAI-compatible connection once and choose its **Available on hosts**, then select it when creating a Goose session. Host environment configuration remains available. See [embedded Goose setup](RUST-GOOSE-ACP.md) for OpenAI-compatible endpoints, storage, remote execution, and verification.
 
+## Agentworks harness (experimental)
+
+Agentworks' own minimal coding agent (`crates/agentworks-harness`), in the vein of Freehand and mini-harness: a short system prompt, a shell tool (bash, or PowerShell on Windows), append-only history, and a meter line after each model call showing context, tokens, cache use, cost and elapsed time. It is built into the binary and runs through its `harness-acp` entry point, so there is nothing to install. Models are reached through [Rig](https://github.com/0xPlaygrounds/rig) (`rig-core`, pinned), behind the harness's own `ModelPort` trait.
+
+When creating a session, choose a **ChatGPT** model provider from Settings → Model providers. Each turn then asks the server for a fresh access token, and the model picker lists the ChatGPT plan's models. Alternatively, choose host environment configuration: the picker then lists the models of every provider whose API key is set on the host, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, named `vendor/model`. OpenAI-compatible and Claude Code profiles are refused for now. Reasoning effort is a second session option.
+
+Sessions are JSONL files under `.agentworks/harness/sessions/`, or under `AGENTWORKS_HARNESS_HOME`. Each file starts with the session's id and working directory. Assistant replies keep the provider's native items, so encrypted reasoning replays exactly after a restart. The session id is also the prompt-cache key, so a resumed session keeps its cache. Loading a session replays it; listing filters by directory. Cancelling kills the running command's whole process group. Calls a cancelled turn left open are answered as cancelled before the next turn.
+
+Not yet: permission prompts (commands run without asking), roles, MCP servers, background tasks and subagents, images, and process-group cleanup on Windows. For a quick check outside Agentworks, the crate's development CLI runs one turn in a terminal with keys from the environment: `cargo run -p agentworks-harness -- --model anthropic/claude-sonnet-5-5 --session /tmp/s.jsonl "prompt"`.
+
 ## Antigravity (official ACP)
 
 Install the official Antigravity CLI on each execution host and sign in once with `agy`. Select **Antigravity** when creating a session. Agentworks launches `agy acp`, reuses the native credential store, and saves the ACP session ID for resume. No conversation ID scraping is needed. Set `AGENTWORKS_ANTIGRAVITY_PATH` to select another CLI executable; remote hosts need an updated Agentworks worker.

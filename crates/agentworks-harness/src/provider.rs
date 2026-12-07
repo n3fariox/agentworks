@@ -4,7 +4,7 @@
 use crate::history::{Item, Part};
 use futures::{StreamExt, future::BoxFuture};
 use rig_core::{
-    catalog::Catalog,
+    catalog::{Catalog, Connector, ModelSpec},
     completion::{
         CompletionRequest, ToolDefinition,
         message::{
@@ -137,6 +137,54 @@ pub struct Connection {
     pub account_id: Option<String>,
     /// An OpenAI-compatible or self-hosted endpoint.
     pub base_url: Option<String>,
+}
+
+/// A model a session can pick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// What the session's model option names it by.
+    pub value: String,
+    /// `vendor/model`, as [`RigModel::connect`] takes it.
+    pub reference: String,
+    pub name: String,
+}
+
+impl ModelInfo {
+    fn of(spec: &ModelSpec, bare: bool) -> Self {
+        let reference = format!("{}/{}", spec.provider.vendor(), spec.id);
+        Self {
+            value: if bare {
+                spec.id.clone()
+            } else {
+                reference.clone()
+            },
+            reference,
+            name: spec.display_name.clone(),
+        }
+    }
+}
+
+/// The tool-calling models a session can pick. Bound to a ChatGPT sign-in,
+/// it is the ChatGPT plan's models, named by their bare ids as the sign-in's
+/// profile names them. Otherwise it is the models of providers with a key in
+/// the environment, named `vendor/model`; local servers that need no key are
+/// left out, since the catalog lists models they may not have installed.
+pub fn available_models(chatgpt: bool) -> Vec<ModelInfo> {
+    if chatgpt {
+        return Catalog::builtin()
+            .iter()
+            .filter(|spec| spec.provider.vendor() == "chatgpt" && spec.tools && !spec.deprecated)
+            .map(|spec| ModelInfo::of(spec, true))
+            .collect();
+    }
+    let mut seen = std::collections::HashSet::new();
+    Connector::default()
+        .reachable()
+        .into_iter()
+        .filter(|spec| !spec.deprecated && spec.provider.requires_credential())
+        .map(|spec| ModelInfo::of(spec, false))
+        .filter(|model| seen.insert(model.reference.clone()))
+        .collect()
 }
 
 /// A model reached through Rig.

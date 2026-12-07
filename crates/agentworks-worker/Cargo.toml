@@ -19,6 +19,7 @@ agentworks-claude-acp = { path = "../agentworks-claude-acp" }
 agentworks-codex-acp = { path = "../agentworks-codex-acp" }
 agentworks-demo-acp = { path = "../agentworks-demo-acp" }
 agentworks-goose-acp = { path = "../agentworks-goose-acp", optional = true }
+agentworks-harness = { path = "../agentworks-harness" }
 agentworks-runtime = { path = "../agentworks-runtime" }
 agentworks-secrets = { path = "../agentworks-secrets", default-features = false }
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }

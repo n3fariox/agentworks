@@ -74,8 +74,9 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
     const id=testHost();$('model-provider-test-host').textContent=id?`Connection checks run from ${hostName(id)}.`:'Select a connected host to test the connection. Offline hosts can still be enabled.';
   }
   const message=text=>$('model-provider-message').textContent=text;
-  // Goose takes any profile; OpenCode takes OpenAI-compatible endpoints in place of its free models.
-  const harness=()=>$('provider').value,usesProfiles=()=>['goose','opencode'].includes(harness());
+  // Goose takes any profile; OpenCode takes OpenAI-compatible endpoints in place of its free models;
+  // the Agentworks harness takes ChatGPT sign-ins only, so far.
+  const harness=()=>$('provider').value,usesProfiles=()=>['goose','opencode','harness'].includes(harness());
   const selection=()=>usesProfiles()?$('create-model-provider').value||null:null;
   const profile=()=>profiles.find(p=>p.id===selection());
   function draft(){return {
@@ -152,9 +153,10 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
   async function loadSettings(){closeEditor();message('');await refreshProviders();}
   async function loadCreate(preferred){
     const generation=++createGeneration,select=$('create-model-provider');
-    const opencode=harness()==='opencode';
-    // The saved default provider is a Goose setting; OpenCode starts on its free models.
-    const previous=preferred===undefined?(opencode?'':getDefault()===null?'':getDefault()??select.value):preferred;
+    const opencode=harness()==='opencode',own=harness()==='harness';
+    // The saved default provider is a Goose setting; OpenCode starts on its free models and the
+    // Agentworks harness on host keys unless a provider is chosen.
+    const previous=preferred===undefined?(opencode||own?'':getDefault()===null?'':getDefault()??select.value):preferred;
     const fallback=opencode?'OpenCode free models':'Host environment configuration';
     $('create-model-provider-field').hidden=!usesProfiles();
     if(!usesProfiles()){profiles=[];return;}
@@ -162,12 +164,12 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
     select.replaceChildren(new Option('Loading providers…',''));profiles=[];selectionChanged();
     try{
       const result=await api(endpoint(selectedHost));if(generation!==createGeneration)return;
-      profiles=result.profiles.filter(p=>!opencode||p.kind==='openai-compatible');select.replaceChildren(new Option(fallback,''));
+      profiles=result.profiles.filter(p=>opencode?p.kind==='openai-compatible':own?p.kind==='chatgpt_codex':true);select.replaceChildren(new Option(fallback,''));
       for(const p of profiles)select.append(new Option(p.name,p.id));
-      const unavailableDefault=!opencode&&previous&&previous===getDefault()&&!profiles.some(p=>p.id===previous);
-      select.value=previous&&profiles.some(p=>p.id===previous)?previous:opencode||unavailableDefault||preferred!==undefined||getDefault()===null?'':profiles[0]?.id||'';
+      const unavailableDefault=!opencode&&!own&&previous&&previous===getDefault()&&!profiles.some(p=>p.id===previous);
+      select.value=previous&&profiles.some(p=>p.id===previous)?previous:own?profiles[0]?.id||'':opencode||unavailableDefault||preferred!==undefined||getDefault()===null?'':profiles[0]?.id||'';
       select.setCustomValidity('');
-      $('create-model-provider-note').textContent=opencode?(profiles.length?'A provider replaces OpenCode’s free models with that endpoint’s models. OpenAI-compatible providers only.':'Add an OpenAI-compatible provider in Settings → Model providers to use it with OpenCode.'):unavailableDefault?'Saved default provider is unavailable on this host; using host environment configuration.':profiles.length?'Connection profiles are managed in Settings → Model providers.':'Add a provider in Settings, or use Goose configuration from this host’s environment.';
+      $('create-model-provider-note').textContent=opencode?(profiles.length?'A provider replaces OpenCode’s free models with that endpoint’s models. OpenAI-compatible providers only.':'Add an OpenAI-compatible provider in Settings → Model providers to use it with OpenCode.'):unavailableDefault?'Saved default provider is unavailable on this host; using host environment configuration.':profiles.length?'Connection profiles are managed in Settings → Model providers.':own?'Add a ChatGPT provider in Settings, or use API keys from this host’s environment.':'Add a provider in Settings, or use Goose configuration from this host’s environment.';
     }catch(e){if(generation!==createGeneration)return;select.replaceChildren(new Option(fallback,''));$('create-model-provider-note').textContent=e.message;}
     finally{if(generation===createGeneration){select.disabled=false;selectionChanged();}}
   }

@@ -29,7 +29,7 @@ size, the tokens and cost so far, and the elapsed time. When the task is done, r
 calling a tool: that reply ends the turn, so say what was produced and where.";
 
 /// What a turn reports while it runs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Update {
     Model(Event),
     ToolStart {
@@ -42,7 +42,8 @@ pub enum Update {
         output: String,
         is_error: bool,
     },
-    Meter(String),
+    /// The meter after a model call; its [`Meter::line`] is what the model reads.
+    Meter(Meter),
 }
 
 #[derive(Debug)]
@@ -219,7 +220,7 @@ impl Agent {
             history.push(reply.item)?;
             if calls.is_empty() {
                 let line = self.meter.line();
-                let _ = updates.send(Update::Meter(line.clone()));
+                let _ = updates.send(Update::Meter(self.meter.clone()));
                 history.push(Item::Note { text: line })?;
                 return Ok(TurnEnd {
                     finish: reply.finish,
@@ -250,7 +251,7 @@ impl Agent {
                 })?;
             }
             let line = self.meter.line();
-            let _ = updates.send(Update::Meter(line.clone()));
+            let _ = updates.send(Update::Meter(self.meter.clone()));
             history.push(Item::Note { text: line })?;
         }
         Err(Error::TooManySteps(self.max_steps))

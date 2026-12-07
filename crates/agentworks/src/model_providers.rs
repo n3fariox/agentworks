@@ -129,8 +129,10 @@ pub async fn selected(
     let Some(id) = id else {
         return Ok(None);
     };
-    if !matches!(provider, "goose" | "opencode") {
-        return Err(bad("Model provider profiles require Goose or OpenCode"));
+    if !matches!(provider, "goose" | "opencode" | "harness") {
+        return Err(bad(
+            "Model provider profiles require Goose, OpenCode or the Agentworks harness",
+        ));
     }
     profiles::authorize(id, host).map_err(bad)?;
     if provider == "opencode" && !is_endpoint_profile(id) {
@@ -139,12 +141,23 @@ pub async fn selected(
         ));
     }
     let all = profiles::dispatch(&json!({"operation":"list"})).map_err(bad)?;
-    Ok(all["profiles"]
+    let profile = all["profiles"]
         .as_array()
         .unwrap()
         .iter()
         .find(|p| p["id"] == id)
-        .cloned())
+        .cloned();
+    // The harness reaches ChatGPT through the server's token; other kinds are Goose's.
+    if provider == "harness"
+        && profile
+            .as_ref()
+            .is_some_and(|p| p["kind"] != "chatgpt_codex")
+    {
+        return Err(bad(
+            "The Agentworks harness can only use ChatGPT model providers so far",
+        ));
+    }
+    Ok(profile)
 }
 
 /// Whether a saved profile is an OpenAI-compatible endpoint, whose own `/models`

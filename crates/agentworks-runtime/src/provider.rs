@@ -137,7 +137,7 @@ pub fn installed(provider: &str) -> bool {
             || find_executable(executable, std::env::var_os("PATH").as_deref()).is_some();
     }
     match provider {
-        "demo" => true,
+        "demo" | "harness" => true,
         "goose" => cfg!(feature = "goose"),
         "opencode" => opencode_path().is_some(),
         "antigravity" => antigravity_path().is_some(),
@@ -221,6 +221,21 @@ pub fn agent_config(provider: &str, api_key_mode: bool, host_profile: bool) -> A
             config = config.env("GOOSE_PATH_ROOT", root.to_string_lossy());
         }
         config
+    } else if provider == "harness" {
+        let mut config = AcpAgentConfig::new(std::env::current_exe().expect("executable path"))
+            .arg("harness-acp");
+        if !host_profile && std::env::var_os("AGENTWORKS_HARNESS_HOME").is_none() {
+            let home = runtime_root().join(".agentworks/harness");
+            let home = if home.is_absolute() {
+                home
+            } else {
+                std::env::current_dir()
+                    .expect("working directory")
+                    .join(home)
+            };
+            config = config.env("AGENTWORKS_HARNESS_HOME", home.to_string_lossy());
+        }
+        config
     } else if provider == "antigravity" {
         AcpAgentConfig::new(antigravity_path().unwrap_or_else(|| "agy".into()))
             .arg("acp")
@@ -292,7 +307,7 @@ pub fn prepare(provider: &str) -> std::io::Result<()> {
         for dir in ["data", "cache", "state", "config"] {
             std::fs::create_dir_all(runtime_root().join(".agentworks/opencode").join(dir))?;
         }
-    } else if !matches!(provider, "demo" | "goose" | "antigravity") && use_api_key() {
+    } else if !matches!(provider, "demo" | "goose" | "harness" | "antigravity") && use_api_key() {
         std::fs::create_dir_all(
             runtime_root()
                 .join(".agentworks")

@@ -254,6 +254,7 @@ dependencies = [
 name = "agentworks-harness"
 version = "0.1.0"
 dependencies = [
+ "agent-client-protocol 3.4.0",
  "futures",
  "libc",
  "rig-core",
@@ -368,6 +369,7 @@ dependencies = [
  "agentworks-codex-acp",
  "agentworks-demo-acp",
  "agentworks-goose-acp",
+ "agentworks-harness",
  "agentworks-runtime",
  "agentworks-secrets",
  "rmcp",

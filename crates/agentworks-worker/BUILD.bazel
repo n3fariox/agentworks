@@ -10,6 +10,7 @@ _WORKSPACE_DEPS = [
     "//crates/agentworks-codex-acp",
     "//crates/agentworks-demo-acp",
     "//crates/agentworks-goose-acp",
+    "//crates/agentworks-harness",
     "//crates/agentworks-runtime",
     "//crates/agentworks-secrets",
 ]

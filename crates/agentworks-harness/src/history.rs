@@ -18,7 +18,12 @@ use std::{
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Item {
     /// The session's identity; the first line of every history file.
-    Session { id: String },
+    Session {
+        id: String,
+        /// The working directory the session belongs to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
     /// What the person typed.
     User { text: String },
     /// One model reply.
@@ -76,6 +81,7 @@ impl Item {
 #[derive(Debug)]
 pub struct History {
     id: String,
+    cwd: Option<PathBuf>,
     items: Vec<Item>,
     file: Option<PathBuf>,
 }
@@ -88,10 +94,31 @@ impl History {
     pub fn in_memory() -> Self {
         let id = new_id();
         Self {
-            items: vec![Item::Session { id: id.clone() }],
+            items: vec![Item::Session {
+                id: id.clone(),
+                cwd: None,
+            }],
             id,
+            cwd: None,
             file: None,
         }
+    }
+
+    /// Start a new session for `cwd`, saved as `<dir>/<id>.jsonl`.
+    pub fn create_in(dir: &Path, cwd: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let id = new_id();
+        let mut history = Self {
+            file: Some(dir.join(format!("{id}.jsonl"))),
+            id: id.clone(),
+            cwd: Some(cwd.to_owned()),
+            items: Vec::new(),
+        };
+        history.push(Item::Session {
+            id,
+            cwd: Some(cwd.to_owned()),
+        })?;
+        Ok(history)
     }
 
     /// Open `path`, loading the items already saved there, or start a new
@@ -104,8 +131,9 @@ impl History {
             Err(error) => return Err(error),
         };
         match items.first() {
-            Some(Item::Session { id }) => Ok(Self {
+            Some(Item::Session { id, cwd }) => Ok(Self {
                 id: id.clone(),
+                cwd: cwd.clone(),
                 items,
                 file: Some(path),
             }),
@@ -116,11 +144,13 @@ impl History {
             None => {
                 let mut history = Self {
                     id: new_id(),
+                    cwd: None,
                     items: Vec::new(),
                     file: Some(path),
                 };
                 history.push(Item::Session {
                     id: history.id.clone(),
+                    cwd: None,
                 })?;
                 Ok(history)
             }
@@ -136,6 +166,18 @@ impl History {
         &self.items
     }
 
+    pub fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
+    /// The first thing the person typed, for listings.
+    pub fn title(&self) -> Option<String> {
+        self.items.iter().find_map(|item| match item {
+            Item::User { text } => Some(title_of(text)),
+            _ => None,
+        })
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.file.as_deref()
     }
@@ -149,6 +191,18 @@ impl History {
         }
         self.items.push(item);
         Ok(())
+    }
+}
+
+fn title_of(text: &str) -> String {
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    match line.char_indices().nth(80) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_owned(),
     }
 }
 
@@ -215,6 +269,24 @@ mod tests {
         assert_eq!(&reopened.items()[1..], items.as_slice());
         let calls: Vec<_> = reopened.items()[2].tool_calls().collect();
         assert_eq!(calls, vec![("call_1", "bash", &json!({"command": "ls"}))]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn creates_sessions_with_their_directory_and_title() {
+        let dir = std::env::temp_dir().join(format!("aw-harness-create-{}", std::process::id()));
+        let mut history = History::create_in(&dir, Path::new("/work/repo")).unwrap();
+        history
+            .push(Item::User {
+                text: format!("\n  fix the {} bug\nmore", "x".repeat(90)),
+            })
+            .unwrap();
+        let path = dir.join(format!("{}.jsonl", history.id()));
+        let reopened = History::open(&path).unwrap();
+        assert_eq!(reopened.cwd(), Some(Path::new("/work/repo")));
+        let title = reopened.title().unwrap();
+        assert!(title.starts_with("fix the xxx") && title.ends_with('…'));
+        assert_eq!(title.chars().count(), 81);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

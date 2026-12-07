@@ -206,13 +206,16 @@ fn profile_agent(
         .envs(base.environment().clone());
     let config = if let Some(connection) = connection {
         match provider {
-            "goose" => {
+            // The Agentworks harness reads a ChatGPT profile from Goose's settings.
+            "goose" | "harness" => {
                 agentworks_runtime::model_providers::configure_connection(config, connection)?
             }
             "opencode" => {
                 agentworks_runtime::model_providers::configure_opencode(config, connection)?
             }
-            _ => return Err("Model profiles require Goose or OpenCode".into()),
+            _ => {
+                return Err("Model profiles require Goose, OpenCode or the Agentworks harness".into());
+            }
         }
     } else {
         config
@@ -1503,7 +1506,8 @@ async fn codex_token(
     request: &agent_client_protocol::UntypedMessage,
 ) -> Result<Value, agent_client_protocol::Error> {
     use agent_client_protocol::Error;
-    if request.method != agentworks_runtime::codex_auth::TOKEN_METHOD || session.provider != "goose"
+    if request.method != agentworks_runtime::codex_auth::TOKEN_METHOD
+        || !matches!(session.provider.as_str(), "goose" | "harness")
     {
         return Err(Error::method_not_found());
     }

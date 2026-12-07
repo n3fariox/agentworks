@@ -50,6 +50,13 @@ pub async fn dispatch(args: &[String]) -> Option<Result<(), Box<dyn Error>>> {
             }
             std::process::exit(i32::from(result.is_err()));
         }
+        "harness-acp" => {
+            let result = agentworks_harness::acp::run().await;
+            if let Err(error) = &result {
+                eprintln!("agentworks harness-acp: {error}");
+            }
+            std::process::exit(i32::from(result.is_err()));
+        }
         "demo-acp" => {
             let result = agentworks_demo_acp::run().await;
             if let Err(error) = &result {

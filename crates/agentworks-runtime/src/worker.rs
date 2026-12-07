@@ -544,9 +544,16 @@ async fn run_process(
         let connection = serde_json::from_value(request["modelConnection"].clone())
             .map_err(|_| "Invalid model provider connection")?;
         match provider {
-            "goose" => crate::model_providers::configure_connection(config, connection)?,
+            // The Agentworks harness reads a ChatGPT profile from Goose's settings.
+            "goose" | "harness" => {
+                crate::model_providers::configure_connection(config, connection)?
+            }
             "opencode" => crate::model_providers::configure_opencode(config, connection)?,
-            _ => return Err("Model profiles require the Goose or OpenCode harness".into()),
+            _ => {
+                return Err(
+                    "Model profiles require the Goose, OpenCode or Agentworks harness".into(),
+                );
+            }
         }
     } else if request["modelProvider"].is_string() {
         return Err("Update the server to use shared model providers".into());
