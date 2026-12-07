@@ -246,7 +246,7 @@ impl Server {
             "session/close" => {
                 let id = field(&params, "sessionId")?;
                 if let Some(session) = self.sessions.lock().unwrap().remove(id) {
-                    session.tasks.stop_all();
+                    session.tasks.close();
                     if let Some(cancel) = session.cancel.lock().unwrap().take() {
                         let _ = cancel.send(());
                     }

@@ -21,6 +21,10 @@ const RESULT_TAIL: usize = 4_000;
 const MAX_WAIT: Duration = Duration::from_secs(600);
 /// The most tasks one session runs at once.
 pub const MAX_RUNNING: usize = 16;
+/// Finished tasks a session keeps, with their logs; older ones are pruned.
+pub const MAX_FINISHED: usize = 32;
+/// The most bytes the logs of a session's finished tasks keep.
+pub const MAX_FINISHED_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -87,6 +91,15 @@ pub struct Tasks {
     dir: PathBuf,
     inner: Mutex<Inner>,
     finished: Notify,
+    max_finished: usize,
+    max_finished_bytes: u64,
+}
+
+/// Whether `name` is a task log this module writes (`t<n>.log`).
+fn is_log(name: &str) -> bool {
+    name.strip_suffix(".log")
+        .and_then(|id| id.strip_prefix('t'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_id(id: &str) -> Option<u64> {
@@ -133,12 +146,74 @@ pub fn tail(path: &Path, chars: usize) -> String {
 
 impl Tasks {
     /// Tasks whose output files go in `dir`.
+    /// Tasks whose logs go in `dir`. Logs an earlier process left there are
+    /// deleted: their tasks are not restored.
     pub fn new(dir: impl Into<PathBuf>) -> Arc<Self> {
-        Arc::new(Self {
+        Self::with_retention(dir, MAX_FINISHED, MAX_FINISHED_BYTES)
+    }
+
+    fn with_retention(
+        dir: impl Into<PathBuf>,
+        max_finished: usize,
+        max_finished_bytes: u64,
+    ) -> Arc<Self> {
+        let tasks = Self {
             dir: dir.into(),
             inner: Mutex::default(),
             finished: Notify::new(),
-        })
+            max_finished,
+            max_finished_bytes,
+        };
+        tasks.remove_logs();
+        Arc::new(tasks)
+    }
+
+    /// Delete every task log in the directory.
+    fn remove_logs(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_some_and(is_log) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+
+    /// Stop every task and delete the logs: the session is closing.
+    pub fn close(&self) {
+        self.stop_all();
+        self.inner.lock().unwrap().tasks.clear();
+        self.remove_logs();
+    }
+
+    /// Keep at most `max_finished` finished tasks and `max_finished_bytes`
+    /// of their logs, dropping the oldest, those the model was told about
+    /// first, and deleting their logs.
+    fn prune(&self, inner: &mut Inner) {
+        let size = |task: &Task| std::fs::metadata(&task.output).map_or(0, |m| m.len());
+        loop {
+            let finished: Vec<(u64, bool, u64)> = inner
+                .tasks
+                .iter()
+                .filter(|(_, task)| task.state != State::Running)
+                .map(|(n, task)| (*n, task.delivered, size(task)))
+                .collect();
+            let bytes: u64 = finished.iter().map(|(_, _, b)| b).sum();
+            if finished.len() <= self.max_finished && bytes <= self.max_finished_bytes {
+                return;
+            }
+            let oldest = finished
+                .iter()
+                .find(|(_, delivered, _)| *delivered)
+                .or(finished.first())
+                .map(|(n, _, _)| *n);
+            let Some(task) = oldest.and_then(|n| inner.tasks.remove(&n)) else {
+                return;
+            };
+            let _ = std::fs::remove_file(&task.output);
+        }
     }
 
     /// Send task events to `events` from now on.
@@ -246,6 +321,7 @@ impl Tasks {
             summary: task.result.clone(),
         };
         Self::emit(&inner, event);
+        self.prune(&mut inner);
         drop(inner);
         self.finished.notify_waiters();
     }
@@ -523,6 +599,108 @@ mod tests {
         assert!(tasks.start("shell", "now fits", "c", slow).is_ok());
         tasks.stop_all();
         std::fs::remove_dir_all(dir("cap")).ok();
+    }
+
+    /// A task that writes `bytes` to its log and finishes.
+    fn writer(
+        bytes: usize,
+    ) -> impl FnOnce(String, PathBuf) -> std::pin::Pin<Box<dyn Future<Output = (State, String)> + Send>>
+    {
+        move |_, path| {
+            Box::pin(async move {
+                std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+                (State::Completed, String::new())
+            })
+        }
+    }
+
+    async fn settle(tasks: &Tasks) {
+        while tasks.running() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn logs(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort_by_key(|n| {
+            n.trim_start_matches('t')
+                .trim_end_matches(".log")
+                .parse::<u64>()
+                .unwrap_or(0)
+        });
+        names
+    }
+
+    #[tokio::test]
+    async fn finished_tasks_and_their_logs_are_pruned_oldest_first() {
+        let path = dir("retain");
+        let tasks = Tasks::with_retention(&path, 4, u64::MAX);
+        for _ in 0..10 {
+            tasks.start("shell", "w", "c", writer(10)).unwrap();
+            settle(&tasks).await;
+        }
+        assert_eq!(logs(&path), ["t7.log", "t8.log", "t9.log", "t10.log"]);
+        assert_eq!(
+            tasks
+                .handle(&json!({"action": "list"}))
+                .await
+                .text
+                .lines()
+                .count(),
+            4
+        );
+        std::fs::remove_dir_all(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn log_bytes_are_bounded_and_told_tasks_go_first() {
+        let path = dir("bytes");
+        let tasks = Tasks::with_retention(&path, 100, 250);
+        tasks.start("shell", "a", "c", writer(100)).unwrap();
+        settle(&tasks).await;
+        tasks.start("shell", "b", "c", writer(100)).unwrap();
+        settle(&tasks).await;
+        // The model hears of t1 and t2; t3 is still news when t4 pushes past 250 bytes.
+        assert_eq!(tasks.take_finished().len(), 2);
+        tasks.start("shell", "c", "c", writer(100)).unwrap();
+        settle(&tasks).await;
+        assert_eq!(logs(&path), ["t2.log", "t3.log"]);
+        tasks.start("shell", "d", "c", writer(100)).unwrap();
+        settle(&tasks).await;
+        assert_eq!(logs(&path), ["t3.log", "t4.log"]);
+        std::fs::remove_dir_all(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn reopening_removes_stale_logs_and_closing_removes_all() {
+        let path = dir("stale");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("t7.log"), "old").unwrap();
+        std::fs::write(path.join("notes.txt"), "not ours").unwrap();
+        let tasks = Tasks::new(&path);
+        assert_eq!(logs(&path), ["notes.txt"]);
+        tasks
+            .start("shell", "slow", "c", |_, log| async move {
+                std::fs::write(&log, "running").unwrap();
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                (State::Completed, String::new())
+            })
+            .unwrap();
+        tasks.start("shell", "w", "c", writer(5)).unwrap();
+        while logs(&path).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tasks.close();
+        assert_eq!(tasks.running(), 0);
+        assert_eq!(logs(&path), ["notes.txt"]);
+        std::fs::remove_dir_all(&path).ok();
     }
 
     #[tokio::test]

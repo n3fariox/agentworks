@@ -26,7 +26,7 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Bytes kept from each end of a foreground command's stdout and stderr.
 const CAPTURE_EDGE: usize = 64 * 1024;
 /// The most a background task's log file holds.
-pub const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// Bytes of a background task's output kept in memory for its result.
 const RESULT_EDGE: usize = 8 * 1024;
 /// Longest output kept in the conversation; the middle is cut.
@@ -48,7 +48,7 @@ fn shell_spec(background: bool) -> ToolSpec {
         description.push_str(
             " With background: true it returns at once and runs as a background task \
              (servers, watchers, long builds), with no timeout; you are told when it ends. \
-             Its log keeps the first 16 MiB of output.",
+             Its log keeps the first 4 MiB of output.",
         );
         properties["background"] = json!({"type": "boolean"});
     }
