@@ -19,6 +19,8 @@ use tokio::{
 pub const TASKS: &str = "tasks";
 const RESULT_TAIL: usize = 4_000;
 const MAX_WAIT: Duration = Duration::from_secs(600);
+/// The most tasks one session runs at once.
+pub const MAX_RUNNING: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -105,17 +107,28 @@ fn error(text: impl Into<String>) -> Output {
     }
 }
 
-/// The end of a file's text, for results.
+/// The end of a file's text, reading at most four bytes per character.
 pub fn tail(path: &Path, chars: usize) -> String {
-    let text = std::fs::read(path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
-    let count = text.chars().count();
-    if count <= chars {
-        return text;
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let length = file.metadata().map_or(0, |m| m.len());
+    let start = length.saturating_sub(chars as u64 * 4);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file.take(chars as u64 * 4).read_to_end(&mut bytes).is_err()
+    {
+        return String::new();
     }
-    let tail: String = text.chars().skip(count - chars).collect();
-    format!("[... {} characters before]\n{tail}", count - chars)
+    let text = String::from_utf8_lossy(&bytes);
+    let count = text.chars().count();
+    let text: String = text.chars().skip(count.saturating_sub(chars)).collect();
+    if start > 0 || count > chars {
+        format!("[... earlier output not shown]\n{text}")
+    } else {
+        text
+    }
 }
 
 impl Tasks {
@@ -153,6 +166,16 @@ impl Tasks {
     {
         std::fs::create_dir_all(&self.dir)?;
         let mut inner = self.inner.lock().unwrap();
+        let running = inner
+            .tasks
+            .values()
+            .filter(|task| task.state == State::Running)
+            .count();
+        if running >= MAX_RUNNING {
+            return Err(std::io::Error::other(format!(
+                "{MAX_RUNNING} background tasks are already running; wait for or stop one first"
+            )));
+        }
         inner.next += 1;
         let number = inner.next;
         let id = format!("t{number}");
@@ -466,6 +489,40 @@ mod tests {
             })
         ));
         std::fs::remove_dir_all(dir("report")).ok();
+    }
+
+    #[test]
+    fn tail_reads_only_the_end() {
+        let path = dir("tail").with_extension("log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = "x".repeat(2_000_000);
+        text.push_str("THE END");
+        std::fs::write(&path, &text).unwrap();
+        let end = tail(&path, 100);
+        assert!(end.starts_with("[... earlier output not shown]\n"));
+        assert!(end.ends_with("THE END"));
+        assert_eq!(end.lines().last().unwrap().chars().count(), 100);
+        std::fs::write(&path, "short").unwrap();
+        assert_eq!(tail(&path, 100), "short");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn at_most_sixteen_tasks_run_at_once() {
+        let tasks = Tasks::new(dir("cap"));
+        let slow = |_: String, _: PathBuf| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            (State::Completed, String::new())
+        };
+        for _ in 0..MAX_RUNNING {
+            tasks.start("shell", "slow", "c", slow).unwrap();
+        }
+        let refused = tasks.start("shell", "one more", "c", slow).unwrap_err();
+        assert!(refused.to_string().contains("already running"));
+        tasks.stop("t1");
+        assert!(tasks.start("shell", "now fits", "c", slow).is_ok());
+        tasks.stop_all();
+        std::fs::remove_dir_all(dir("cap")).ok();
     }
 
     #[tokio::test]

@@ -6,33 +6,49 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    collections::VecDeque,
+    io::Write,
+    path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+};
 
 pub const SHELL: &str = "shell";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest a foreground command may run; longer work runs with
+/// `background: true`.
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// Bytes kept from each end of a foreground command's stdout and stderr.
+const CAPTURE_EDGE: usize = 64 * 1024;
+/// The most a background task's log file holds.
+pub const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+/// Bytes of a background task's output kept in memory for its result.
+const RESULT_EDGE: usize = 8 * 1024;
 /// Longest output kept in the conversation; the middle is cut.
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
 
 fn shell_spec(background: bool) -> ToolSpec {
     let mut description = format!(
         "Run a command with {} in the working directory and return its exit status, \
-         stdout and stderr. Set timeout_secs for long commands (default {}).",
+         stdout and stderr. Set timeout_secs for long commands (default {}, at most {}).",
         shell_name(),
-        DEFAULT_TIMEOUT.as_secs()
+        DEFAULT_TIMEOUT.as_secs(),
+        MAX_TIMEOUT.as_secs()
     );
     let mut properties = json!({
         "command": {"type": "string", "description": "The command line to run."},
-        "timeout_secs": {"type": "integer", "minimum": 1}
+        "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT.as_secs()}
     });
     if background {
         description.push_str(
             " With background: true it returns at once and runs as a background task \
-             (servers, watchers, long builds), with no timeout; you are told when it ends.",
+             (servers, watchers, long builds), with no timeout; you are told when it ends. \
+             Its log keeps the first 16 MiB of output.",
         );
         properties["background"] = json!({"type": "boolean"});
     }
@@ -121,11 +137,7 @@ impl Tools {
                 if arguments["background"] == true {
                     return self.background(id, command);
                 }
-                let timeout = arguments
-                    .get("timeout_secs")
-                    .and_then(Value::as_u64)
-                    .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
-                self.shell(command, timeout).await
+                self.shell(command, timeout(arguments)).await
             }
             tasks::TASKS => match &self.tasks {
                 Some(tasks) => tasks.handle(arguments).await,
@@ -184,17 +196,17 @@ impl Tools {
             }
         };
         let mut group = Group(child.id());
-        let mut stdout = child.stdout.take().expect("stdout is piped");
-        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
         let run = async {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let (mut out, mut err) = (Capture::new(CAPTURE_EDGE), Capture::new(CAPTURE_EDGE));
             let (read_out, read_err, status) = tokio::join!(
-                stdout.read_to_end(&mut out),
-                stderr.read_to_end(&mut err),
+                drain(stdout, |bytes| out.push(bytes)),
+                drain(stderr, |bytes| err.push(bytes)),
                 child.wait()
             );
             read_out.and(read_err)?;
-            Ok::<_, std::io::Error>((status?, out, err))
+            Ok::<_, std::io::Error>((status?, out.text(), err.text()))
         };
         let finished = tokio::time::timeout(timeout, run).await;
         if matches!(finished, Ok(Ok(_))) {
@@ -212,8 +224,6 @@ impl Tools {
                     "exit status: {}\n",
                     status.code().map_or("signal".into(), |c| c.to_string())
                 );
-                let out = String::from_utf8_lossy(&out);
-                let err = String::from_utf8_lossy(&err);
                 if !out.is_empty() {
                     text.push_str("stdout:\n");
                     text.push_str(&out);
@@ -234,9 +244,143 @@ impl Tools {
     }
 }
 
-/// Run `command` to its end with its output going to `output`; dropping the
-/// future (stopping the task) kills its whole process group.
+/// A call's `timeout_secs`, within 1 second and [`MAX_TIMEOUT`].
+fn timeout(arguments: &Value) -> Duration {
+    arguments
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_TIMEOUT, |secs| {
+            Duration::from_secs(secs.clamp(1, MAX_TIMEOUT.as_secs()))
+        })
+}
+
+/// The start and the end of a stream, in bounded memory.
+struct Capture {
+    head_limit: usize,
+    tail_limit: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: u64,
+}
+
+impl Capture {
+    /// The first and the last `edge` bytes.
+    fn new(edge: usize) -> Self {
+        Self {
+            head_limit: edge,
+            tail_limit: edge,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+        }
+    }
+
+    /// Only the last `edge` bytes.
+    fn tail_only(edge: usize) -> Self {
+        Self {
+            head_limit: 0,
+            ..Self::new(edge)
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        let room = self
+            .head_limit
+            .saturating_sub(self.head.len())
+            .min(bytes.len());
+        self.head.extend_from_slice(&bytes[..room]);
+        let rest = &bytes[room..];
+        let rest = &rest[rest.len().saturating_sub(self.tail_limit)..];
+        self.tail.extend(rest);
+        let excess = self.tail.len().saturating_sub(self.tail_limit);
+        self.tail.drain(..excess);
+    }
+
+    fn kept(&self) -> u64 {
+        (self.head.len() + self.tail.len()) as u64
+    }
+
+    fn text(&self) -> String {
+        let (front, back) = self.tail.as_slices();
+        let tail = String::from_utf8_lossy(&[front, back].concat()).into_owned();
+        let head = String::from_utf8_lossy(&self.head);
+        match self.total - self.kept() {
+            0 => format!("{head}{tail}"),
+            cut => format!("{head}\n[... {cut} bytes cut ...]\n{tail}"),
+        }
+    }
+}
+
+/// Read `reader` to its end in chunks, handing each to `sink`.
+async fn drain(
+    mut reader: impl AsyncRead + Unpin,
+    mut sink: impl FnMut(&[u8]),
+) -> std::io::Result<()> {
+    let mut buffer = vec![0u8; 8 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        sink(&buffer[..read]);
+    }
+}
+
+/// A background task's log: the first `limit` bytes of its output, then a
+/// marker; later output is read and discarded so the command never blocks.
+/// The end of the output is kept in memory for the task's result.
+struct Log {
+    file: std::fs::File,
+    written: u64,
+    limit: u64,
+    truncated: bool,
+    end: Capture,
+}
+
+impl Log {
+    fn new(file: std::fs::File, limit: u64) -> Self {
+        Self {
+            file,
+            written: 0,
+            limit,
+            truncated: false,
+            end: Capture::tail_only(RESULT_EDGE),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.end.push(bytes);
+        let room = self
+            .limit
+            .saturating_sub(self.written)
+            .min(bytes.len() as u64) as usize;
+        if room > 0 && self.file.write_all(&bytes[..room]).is_ok() {
+            self.written += room as u64;
+        }
+        if room < bytes.len() && !self.truncated {
+            self.truncated = true;
+            let _ = write!(
+                self.file,
+                "\n[log truncated at {} bytes; later output was discarded]\n",
+                self.limit
+            );
+        }
+    }
+
+    fn end(&self) -> String {
+        self.end.text()
+    }
+}
+
+/// Run `command` to its end with its output going to `output`, at most
+/// [`MAX_LOG_BYTES`] of it; dropping the future (stopping the task) kills its
+/// whole process group.
 async fn run_to_file(cwd: PathBuf, command: String, output: PathBuf) -> (State, String) {
+    run_logged(cwd, command, output, MAX_LOG_BYTES).await
+}
+
+async fn run_logged(cwd: PathBuf, command: String, output: PathBuf, limit: u64) -> (State, String) {
     let file = match std::fs::File::create(&output) {
         Ok(file) => file,
         Err(error) => {
@@ -246,16 +390,12 @@ async fn run_to_file(cwd: PathBuf, command: String, output: PathBuf) -> (State, 
             );
         }
     };
-    let err = match file.try_clone() {
-        Ok(err) => err,
-        Err(error) => return (State::Failed, format!("could not open the output: {error}")),
-    };
     let mut process = shell_command(&command);
     process
         .current_dir(&cwd)
         .stdin(Stdio::null())
-        .stdout(file)
-        .stderr(err)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     process.process_group(0);
@@ -269,19 +409,36 @@ async fn run_to_file(cwd: PathBuf, command: String, output: PathBuf) -> (State, 
         }
     };
     let mut group = Group(child.id());
-    let status = child.wait().await;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let log = Mutex::new(Log::new(file, limit));
+    let (read_out, read_err, status) = tokio::join!(
+        drain(stdout, |bytes| log.lock().unwrap().push(bytes)),
+        drain(stderr, |bytes| log.lock().unwrap().push(bytes)),
+        child.wait()
+    );
     group.0 = None;
-    let text = |status: String| format!("{status}\n{}", tasks::tail(Path::new(&output), 2_000));
-    match status {
-        Ok(status) if status.success() => (State::Completed, text("exit status: 0".into())),
-        Ok(status) => (
+    let log = log.into_inner().unwrap();
+    let text = |status: String| {
+        let mut text = format!("{status}\n{}", truncate_middle(&log.end(), 2_000));
+        if log.truncated {
+            text.push_str(&format!(
+                "\n[the log keeps only the first {} bytes]",
+                log.limit
+            ));
+        }
+        text
+    };
+    match (status, read_out.and(read_err)) {
+        (Ok(status), _) if status.success() => (State::Completed, text("exit status: 0".into())),
+        (Ok(status), _) => (
             State::Failed,
             text(format!(
                 "exit status: {}",
                 status.code().map_or("signal".into(), |c| c.to_string())
             )),
         ),
-        Err(error) => (
+        (Err(error), _) => (
             State::Failed,
             format!("could not wait for the command: {error}"),
         ),
@@ -426,6 +583,89 @@ mod tests {
             !alive,
             "the background sleep outlived the cancelled command"
         );
+    }
+
+    #[test]
+    fn timeouts_stay_within_bounds() {
+        assert_eq!(timeout(&json!({"timeout_secs": u64::MAX})), MAX_TIMEOUT);
+        assert_eq!(timeout(&json!({"timeout_secs": 0})), Duration::from_secs(1));
+        assert_eq!(timeout(&json!({})), DEFAULT_TIMEOUT);
+        let spec = shell_spec(false);
+        assert_eq!(
+            spec.parameters["properties"]["timeout_secs"]["maximum"],
+            MAX_TIMEOUT.as_secs()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn the_largest_timeout_does_not_panic() {
+        let tools = Tools::new(std::env::temp_dir());
+        let out = tools
+            .call(
+                "c",
+                SHELL,
+                &json!({"command": "echo ok", "timeout_secs": u64::MAX}),
+            )
+            .await;
+        assert!(!out.is_error && out.text.contains("ok"), "{}", out.text);
+    }
+
+    #[test]
+    fn captures_keep_bounded_ends() {
+        let mut capture = Capture::new(10);
+        for chunk in (0..100u8).collect::<Vec<_>>().chunks(7) {
+            let text: Vec<u8> = chunk.iter().map(|n| b'a' + n % 26).collect();
+            capture.push(&text);
+        }
+        assert_eq!(capture.total, 100);
+        assert_eq!(capture.kept(), 20);
+        assert_eq!(
+            capture.text(),
+            "abcdefghij\n[... 80 bytes cut ...]\nmnopqrstuv"
+        );
+        let mut end = Capture::tail_only(4);
+        end.push(b"0123456789");
+        assert_eq!(end.text(), "\n[... 6 bytes cut ...]\n6789");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn noisy_commands_come_back_bounded() {
+        let tools = Tools::new(std::env::temp_dir());
+        let out = tools
+            .call("c", SHELL, &json!({"command": "head -c 3000000 /dev/zero | tr '\\0' a; echo; echo end-marker"}))
+            .await;
+        assert!(
+            out.text.chars().count() <= MAX_OUTPUT_CHARS + 100,
+            "{}",
+            out.text.len()
+        );
+        // The capture's cut and then the conversation limit's both fall in the middle.
+        assert!(out.text.contains("characters cut") || out.text.contains("bytes cut"));
+        assert!(out.text.contains("end-marker"));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn background_logs_are_capped_and_drained() {
+        let dir = std::env::temp_dir().join(format!("aw-harness-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("t1.log");
+        let (state, result) = run_logged(
+            dir.clone(),
+            "head -c 100000 /dev/zero | tr '\\0' b; echo; echo finished-ok".into(),
+            log.clone(),
+            1000,
+        )
+        .await;
+        assert_eq!(state, State::Completed);
+        assert!(result.contains("finished-ok"), "{result}");
+        assert!(result.contains("only the first 1000 bytes"));
+        let written = std::fs::read_to_string(&log).unwrap();
+        assert!(written.len() < 1100, "{}", written.len());
+        assert!(written.ends_with("later output was discarded]\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

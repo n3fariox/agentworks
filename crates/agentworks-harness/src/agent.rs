@@ -18,6 +18,8 @@ use std::{
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 pub const AGENT: &str = "agent";
+/// The most tool calls of one reply that run at once.
+pub const MAX_PARALLEL_CALLS: usize = 8;
 
 const SUBAGENT_PROMPT: &str = "\
 You are a subagent of a coding agent, doing one delegated task in the user's working \
@@ -308,6 +310,8 @@ impl Agent {
                 });
             }
             let agent = &*self;
+            // At most MAX_PARALLEL_CALLS run at once; results keep the calls' order.
+            let slots = &tokio::sync::Semaphore::new(MAX_PARALLEL_CALLS);
             let runs = calls.iter().map(|(id, name, arguments)| {
                 let _ = updates.send(Update::ToolStart {
                     id: id.clone(),
@@ -316,6 +320,10 @@ impl Agent {
                 });
                 let tools = &agent.tools;
                 async move {
+                    let _slot = slots
+                        .acquire()
+                        .await
+                        .expect("the semaphore is never closed");
                     // Context edits run afterwards, one at a time, on the history.
                     if name == context::CONTEXT {
                         None
@@ -864,6 +872,53 @@ mod tests {
         let seen = model.seen.lock().unwrap();
         // The subagent saw only its own task.
         assert!(matches!(&seen[1][1], Item::User { text } if text == "find the config"));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn parallel_calls_are_capped_and_keep_their_order() {
+        let calls: Vec<Part> = (0..2 * MAX_PARALLEL_CALLS)
+            .map(|n| Part::ToolCall {
+                id: format!("c{n}"),
+                name: tools::SHELL.into(),
+                arguments: json!({"command": format!("sleep 0.3; echo n{n}")}),
+            })
+            .collect();
+        let model = Arc::new(Scripted {
+            replies: Mutex::new(vec![
+                reply(calls, Finish::ToolCalls),
+                reply(
+                    vec![Part::Text {
+                        text: "done".into(),
+                    }],
+                    Finish::Stop,
+                ),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(model, Tools::new(std::env::temp_dir()));
+        let mut history = History::in_memory();
+        let (updates, _received) = mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        agent.turn(&mut history, "go", updates).await.unwrap();
+        // Two waves of 0.3 s, not one.
+        assert!(
+            started.elapsed() >= Duration::from_millis(550),
+            "{:?}",
+            started.elapsed()
+        );
+        let outputs: Vec<&str> = history
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::ToolResult { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outputs.len(), 2 * MAX_PARALLEL_CALLS);
+        for (n, output) in outputs.iter().enumerate() {
+            assert!(output.contains(&format!("n{n}\n")), "{output}");
+        }
     }
 
     #[test]

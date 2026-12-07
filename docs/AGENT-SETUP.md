@@ -129,6 +129,13 @@ Sessions are JSONL files under `.agentworks/harness/sessions/`, or under `AGENTW
 
 **Background work.** A shell command with `background: true` runs as a task. Its output goes to a file under the session's `.tasks` directory, with no timeout. The `agent` tool hands a self-contained task to a subagent with a fresh context and the same model and tools, in the foreground or as a background task. The model is told once, before its next request, when each task finishes, even after the turn that started it has ended. A `tasks` tool lists, waits for, reads and stops tasks. Agentworks shows tasks in Background jobs through the AIR `asyncTasks` extension and can stop them from there. Closing the session stops its tasks.
 
+**Limits.** These bound the harness's memory and disk use; they are not a sandbox.
+- A foreground command's `timeout_secs` is clamped to 1 second to 24 hours (default 120 seconds). Longer work runs with `background: true`.
+- Only the first and last 64 KiB of each output stream are held, and the conversation keeps at most 30,000 characters of it.
+- A background task's log keeps its first 16 MiB; later output is read and discarded. Its result shows the last 8 KiB.
+- `tasks output` reads only the end of the log.
+- At most 8 tool calls from one reply run at once, and at most 16 background tasks per session.
+
 Not yet: permission prompts (commands run without asking), images, OpenAI-compatible profiles, and process-group cleanup on Windows. For a quick check outside Agentworks, the crate's development CLI runs one turn in a terminal with keys from the environment: `cargo run -p agentworks-harness -- --model anthropic/claude-sonnet-5-5 --session /tmp/s.jsonl "prompt"`
 
 ## Antigravity (official ACP)
