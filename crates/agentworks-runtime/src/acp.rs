@@ -101,8 +101,19 @@ pub async fn discover(
     cwd: PathBuf,
     api_key: bool,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    discover_models(transport, provider, cwd, api_key, provider == "opencode").await
+}
+
+/// `discover`, choosing whether only OpenCode's free models are offered. A
+/// managed provider profile replaces OpenCode's built-in models, so it lists all.
+pub async fn discover_models(
+    transport: DynConnectTo<Client>,
+    provider: &str,
+    cwd: PathBuf,
+    api_key: bool,
+    free_only: bool,
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
     let provider = provider.to_owned();
-    let free_only = provider == "opencode";
     let result = tokio::time::timeout(
         Duration::from_secs(75),
         Client

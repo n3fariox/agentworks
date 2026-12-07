@@ -61,6 +61,10 @@ pub struct Connection {
     pub store_profile: Option<String>,
     #[serde(default)]
     pub override_session_provider: bool,
+    /// Endpoint model IDs an OpenCode launch lists in its generated config; OpenCode
+    /// refuses models its config does not name. Goose ignores this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 impl Connection {
@@ -92,6 +96,7 @@ pub fn connection(id: &str, host: &str) -> Result<Connection> {
         api_key: key(id)?,
         store_profile: None,
         override_session_provider: false,
+        models: Vec::new(),
     })
 }
 
@@ -105,6 +110,7 @@ pub fn server_connection(id: &str) -> Result<Connection> {
         api_key: key(id)?,
         store_profile: None,
         override_session_provider: false,
+        models: Vec::new(),
     })
 }
 
@@ -142,6 +148,7 @@ pub fn draft_connection(request: &Value, host: &str) -> Result<Connection> {
         api_key: key,
         store_profile: None,
         override_session_provider: false,
+        models: Vec::new(),
     })
 }
 
@@ -584,6 +591,73 @@ pub fn configure_connection(
         .env("GOOSE_PATH_ROOT", store_root.to_string_lossy()))
 }
 
+/// OpenCode names models `<provider>/<model>`. A managed profile is always this
+/// provider in the config generated for its process.
+pub const OPENCODE_PROVIDER: &str = "agentworks";
+/// Carries the profile key; the generated config refers to it, never contains it.
+pub const OPENCODE_KEY_ENV: &str = "AGENTWORKS_OPENCODE_PROVIDER_KEY";
+
+/// The OpenCode model ID for an endpoint model ID.
+pub fn opencode_model(model: &str) -> String {
+    format!("{OPENCODE_PROVIDER}/{model}")
+}
+
+/// The endpoint model ID inside an OpenCode model ID of a managed profile.
+pub fn opencode_endpoint_model(id: &str) -> Option<&str> {
+    id.strip_prefix(OPENCODE_PROVIDER)?.strip_prefix('/')
+}
+
+/// OpenCode expands `{env:…}` and `{file:…}` anywhere in its config text, so text
+/// from a profile or an endpoint's model list must not contain braces: a model ID
+/// such as `{file:~/.ssh/id_rsa}` would otherwise be read and sent to the endpoint.
+pub fn opencode_safe(text: &str) -> bool {
+    !text.contains(['{', '}']) && !text.chars().any(char::is_control)
+}
+
+/// Runs OpenCode against a managed OpenAI-compatible profile only. Its built-in
+/// providers (including the free models) are disabled for this process.
+pub fn configure_opencode(config: AcpAgentConfig, connection: Connection) -> Result<AcpAgentConfig> {
+    let p = &connection.profile;
+    if p.kind != "openai-compatible" {
+        return Err("OpenCode can use OpenAI-compatible model providers only".into());
+    }
+    if connection.store_profile.is_some() || connection.override_session_provider {
+        return Err("OpenCode sessions cannot change their model provider".into());
+    }
+    if !opencode_safe(&p.base_url) || !opencode_safe(&p.default_model) {
+        return Err("This provider's URL or default model contains characters OpenCode cannot use".into());
+    }
+    let mut models: BTreeSet<&str> = connection
+        .models
+        .iter()
+        .map(String::as_str)
+        .filter(|m| !m.is_empty() && m.len() <= 256 && opencode_safe(m))
+        .collect();
+    if !p.default_model.is_empty() {
+        models.insert(&p.default_model);
+    }
+    let name: String = p.name.chars().filter(|c| !matches!(c, '{' | '}') && !c.is_control()).collect();
+    let listed: serde_json::Map<String, Value> =
+        models.iter().map(|m| ((*m).to_owned(), json!({"name": m}))).collect();
+    let mut generated = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "enabled_providers": [OPENCODE_PROVIDER],
+        "provider": {OPENCODE_PROVIDER: {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": name,
+            "options": {"baseURL": p.base_url, "apiKey": format!("{{env:{OPENCODE_KEY_ENV}}}")},
+            "models": listed,
+        }},
+    });
+    if !p.default_model.is_empty() {
+        generated["model"] = json!(opencode_model(&p.default_model));
+        generated["small_model"] = json!(opencode_model(&p.default_model));
+    }
+    Ok(config
+        .env("OPENCODE_CONFIG_CONTENT", generated.to_string())
+        .env(OPENCODE_KEY_ENV, connection.api_key.unwrap_or_default()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +714,46 @@ mod tests {
         );
     }
 
+
+    fn opencode_connection(models: &[&str]) -> Connection {
+        serde_json::from_value(json!({"profile": {"id":uuid::Uuid::new_v4().to_string(),"name":"Fixture {env:HOME}","baseUrl":"http://127.0.0.1:9/v1","defaultModel":"default-model"},
+            "api_key":"fixture-key","models":models})).unwrap()
+    }
+    #[test]
+    fn opencode_config_lists_safe_models_and_keeps_the_key_out_of_the_text() {
+        let config = configure_opencode(
+            AcpAgentConfig::new("opencode"),
+            opencode_connection(&["chosen", "{file:/etc/passwd}", "x}", ""]),
+        )
+        .unwrap();
+        let env = config.environment();
+        assert_eq!(env[OPENCODE_KEY_ENV], "fixture-key");
+        let text = &env["OPENCODE_CONFIG_CONTENT"];
+        assert!(!text.contains("fixture-key") && !text.contains("{file:") && !text.contains("{env:HOME"));
+        let generated: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(generated["enabled_providers"], json!([OPENCODE_PROVIDER]));
+        assert_eq!(generated["model"], "agentworks/default-model");
+        let provider = &generated["provider"][OPENCODE_PROVIDER];
+        assert_eq!(provider["options"]["apiKey"], format!("{{env:{OPENCODE_KEY_ENV}}}"));
+        assert_eq!(provider["options"]["baseURL"], "http://127.0.0.1:9/v1");
+        let mut listed: Vec<_> = provider["models"].as_object().unwrap().keys().cloned().collect();
+        listed.sort();
+        assert_eq!(listed, ["chosen", "default-model"]);
+        assert_eq!(opencode_endpoint_model("agentworks/chosen"), Some("chosen"));
+        assert_eq!(opencode_endpoint_model("opencode/big-pickle"), None);
+    }
+    #[test]
+    fn opencode_refuses_subscription_bindings_and_unsafe_defaults() {
+        let mut c = opencode_connection(&[]);
+        c.profile.kind = "claude-code".into();
+        assert!(configure_opencode(AcpAgentConfig::new("opencode"), c).is_err());
+        let mut c = opencode_connection(&[]);
+        c.override_session_provider = true;
+        assert!(configure_opencode(AcpAgentConfig::new("opencode"), c).is_err());
+        let mut c = opencode_connection(&[]);
+        c.profile.default_model = "{env:SECRET}".into();
+        assert!(configure_opencode(AcpAgentConfig::new("opencode"), c).is_err());
+    }
     #[test]
     fn profile_validation_and_public_view_exclude_keys() {
         let input = json!({"name":"Local", "baseUrl":"http://localhost:8080/v1/", "defaultModel":"model", "apiKey":"private-fixture"});
@@ -675,6 +789,7 @@ mod tests {
                     api_key: None,
                     store_profile: None,
                     override_session_provider: false,
+                    models: Vec::new(),
                 },
             )
             .unwrap();
@@ -711,6 +826,7 @@ mod tests {
                 api_key: Some("fixture-key".into()),
                 store_profile: None,
                 override_session_provider: false,
+                models: Vec::new(),
             },
         )
         .unwrap();

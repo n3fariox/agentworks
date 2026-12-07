@@ -2119,7 +2119,7 @@ async fn status(State(app): State<App>) -> Json<Value> {
         {"id":"codex-rust","name":"Codex","installed":installed("codex-rust"),"keyPresent":key_present("codex-rust"),"authMode":auth},
         {"id":"goose","name":"Goose · embedded","installed":true,"keyPresent":true,"authMode":"configured"},
         {"id":"antigravity","name":"Antigravity","installed":installed("antigravity"),"keyPresent":true,"authMode":"existing"},
-        {"id":"opencode","name":"OpenCode · free models","installed":installed("opencode"),"keyPresent":true}
+        {"id":"opencode","name":"OpenCode","installed":installed("opencode"),"keyPresent":true}
     ]});
     status["features"] = json!({"modelViewer": cfg!(feature = "model-viewer")});
     status["build"] = json!(agentworks_runtime::remote::BUILD);
@@ -2520,6 +2520,11 @@ async fn discover_models(State(app): State<App>, Json(req): Json<ModelDiscovery>
             model_providers::endpoint_models(id, remote.unwrap_or("local"), link.as_deref())
                 .await
                 .map_err(|error| fail(StatusCode::BAD_GATEWAY, error))?;
+        let models = if req.provider == "opencode" {
+            model_providers::as_opencode_models(models)
+        } else {
+            models
+        };
         model_catalog::record(remote.unwrap_or("local"), &req.provider, Some(id), &models);
         return Ok(Json(models));
     }
@@ -3595,6 +3600,15 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         req.model_provider.as_deref(),
     )
     .await?;
+    if req.provider == "opencode"
+        && req.model_provider.is_some()
+        && (req.external_id.is_some() || req.external_host)
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Imported OpenCode sessions keep their own model; start a new session to use a model provider",
+        ));
+    }
     tracing::debug!(
         elapsed_ms = agentworks_runtime::log::ms(started),
         "Selected the model provider"
@@ -3799,7 +3813,19 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
             } else {
                 None
             },
-        ),
+        )
+        .map(|model| {
+            // OpenCode names a profile's models `agentworks/<model>`; profiles and API
+            // callers name the endpoint's own ID.
+            if req.provider == "opencode"
+                && model_profile.is_some()
+                && agentworks_runtime::model_providers::opencode_endpoint_model(&model).is_none()
+            {
+                agentworks_runtime::model_providers::opencode_model(&model)
+            } else {
+                model
+            }
+        }),
         created: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

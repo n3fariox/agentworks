@@ -96,6 +96,66 @@ fn session_connection(
     Ok(Some(connection))
 }
 
+/// OpenCode without a managed profile offers only its advertised free models.
+/// A profile replaces OpenCode's built-in providers with the profile's endpoint.
+pub(crate) fn free_models_only(s: &Session) -> bool {
+    s.provider == "opencode" && s.data.lock().unwrap().model_provider.is_none()
+}
+
+/// The connection a harness starts with. OpenCode refuses models its generated
+/// config does not name, so its launch lists the endpoint's current models. When
+/// the endpoint cannot be listed, the last cached list and the saved selection are
+/// used instead, so an unreachable `/models` does not block a resume.
+async fn launch_connection(
+    s: &Session,
+) -> Result<Option<agentworks_runtime::model_providers::Connection>, String> {
+    use agentworks_runtime::model_providers::{opencode_endpoint_model, opencode_safe};
+    let Some(mut connection) = session_connection(s)? else {
+        return Ok(None);
+    };
+    if s.provider != "opencode" {
+        return Ok(Some(connection));
+    }
+    let id = connection.profile.id.clone();
+    let endpoint = |value: &str| opencode_endpoint_model(value).unwrap_or(value).to_owned();
+    let values = |models: &Value| -> Vec<String> {
+        models["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["value"].as_str())
+            .map(endpoint)
+            .collect()
+    };
+    let live = crate::hosts::registry().and_then(|hosts| hosts.live(&s.host_id));
+    let mut models =
+        match crate::model_providers::endpoint_models(&id, &s.host_id, live.as_deref()).await {
+            Ok(listed) => values(&listed),
+            Err(error) => {
+                tracing::warn!("Using cached OpenCode models; the endpoint list failed: {error}");
+                let mut cached: Vec<String> = crate::model_catalog::entries()
+                    .into_iter()
+                    .filter(|e| e.host_id == s.host_id && e.model_provider.as_deref() == Some(&id))
+                    .flat_map(|e| e.options)
+                    .map(|o| endpoint(&o.value))
+                    .collect();
+                let data = s.data.lock().unwrap();
+                cached.extend(
+                    data.models["currentValue"]
+                        .as_str()
+                        .or(s.initial_model.as_deref())
+                        .map(endpoint),
+                );
+                cached
+            }
+        };
+    models.retain(|m| opencode_safe(m));
+    models.sort();
+    models.dedup();
+    connection.models = models;
+    Ok(Some(connection))
+}
+
 /// Settings → Harnesses → Goose → tool labels; read at each Goose start.
 static GOOSE_TOOL_LABELS: AtomicBool = AtomicBool::new(false);
 pub fn set_goose_tool_labels(on: bool) {
@@ -145,10 +205,15 @@ fn profile_agent(
         )
         .envs(base.environment().clone());
     let config = if let Some(connection) = connection {
-        if provider != "goose" {
-            return Err("Model profiles require Goose".into());
+        match provider {
+            "goose" => {
+                agentworks_runtime::model_providers::configure_connection(config, connection)?
+            }
+            "opencode" => {
+                agentworks_runtime::model_providers::configure_opencode(config, connection)?
+            }
+            _ => return Err("Model profiles require Goose or OpenCode".into()),
         }
-        agentworks_runtime::model_providers::configure_connection(config, connection)?
     } else {
         config
     };
@@ -488,7 +553,8 @@ pub async fn discover_on(
             None,
         )
     };
-    agentworks_runtime::acp::discover(transport, provider, cwd, api_key).await
+    let free_only = provider == "opencode" && profile.is_none();
+    agentworks_runtime::acp::discover_models(transport, provider, cwd, api_key, free_only).await
 }
 
 pub async fn list_sessions_on(
@@ -588,7 +654,7 @@ pub async fn run(
         let agent = profile_agent(
             &s.provider,
             host_profile,
-            session_connection(&s)?,
+            launch_connection(&s).await?,
             Some(&s.id),
             login,
             &vars,
@@ -603,7 +669,7 @@ pub async fn run(
         let live = crate::hosts::registry()
             .and_then(|hosts| hosts.live(&s.host_id))
             .ok_or("The remote host is not connected.")?;
-        let connection = session_connection(&s)?;
+        let connection = launch_connection(&s).await?;
         let labels = goose_launch_environment(&s.provider, true);
         let environment: std::collections::BTreeMap<&str, &str> = secrets
             .vars
@@ -749,10 +815,11 @@ pub async fn run(
             };
             s.emit("provider_session",json!({"id":provider_id}));
             crate::session_config::publish(&s, &created);
-            let mut model_config=parse_model_config(&serde_json::to_value(&created).unwrap_or(Value::Null),s.provider=="opencode").unwrap_or(Value::Null);
+            let free_only=free_models_only(&s);
+            let mut model_config=parse_model_config(&serde_json::to_value(&created).unwrap_or(Value::Null),free_only).unwrap_or(Value::Null);
             if model_config.is_null() {model_config=s.data.lock().unwrap().models.clone();}
             if s.provider=="opencode" && model_config.is_null() {
-                return Err(agent_client_protocol::Error::internal_error().data("OpenCode did not advertise any free models; no paid model was selected"));
+                return Err(agent_client_protocol::Error::internal_error().data(if free_only {"OpenCode did not advertise any free models; no paid model was selected"} else {"OpenCode did not list any models from this model provider; check its model list"}));
             }
             if let Some(model)=&desired_model {
                 let advertised=|config:&Value|config["options"].as_array().is_some_and(|items|items.iter().any(|o|o["value"]==*model));
@@ -791,7 +858,7 @@ pub async fn run(
                         .await.map_err(|_|agent_client_protocol::Error::internal_error().data("Model selection timed out"))??;
                     let selected=serde_json::to_value(selected).unwrap_or(Value::Null);
                     crate::session_config::publish(&s, &selected);
-                    if let Some(config)=parse_model_config(&selected,s.provider=="opencode") {model_config=config;}
+                    if let Some(config)=parse_model_config(&selected,free_only) {model_config=config;}
                 }
                 if s.data.lock().unwrap().goose_override_session_provider
                     && desired_model.as_deref() != model_config["currentValue"].as_str() {

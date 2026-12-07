@@ -75,11 +75,21 @@ AGENTWORKS_URL=http://127.0.0.1:4318 npm run test:capabilities
 
 ## OpenCode free-model testing
 
-OpenCode has native ACP support, so no npm adapter is required. Install `opencode` on the host (the tested version here is `2.0.26`), or set `AGENTWORKS_OPENCODE_PATH` to its executable. Select **OpenCode · free models** when creating a session.
+OpenCode has native ACP support, so no npm adapter is required. Install `opencode` on the host (the tested version here is `2.0.26`), or set `AGENTWORKS_OPENCODE_PATH` to its executable. Select **OpenCode** when creating a session; it uses the free models unless you choose a model provider under **Model & role**.
 
 Agentworks reads the model options advertised by OpenCode and offers the `opencode/*-free` entries plus Big Pickle in the session's model picker. It explicitly selects one before accepting a prompt and restricts picker changes to that advertised free list. Available models, free status, and limits can change; this is not a permanent pricing guarantee. See [native ACP support](https://docs.opencode.ai/docs/acp/) and [current OpenCode free models](https://opencode.ai/v2/docs/console/models/#free-models).
 
-OpenCode runs with isolated XDG data/config/cache/state under `.agentworks/opencode/`. The app does not import your existing OpenCode login/configuration. No API key was required for the tested Big Pickle prompt. The initial integration exposes free models for testing; paid providers and account management are outside this slice.
+OpenCode runs with isolated XDG data/config/cache/state under `.agentworks/opencode/`. The app does not import your existing OpenCode login/configuration. No API key was required for the tested Big Pickle prompt.
+
+### OpenCode with a managed model provider
+
+A new OpenCode session can use an **OpenAI-compatible** profile from **Settings → Model providers** in place of the free models: choose it under **Model & role → Model provider** (the default is **OpenCode free models**). The profile must be enabled for the session's host. Subscription profiles (Claude, ChatGPT) are Goose-only and are not offered.
+
+At each start Agentworks gives OpenCode a generated config through `OPENCODE_CONFIG_CONTENT`. It defines one provider, `agentworks`, for the profile's base URL, and turns off OpenCode's built-in providers, so the session offers only the profile's models, named `agentworks/<model>`. The config names the key as `{env:AGENTWORKS_OPENCODE_PROVIDER_KEY}`; the key itself is only in that variable, and remote workers receive it over the worker link without saving it. Like Goose's `OPENAI_API_KEY`, the variable is visible to commands the agent runs. OpenCode expands `{env:…}`/`{file:…}` references in its config text, so model IDs and URLs containing braces are dropped or refused.
+
+OpenCode only accepts models its config lists. Each start lists the endpoint's current `/models`; if that fails, the last cached list plus the session's saved model are used, so an unreachable model listing does not block a resume. A project's own `opencode.json` still applies, as with free models.
+
+Not yet supported for OpenCode profiles: a saved default provider, changing a session's provider, router candidates, automations, and importing existing OpenCode sessions with a profile. Remote hosts need a worker that advertises `opencodeModelProviders`. Tested with OpenCode 2.2.7; `tests/opencode-model-providers.spec.mjs` covers local and fake-SSH remote sessions against a loopback fixture.
 
 An opt-in real model check sends one short prompt in an empty test directory:
 

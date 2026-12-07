@@ -978,7 +978,14 @@ impl Live {
         {
             return Err("Update this host's worker to use server-managed Codex sign-in".into());
         }
-        if model_provider.is_some() && self.worker["sharedModelProviders"] != true {
+        if model_provider.is_some() && provider == "opencode" {
+            if self.worker["opencodeModelProviders"] != true {
+                return Err(
+                    "Update this host's worker to use model provider profiles with OpenCode"
+                        .into(),
+                );
+            }
+        } else if model_provider.is_some() && self.worker["sharedModelProviders"] != true {
             return Err("Update this host's worker to use model provider profiles".into());
         }
         let channel = self.next_channel.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1199,6 +1206,7 @@ fn check_hello(hello: &Value) -> Result<Value, String> {
         "antigravityQuota": hello["antigravityQuota"] == true,
         "sharedModelProviders": hello["sharedModelProviders"] == true,
         "gooseSessionBinding": hello["gooseSessionBinding"] == true,
+        "opencodeModelProviders": hello["opencodeModelProviders"] == true,
         "worktreeCleanup": hello["worktreeCleanup"] == true,
         "directories": hello["directories"] == true,
         "files": hello["files"] == true,

@@ -74,7 +74,9 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
     const id=testHost();$('model-provider-test-host').textContent=id?`Connection checks run from ${hostName(id)}.`:'Select a connected host to test the connection. Offline hosts can still be enabled.';
   }
   const message=text=>$('model-provider-message').textContent=text;
-  const selection=()=>$('provider').value==='goose'?$('create-model-provider').value||null:null;
+  // Goose takes any profile; OpenCode takes OpenAI-compatible endpoints in place of its free models.
+  const harness=()=>$('provider').value,usesProfiles=()=>['goose','opencode'].includes(harness());
+  const selection=()=>usesProfiles()?$('create-model-provider').value||null:null;
   const profile=()=>profiles.find(p=>p.id===selection());
   function draft(){return {
     ...(editing?{id:editing.id}:{}),name:$('model-provider-name').value.trim(),kind:kind(),baseUrl:kind()==='openai-compatible'?$('model-provider-url').value.trim():'',
@@ -150,20 +152,23 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
   async function loadSettings(){closeEditor();message('');await refreshProviders();}
   async function loadCreate(preferred){
     const generation=++createGeneration,select=$('create-model-provider');
-    const previous=preferred===undefined?(getDefault()===null?'':getDefault()??select.value):preferred;
-    $('create-model-provider-field').hidden=$('provider').value!=='goose';
-    if($('provider').value!=='goose'){profiles=[];return;}
+    const opencode=harness()==='opencode';
+    // The saved default provider is a Goose setting; OpenCode starts on its free models.
+    const previous=preferred===undefined?(opencode?'':getDefault()===null?'':getDefault()??select.value):preferred;
+    const fallback=opencode?'OpenCode free models':'Host environment configuration';
+    $('create-model-provider-field').hidden=!usesProfiles();
+    if(!usesProfiles()){profiles=[];return;}
     const selectedHost=$('create-host').value||'local';select.disabled=true;
     select.replaceChildren(new Option('Loading providers…',''));profiles=[];selectionChanged();
     try{
       const result=await api(endpoint(selectedHost));if(generation!==createGeneration)return;
-      profiles=result.profiles;select.replaceChildren(new Option('Host environment configuration',''));
+      profiles=result.profiles.filter(p=>!opencode||p.kind==='openai-compatible');select.replaceChildren(new Option(fallback,''));
       for(const p of profiles)select.append(new Option(p.name,p.id));
-      const unavailableDefault=previous&&previous===getDefault()&&!profiles.some(p=>p.id===previous);
-      select.value=previous&&profiles.some(p=>p.id===previous)?previous:unavailableDefault||preferred!==undefined||getDefault()===null?'':profiles[0]?.id||'';
+      const unavailableDefault=!opencode&&previous&&previous===getDefault()&&!profiles.some(p=>p.id===previous);
+      select.value=previous&&profiles.some(p=>p.id===previous)?previous:opencode||unavailableDefault||preferred!==undefined||getDefault()===null?'':profiles[0]?.id||'';
       select.setCustomValidity('');
-      $('create-model-provider-note').textContent=unavailableDefault?'Saved default provider is unavailable on this host; using host environment configuration.':profiles.length?'Connection profiles are managed in Settings → Model providers.':'Add a provider in Settings, or use Goose configuration from this host’s environment.';
-    }catch(e){if(generation!==createGeneration)return;select.replaceChildren(new Option('Host environment configuration',''));$('create-model-provider-note').textContent=e.message;}
+      $('create-model-provider-note').textContent=opencode?(profiles.length?'A provider replaces OpenCode’s free models with that endpoint’s models. OpenAI-compatible providers only.':'Add an OpenAI-compatible provider in Settings → Model providers to use it with OpenCode.'):unavailableDefault?'Saved default provider is unavailable on this host; using host environment configuration.':profiles.length?'Connection profiles are managed in Settings → Model providers.':'Add a provider in Settings, or use Goose configuration from this host’s environment.';
+    }catch(e){if(generation!==createGeneration)return;select.replaceChildren(new Option(fallback,''));$('create-model-provider-note').textContent=e.message;}
     finally{if(generation===createGeneration){select.disabled=false;selectionChanged();}}
   }
   $('model-provider-editor').addEventListener('keydown',event=>{if(event.key==='Enter'&&event.target.tagName==='INPUT'){event.preventDefault();action('save');}});
@@ -171,5 +176,7 @@ export function setupModelProviders({$,api,el,getHosts,selectionChanged,socketUr
   $('save-model-provider').onclick=()=>action('save');$('test-model-provider').onclick=()=>action('test');$('load-model-provider-models').onclick=()=>action('models');
   $('create-model-provider').onchange=()=>{$('create-model-provider').setCustomValidity('');selectionChanged();};
   $('settings-dialog').addEventListener('close',()=>{$('model-provider-key').value='';settingsGeneration++;});
-  return {loadSettings,loadCreate,selection,defaultModel:()=>profile()?.defaultModel};
+  // OpenCode names a profile's models `agentworks/<model>` (the server's discovery does the same).
+  const defaultModel=()=>{const m=profile()?.defaultModel;return m&&harness()==='opencode'?'agentworks/'+m:m;};
+  return {loadSettings,loadCreate,selection,defaultModel};
 }

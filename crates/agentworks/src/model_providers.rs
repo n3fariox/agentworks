@@ -129,10 +129,15 @@ pub async fn selected(
     let Some(id) = id else {
         return Ok(None);
     };
-    if provider != "goose" {
-        return Err(bad("Model provider profiles require Goose"));
+    if !matches!(provider, "goose" | "opencode") {
+        return Err(bad("Model provider profiles require Goose or OpenCode"));
     }
     profiles::authorize(id, host).map_err(bad)?;
+    if provider == "opencode" && !is_endpoint_profile(id) {
+        return Err(bad(
+            "OpenCode can use OpenAI-compatible model providers only; subscription providers need Goose",
+        ));
+    }
     let all = profiles::dispatch(&json!({"operation":"list"})).map_err(bad)?;
     Ok(all["profiles"]
         .as_array()
@@ -144,6 +149,23 @@ pub async fn selected(
 
 /// Whether a saved profile is an OpenAI-compatible endpoint, whose own `/models`
 /// list defines the models Goose can use with it.
+/// An endpoint model list as OpenCode names it (`agentworks/<model>`). IDs OpenCode
+/// would expand as config references are dropped; its launch refuses them too.
+pub fn as_opencode_models(mut models: Value) -> Value {
+    use agentworks_runtime::model_providers::{opencode_model, opencode_safe};
+    if let Some(options) = models["options"].as_array_mut() {
+        options.retain(|o| o["value"].as_str().is_some_and(opencode_safe));
+        for option in options {
+            let id = opencode_model(option["value"].as_str().unwrap_or_default());
+            option["value"] = json!(id);
+        }
+    }
+    if let Some(current) = models["currentValue"].as_str() {
+        models["currentValue"] = json!(opencode_model(current));
+    }
+    models
+}
+
 pub fn is_endpoint_profile(id: &str) -> bool {
     profiles::list_profiles().is_ok_and(|all| {
         all.iter()
@@ -459,6 +481,13 @@ mod rebind_tests {
     use super::*;
     fn idle() -> crate::SessionData {
         serde_json::from_value(json!({"status":"idle","seq":0,"requests":[],"models":null,"available_commands":[],"turn_active":false,"model_provider":"original","provider_session_id":"native"})).unwrap()
+    }
+    #[test]
+    fn opencode_model_lists_are_prefixed_and_drop_config_references() {
+        let models = as_opencode_models(json!({"configId":"model","currentValue":"a",
+            "options":[{"value":"a","name":"a"},{"value":"{file:/etc/passwd}","name":"x"}]}));
+        assert_eq!(models["currentValue"], "agentworks/a");
+        assert_eq!(models["options"], json!([{"value":"agentworks/a","name":"a"}]));
     }
     #[test]
     fn rebinding_requires_an_existing_managed_idle_session_without_work() {

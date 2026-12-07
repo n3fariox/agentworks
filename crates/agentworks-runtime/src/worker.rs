@@ -79,6 +79,8 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "antigravityQuota": true,
         "sharedModelProviders": cfg!(feature = "goose"),
         "gooseSessionBinding": cfg!(feature = "goose"),
+        // OpenCode is an external program, so its profiles do not need the Goose build.
+        "opencodeModelProviders": true,
         "worktreeCleanup": true,
         "directories": true,
         "files": true,
@@ -539,12 +541,13 @@ async fn run_process(
         request["hostProfile"].as_bool().unwrap_or(false),
     );
     let config = if request["modelConnection"].is_object() {
-        if provider != "goose" {
-            return Err("Model profiles require the Goose harness".into());
-        }
         let connection = serde_json::from_value(request["modelConnection"].clone())
             .map_err(|_| "Invalid model provider connection")?;
-        crate::model_providers::configure_connection(config, connection)?
+        match provider {
+            "goose" => crate::model_providers::configure_connection(config, connection)?,
+            "opencode" => crate::model_providers::configure_opencode(config, connection)?,
+            _ => return Err("Model profiles require the Goose or OpenCode harness".into()),
+        }
     } else if request["modelProvider"].is_string() {
         return Err("Update the server to use shared model providers".into());
     } else {
