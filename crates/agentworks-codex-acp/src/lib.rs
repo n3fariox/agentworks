@@ -19,6 +19,7 @@ use tokio::{
 mod async_tasks;
 mod commands;
 mod subagents;
+mod throughput;
 
 type Result<T> = std::result::Result<T, Error>;
 type Reply = oneshot::Sender<Result<Value>>;
@@ -77,6 +78,7 @@ struct Session {
     configuring: bool,
     usage: Value,
     last_completed: Option<String>,
+    output_tokens: Option<u64>,
     active: Option<ActiveTurn>,
 }
 struct ActiveTurn {
@@ -84,6 +86,7 @@ struct ActiveTurn {
     cancelled: bool,
     compaction: bool,
     done: Reply,
+    throughput: throughput::Meter,
 }
 struct Bridge {
     input: AsyncMutex<ChildStdin>,
@@ -332,6 +335,7 @@ impl Bridge {
                         configuring: false,
                         usage: Value::Null,
                         last_completed: None,
+                        output_tokens: (method == "session/new").then_some(0),
                         active: None,
                     },
                 );
@@ -631,6 +635,7 @@ impl Bridge {
                 cancelled: false,
                 compaction: method == "thread/compact/start",
                 done: tx,
+                throughput: throughput::Meter::new(s.output_tokens),
             });
         }
         let started = self.rpc(method, params).await;
@@ -776,6 +781,15 @@ impl Bridge {
                             })?;
                         }
                     }
+                    if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
+                        if let Some(active) = session.active.as_mut() {
+                            active.throughput.observe(method, p);
+                        }
+                        if method == "thread/tokenUsage/updated" {
+                            session.output_tokens =
+                                p["tokenUsage"]["total"]["outputTokens"].as_u64();
+                        }
+                    }
                     if method == "turn/completed" {
                         let active = self.sessions.lock().unwrap().get_mut(id).and_then(|s| {
                             let completed = p["turn"]["id"].as_str()?;
@@ -791,6 +805,18 @@ impl Bridge {
                             s.active.take()
                         });
                         if let Some(active) = active {
+                            if !active.compaction {
+                                if let Some(sample) = active.throughput.sample(&p["turn"]["id"]) {
+                                    let mut event = self.sessions.lock().unwrap()[id].usage.clone();
+                                    if event.is_object() {
+                                        if !event["_meta"].is_object() {
+                                            event["_meta"] = json!({});
+                                        }
+                                        event["_meta"]["_agentworks/throughput"] = sample;
+                                        update(&cx, id, event)?;
+                                    }
+                                }
+                            }
                             let _ = active.done.send(Ok(p["turn"].clone()));
                         }
                     } else if self.sessions.lock().unwrap().contains_key(id) {

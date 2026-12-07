@@ -95,4 +95,29 @@ assert.equal(quotaFamily('goose','work'),'goose/work');
   assert.equal(w.usedPercent.value,30);assert.equal(w.resetsAt.value,(t/1000+9000)*1000);
   assert.equal(withSharedQuota(mine,null),mine);
 }
+// Weighted generation averages survive replay, repeated reports and corrections.
+{
+  const event=(sampleId,outputTokens,elapsedMs,timing='api',extra={})=>({kind:'acp',data:{
+    sessionUpdate:'usage_update',_meta:{'_agentworks/throughput':{
+      version:1,sampleId,outputTokens,elapsedMs,timing}},...extra}});
+  const a=event('a',100,1000),b=event('b',100,9000);
+  let state=replay([a,b,a]);
+  assert.equal(state.throughput.outputTokens,200);
+  assert.equal(state.throughput.elapsedMs,10000);
+  assert.match(usageView(state).details.join(' '),/20.0 tok\/s avg/,'ratio of sums, not average of rates');
+  assert.doesNotMatch(usageView(state).label,/tok\/s/,'speed is shown only in usage details');
+  assert.doesNotMatch(usageView(state).short||'',/tok\/s/,'speed stays out of the composer pill');
+  assert.deepEqual(replay([a,b]).throughput,state.throughput,'replayed reports do not duplicate samples');
+  state=applyUsageEvent(state,event('a',200,1000));
+  assert.equal(state.throughput.outputTokens,300,'correction replaces the prior sample');
+  assert.match(usageView(state).details.join(' '),/2 measured samples/);
+  const base=state;
+  for(const invalid of [event('bad',1,0),event('bad',-1,1),event('bad',1,NaN),
+    event('',1,1),event('bad',1,1,'unknown'),event('bad',Infinity,1),
+    event('child',1000,1,'api',{parentSessionId:'parent'})])
+    assert.equal(applyUsageEvent(base,invalid).throughput,base.throughput);
+  state=applyUsageEvent(state,event('c',100,1000,'observed'));
+  assert.match(usageView(state).details.join(' '),/~36.4 tok\/s avg/);
+  assert.equal(withSharedQuota(emptyUsage(),state).throughput,null,'speed belongs to the session, not the account');
+}
 console.log('usage-status: all checks passed');

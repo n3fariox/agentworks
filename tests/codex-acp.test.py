@@ -241,6 +241,11 @@ def harness():
                 return
             if text == "settings":
                 notify("item/agentMessage/delta", delta=json.dumps(settings))
+            if text == "speed":
+                time.sleep(.01)
+                notify("thread/tokenUsage/updated", tokenUsage=dict(
+                    last=dict(totalTokens=120, outputTokens=20),
+                    total=dict(outputTokens=20), modelContextWindow=10000))
             if text == "quota":
                 send(dict(method="account/rateLimits/updated", params=dict(rateLimits=dict(limitId="codex", primary=dict(usedPercent=15, windowDurationMins=300), secondary=dict(usedPercent=60, windowDurationMins=10080)))))
                 notify("thread/tokenUsage/updated", tokenUsage=dict(last=dict(totalTokens=123), modelContextWindow=10000))
@@ -704,6 +709,17 @@ class BridgeTests(unittest.TestCase):
         self.call("session/load", dict(sessionId="legacy", cwd="/tmp", mcpServers=[]))
         messages = [v["params"]["update"] for v in self.seen if v.get("method") == "session/update" and v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"]
         self.assertEqual(messages[-1]["messageId"], "old-answer")
+
+    def test_generation_speed_uses_output_tokens_and_preserves_context(self):
+        self.session()
+        self.prompt("speed")
+        updates = [v["params"]["update"] for v in self.seen if v.get("method") == "session/update" and v["params"]["update"]["sessionUpdate"] == "usage_update"]
+        self.assertEqual([u["used"] for u in updates], [120, 120])
+        sample = updates[-1]["_meta"]["_agentworks/throughput"]
+        self.assertEqual(sample["outputTokens"], 20)
+        self.assertEqual(sample["timing"], "observed")
+        self.assertEqual(sample["sampleId"], "turn-1")
+        self.assertGreater(sample["elapsedMs"], 0)
 
     def test_sparse_quota_pushes_preserve_observation_times(self):
         self.session()

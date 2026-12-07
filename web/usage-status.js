@@ -38,7 +38,7 @@ function resetText(at,now){
   return left?`resets in ${left}`:'reset time passed';
 }
 
-export function emptyUsage(){return {context:null,cost:null,quota:{},codexQuota:{},antigravityQuota:null,model:null,events:0,ignored:0};}
+export function emptyUsage(){return {context:null,cost:null,quota:{},codexQuota:{},antigravityQuota:null,model:null,throughput:null,events:0,ignored:0};}
 
 // Codex percentages are 0..100, not Claude's 0..1 utilization fractions.
 // Namespaced metadata is additive: it never supplies or changes context values.
@@ -119,6 +119,19 @@ export function applyUsageEvent(state,e,observedAt=null){
       resetsAt:reset===undefined?null:(reset<1e12?reset*1000:reset),...fresh};
   }
   next.codexQuota=applyCodexQuota(state.codexQuota,d._meta?.['_codex/subscriptionLimits'],fresh);
+  const sample=d._meta?.['_agentworks/throughput'];
+  if(sample?.version===1&&typeof sample.sampleId==='string'&&sample.sampleId&&
+    Number.isSafeInteger(sample.outputTokens)&&sample.outputTokens>=0&&
+    Number.isSafeInteger(sample.elapsedMs)&&sample.elapsedMs>0&&
+    ['api','observed'].includes(sample.timing)){
+    const previous=state.throughput;
+    const old=previous?.samples[sample.sampleId];
+    const outputTokens=(previous?.outputTokens||0)-(old?.outputTokens||0)+sample.outputTokens;
+    const elapsedMs=(previous?.elapsedMs||0)-(old?.elapsedMs||0)+sample.elapsedMs;
+    if(Number.isSafeInteger(outputTokens)&&Number.isSafeInteger(elapsedMs))
+      next.throughput={outputTokens,elapsedMs,samples:{...previous?.samples,[sample.sampleId]:sample},
+        observed:(previous?.observed||false)||sample.timing==='observed'};
+  }
   return next;
 }
 
@@ -266,8 +279,12 @@ export function usageView(state,{now=Date.now(),provider,model}={}){
   const tightest=leadAntigravityWindow(antigravity,model);
   const quotaDetails=provider==='antigravity'?(antigravity.length?antigravity.map(w=>w.detail):[state.antigravityQuota?'Quota mapping unavailable for this model; see the dashboard.':'Antigravity quota: not reported yet']):codex.length?codex.map(w=>w.detail):['codex','codex-rust'].includes(provider)?['Subscription quota: not reported']:quota;
   const tokens=n=>n!==undefined?n.toLocaleString():'?';
+  const speed=state.throughput;
+  const rate=speed?1000*speed.outputTokens/speed.elapsedMs:null;
+  const speedLabel=rate===null?null:`${speed.observed?'~':''}${rate.toFixed(1)} tok/s avg`;
   const details=[
     c?`Context: ${tokens(c.used)} / ${tokens(c.size)} tokens${c.percent!==undefined?` (${c.percent.toFixed(1)}%)`:''} · ${cf.text}`:'Context: not reported yet',
+    speed?`Generation: ${speedLabel} · ${tokens(speed.outputTokens)} output tokens / ${(speed.elapsedMs/1000).toFixed(1)}s · ${Object.keys(speed.samples).length} measured samples`:'Generation speed: not reported yet',
     c?.dropped?'Context shrank since the last report':'',
     c?.sizeChanged?'Context window size changed':'',
     state.model?`Model: ${state.model.name}`:'',
@@ -278,14 +295,15 @@ export function usageView(state,{now=Date.now(),provider,model}={}){
   const help=[provider==='antigravity'
     ?'Quota comes from Antigravity’s /usage command, read when the session starts, after each turn, or on Refresh quota (at most every 30 seconds). No prompt is sent.'
     :'Context, cost and quota come from the agent’s own usage reports. Quota is shared by every session on the same host and account; Agentworks never queries it.',
+    'Generation averages measured output tokens divided by total model-response seconds, including request latency. Tools and idle time are excluded. ~ marks observed harness timing. Only measured samples in the loaded history contribute; unavailable timing is never inferred from context.',
     '⚠ marks values over 10 minutes old or of unknown age.'];
   const stale=c?cf.stale:antigravity.length?antigravity.every(w=>w.stale):true;
-  // Glanceable form for the phone composer chip: context used and 5h quota left.
+  // Glanceable form for the phone composer chip: context and quota.
   // Windows are named only by length so the pill fits narrow screens.
   const primary=codex.find(w=>w.window.role==='primary'&&w.window.limitId==='codex')||codex.find(w=>w.window.role==='primary')||codex[0];
   const short=[c?.percent!==undefined?`ctx ${Math.round(Math.min(100,c.percent))}%`:'',state.quota['5h']?`5h ${pct(100-state.quota['5h'].usedPercent)}% left`:'',primary?primary.compact:'',tightest?.pill||''].filter(Boolean).join(' · ');
   const allQuota=[...compactQuota,...codex.map(w=>w.compact),...(tightest?[tightest.compact]:[])];
-  return {label:(c&&stale?'⚠ ':'')+label+(allQuota.length?' · '+allQuota.join(' · '):''),short:short&&(c&&stale?'⚠ ':'')+short,stale,known:!!c||antigravity.length>0,details,help};
+  return {label:(c&&stale?'⚠ ':'')+label+(allQuota.length?' · '+allQuota.join(' · '):''),short:short&&(c&&stale?'⚠ ':'')+short,stale,known:!!c||!!speed||antigravity.length>0,details,help};
 }
 
 // Keeps every host/family's shared quota current from the server push, and

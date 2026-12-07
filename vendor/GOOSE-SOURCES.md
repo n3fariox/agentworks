@@ -16,6 +16,10 @@ Both hooks are in `src/providers/chatgpt_codex.rs`. `goose-1.61.1/agentworks-man
 
 Carry these forward when the snapshot is updated, or drop them once upstream covers the behavior.
 
+### Generation throughput
+
+`src/acp/server.rs` forwards per-message output-token counts and API elapsed milliseconds as versioned `_agentworks/throughput` metadata on standard ACP usage updates. It skips missing timing, negative counts, and compaction. This works without Goose custom-notification support and preserves native context/cost values. Samples use message IDs so replay can deduplicate them. `server/load_session.rs` passes no sample for ordinary session usage refreshes.
+
 ### Foreground subagent observation
 
 Goose 1.61.1 stores foreground child sessions but exposes their activity to the parent only as notices and forwarded decisions. Tool response metadata includes a child session ID; it does not announce ACP child sessions or stream their transcripts.

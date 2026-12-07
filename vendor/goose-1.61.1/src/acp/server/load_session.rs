@@ -315,6 +315,7 @@ impl AcpConnection {
                     &task_acp_session_id,
                     &task_session_id,
                     &mut None,
+                    None,
                 )
                 .await
             {

@@ -1211,10 +1211,20 @@ impl Session {
             self.compaction(&id, status, json!({}), cx)?;
         }
         if self.state.lock().unwrap().used.is_some() {
-            self.usage(
-                cx,
-                json!({"cost":{"amount":v["total_cost_usd"],"currency":"USD"}}),
-            )?;
+            let mut extra = json!({"cost":{"amount":v["total_cost_usd"],"currency":"USD"}});
+            // Native API time excludes tools and idle time. Never derive output
+            // tokens from context occupancy (which also contains input/cache).
+            if let (Some(id), Some(tokens), Some(ms)) = (
+                v["uuid"].as_str(),
+                v["usage"]["output_tokens"].as_u64(),
+                v["duration_api_ms"].as_u64().filter(|ms| *ms > 0),
+            ) {
+                extra["_meta"] = json!({"_agentworks/throughput":{
+                    "version":1,"sampleId":id,"outputTokens":tokens,"elapsedMs":ms,
+                    "timing":"api"
+                }});
+            }
+            self.usage(cx, extra)?;
         }
         // A local command such as /context answers in `result` without model output.
         if !delivered

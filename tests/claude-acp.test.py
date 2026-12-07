@@ -65,7 +65,7 @@ def harness():
         send(type="assistant", parent_tool_use_id=None, message=dict(id="msg-tool", model="claude-opus-test", content=[dict(type="tool_use", id=tool_id, name=name, input=tool_input)]))
 
     def result(subtype="success", is_error=False, value="", output=20, **extra):
-        send(type="result", subtype=subtype, is_error=is_error, result=value, total_cost_usd=0.5, usage=dict(output_tokens=output), modelUsage={"claude-opus-test": dict(contextWindow=1000)}, uuid="result-1", **extra)
+        send(type="result", subtype=subtype, is_error=is_error, result=value, total_cost_usd=0.5, duration_api_ms=2000, usage=dict(output_tokens=output), modelUsage={"claude-opus-test": dict(contextWindow=1000)}, uuid="result-1", **extra)
 
     def serve(v):
         nonlocal mode
@@ -383,6 +383,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(usage[-1]["size"], 1000)
         self.assertEqual(usage[-1]["cost"], dict(amount=0.5, currency="USD"))
         self.assertEqual(usage[-1]["_meta"]["_claude/model"], "claude-opus-test")
+        self.assertEqual(usage[-1]["_meta"]["_agentworks/throughput"], dict(
+            version=1, sampleId="result-1", outputTokens=20, elapsedMs=2000, timing="api"))
 
     def test_launch_arguments_and_prompt_content(self):
         self.session(additionalDirectories=["/tmp/extra"])

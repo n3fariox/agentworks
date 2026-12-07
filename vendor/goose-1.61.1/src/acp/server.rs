@@ -2161,6 +2161,7 @@ impl AcpConnection {
         acp_session_id: &SessionId,
         session_id: &str,
         cached_context_limit: &mut Option<usize>,
+        throughput: Option<serde_json::Value>,
     ) -> Result<Session, agent_client_protocol::Error> {
         let session = self
             .services
@@ -2182,7 +2183,14 @@ impl AcpConnection {
                 limit
             }
         };
-        let updates = build_usage_updates(&session, &totals, context_limit);
+        let mut updates = build_usage_updates(&session, &totals, context_limit);
+        if let Some(sample) = throughput {
+            updates
+                .standard
+                .meta
+                .get_or_insert_with(Default::default)
+                .insert("_agentworks/throughput".into(), sample);
+        }
         if self.supports_goose_custom_notifications() {
             cx.send_notification(updates.custom)?;
         }
@@ -2271,6 +2279,28 @@ impl AcpConnection {
                     }
                 }
                 Ok(crate::agents::AgentEvent::MessageUsage { message_id, usage }) => {
+                    if let (Some(id), Some(tokens), Some(ms)) =
+                        (message_id.as_deref(), usage.output_tokens, usage.elapsed_ms)
+                    {
+                        if tokens >= 0 && ms > 0 && !usage.is_compaction {
+                            let sample = serde_json::json!({
+                                "version":1,"sampleId":id,"outputTokens":tokens,
+                                "elapsedMs":ms,"timing":"api"
+                            });
+                            if let Err(error) = self
+                                .send_session_usage_updates(
+                                    cx,
+                                    acp_session_id,
+                                    session_id,
+                                    &mut context_limit,
+                                    Some(sample),
+                                )
+                                .await
+                            {
+                                warn!(session_id, ?error, "Failed to send generation throughput");
+                            }
+                        }
+                    }
                     if self.supports_goose_custom_notifications() {
                         cx.send_notification(GooseSessionNotification {
                             session_id: session_id.to_string(),
@@ -2290,6 +2320,7 @@ impl AcpConnection {
                             acp_session_id,
                             session_id,
                             &mut context_limit,
+                            None,
                         )
                         .await
                     {
@@ -2303,6 +2334,7 @@ impl AcpConnection {
                             acp_session_id,
                             session_id,
                             &mut context_limit,
+                            None,
                         )
                         .await
                     {
@@ -2452,7 +2484,7 @@ impl AcpConnection {
         self.clear_active_run(&session_id, &run_id).await;
         Self::send_active_run_update(cx, &args.session_id, None)?;
         let usage_result = self
-            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None)
+            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None, None)
             .await;
         let outcome = stream_result?;
         let session = usage_result?;
