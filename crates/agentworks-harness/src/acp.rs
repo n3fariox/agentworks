@@ -9,6 +9,7 @@
 use crate::{
     agent::{Agent, Error as TurnError, Meter, SYSTEM_PROMPT, Update},
     history::{History, Item, Part},
+    mcp::McpServers,
     provider::{self, Connection, Effort, Event, Finish, ModelInfo, RigModel},
     tools::{self, Tools},
 };
@@ -99,6 +100,10 @@ impl Settings {
 
 struct Session {
     cwd: PathBuf,
+    /// The servers the client gave the session.
+    mcp: Arc<McpServers>,
+    /// Problems to show at the start of the next prompt.
+    notices: Mutex<Vec<String>>,
     state: AsyncMutex<State>,
     /// Set while a prompt runs; `session/cancel` fires it.
     cancel: Mutex<Option<oneshot::Sender<()>>>,
@@ -210,8 +215,8 @@ impl Server {
                 "agentInfo": {"name": "agentworks-harness", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": [],
             })),
-            "session/new" => self.new_session(&params),
-            "session/load" => self.load_session(&params, cx),
+            "session/new" => self.new_session(&params).await,
+            "session/load" => self.load_session(&params, cx).await,
             "session/list" => self.list_sessions(&params),
             "session/prompt" => self.prompt(&params, cx).await,
             "session/set_config_option" => self.set_config_option(&params).await,
@@ -228,7 +233,8 @@ impl Server {
         }
     }
 
-    fn open(&self, history: History, cwd: PathBuf, params: &Value) -> Result<Value> {
+    async fn open(&self, history: History, cwd: PathBuf, params: &Value) -> Result<Value> {
+        let (mcp, notices) = McpServers::connect(&params["mcpServers"], &cwd).await;
         let state = State {
             history,
             instructions: Instructions::parse(&params["systemPrompt"])?,
@@ -240,6 +246,8 @@ impl Server {
         let id = state.history.id().to_owned();
         let session = Arc::new(Session {
             cwd,
+            mcp: Arc::new(mcp),
+            notices: Mutex::new(notices),
             state: AsyncMutex::new(state),
             cancel: Mutex::new(None),
         });
@@ -247,14 +255,14 @@ impl Server {
         Ok(json!({"sessionId": id, "configOptions": options}))
     }
 
-    fn new_session(&self, params: &Value) -> Result<Value> {
+    async fn new_session(&self, params: &Value) -> Result<Value> {
         let cwd = absolute_dir(field(params, "cwd")?)?;
         // Make sure a model exists before creating a file for the session.
         self.default_model()?;
         // Reject a bad system prompt before creating a file for the session.
         Instructions::parse(&params["systemPrompt"])?;
         let history = History::create_in(&self.sessions_dir(), &cwd).map_err(failure)?;
-        self.open(history, cwd, params)
+        self.open(history, cwd, params).await
     }
 
     fn history_path(&self, id: &str) -> Result<PathBuf> {
@@ -265,7 +273,7 @@ impl Server {
         Ok(self.sessions_dir().join(format!("{id}.jsonl")))
     }
 
-    fn load_session(&self, params: &Value, cx: &ConnectionTo<Client>) -> Result<Value> {
+    async fn load_session(&self, params: &Value, cx: &ConnectionTo<Client>) -> Result<Value> {
         let id = field(params, "sessionId")?;
         let cwd = absolute_dir(field(params, "cwd")?)?;
         let path = self.history_path(id)?;
@@ -284,7 +292,7 @@ impl Server {
                 send_update(cx, id, update)?;
             }
         }
-        let mut response = self.open(history, cwd, params)?;
+        let mut response = self.open(history, cwd, params).await?;
         response.as_object_mut().unwrap().remove("sessionId");
         Ok(response)
     }
@@ -389,7 +397,12 @@ impl Server {
             .map_err(|_| invalid("A prompt is already running in this session"))?;
         let model = self.connect(&state.model, cx).await?;
         let window = provider::ModelPort::context_window(&model);
-        let mut agent = Agent::new(Arc::new(model), Tools::new(&session.cwd));
+        let notices = std::mem::take(&mut *session.notices.lock().unwrap());
+        for notice in notices {
+            send_update(cx, &id, text_chunk("agent_thought_chunk", &notice))?;
+        }
+        let tools = Tools::new(&session.cwd).with_mcp(session.mcp.clone());
+        let mut agent = Agent::new(Arc::new(model), tools);
         agent.effort = state.effort;
         agent.system = Instructions::system_prompt(state.instructions.as_ref());
         agent.meter = std::mem::replace(&mut state.meter, Meter::new(None));
@@ -521,6 +534,13 @@ fn tool_title(name: &str, arguments: &Value) -> String {
                 Some((cut, _)) => format!("{}…", &line[..cut]),
                 None if command.lines().nth(1).is_some() => format!("{line} …"),
                 None => line.to_owned(),
+            }
+        }
+        None if name.starts_with("mcp__") => {
+            let rest = &name["mcp__".len()..];
+            match rest.split_once("__") {
+                Some((server, tool)) => format!("{server} · {tool}"),
+                None => rest.to_owned(),
             }
         }
         None if name == crate::context::CONTEXT => {

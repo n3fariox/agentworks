@@ -1,7 +1,7 @@
 //! The tools the model can call. Freehand-style: the shell is the main tool.
-use crate::provider::ToolSpec;
+use crate::{mcp::McpServers, provider::ToolSpec};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
 pub const SHELL: &str = "shell";
@@ -9,8 +9,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest output kept in the conversation; the middle is cut.
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
 
-pub fn specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
+fn shell_spec() -> ToolSpec {
+    ToolSpec {
         name: SHELL.into(),
         description: format!(
             "Run a command with {} in the working directory and return its exit status, \
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<ToolSpec> {
             },
             "required": ["command"]
         }),
-    }]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +36,7 @@ pub struct Output {
 }
 
 impl Output {
-    fn error(text: impl Into<String>) -> Self {
+    pub(crate) fn error(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             is_error: true,
@@ -44,15 +44,33 @@ impl Output {
     }
 }
 
-/// Runs tool calls in one working directory.
-#[derive(Clone, Debug)]
+/// Runs tool calls in one working directory, with a session's MCP servers.
+#[derive(Clone)]
 pub struct Tools {
     cwd: PathBuf,
+    mcp: Option<Arc<McpServers>>,
 }
 
 impl Tools {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into() }
+        Self {
+            cwd: cwd.into(),
+            mcp: None,
+        }
+    }
+
+    pub fn with_mcp(mut self, servers: Arc<McpServers>) -> Self {
+        self.mcp = Some(servers);
+        self
+    }
+
+    /// Every tool these calls reach.
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        let mcp = self
+            .mcp
+            .iter()
+            .flat_map(|servers| servers.specs().iter().cloned());
+        std::iter::once(shell_spec()).chain(mcp).collect()
     }
 
     /// Run one call. Dropping the future kills the command.
@@ -68,7 +86,10 @@ impl Tools {
                     .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
                 self.shell(command, timeout).await
             }
-            other => Output::error(format!("unknown tool `{other}`")),
+            other => match &self.mcp {
+                Some(servers) if servers.offers(other) => servers.call(other, arguments).await,
+                _ => Output::error(format!("unknown tool `{other}`")),
+            },
         }
     }
 

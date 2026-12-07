@@ -6,5 +6,6 @@ pub mod acp;
 pub mod agent;
 pub mod context;
 pub mod history;
+pub mod mcp;
 pub mod provider;
 pub mod tools;

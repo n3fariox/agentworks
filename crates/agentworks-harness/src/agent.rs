@@ -173,13 +173,11 @@ pub struct Agent {
 impl Agent {
     pub fn new(model: Arc<dyn ModelPort>, tools: Tools) -> Self {
         let window = model.context_window();
+        let specs = tools.specs().into_iter().chain([context::spec()]).collect();
         Self {
             model,
             tools,
-            specs: tools::specs()
-                .into_iter()
-                .chain([context::spec()])
-                .collect(),
+            specs,
             system: SYSTEM_PROMPT.to_owned(),
             effort: None,
             max_tokens: Some(16_000),
