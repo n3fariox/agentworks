@@ -16,6 +16,7 @@ members = [
     "crates/agentworks-scripting",
     "crates/agentworks-secrets",
     "crates/agentworks-goose-acp",
+    "crates/agentworks-harness",
     "crates/agentworks-worker",
 ]
 default-members = ["crates/agentworks"]

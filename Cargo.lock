@@ -251,6 +251,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentworks-harness"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "libc",
+ "rig-core",
+ "rig-reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "agentworks-presentation"
 version = "0.1.0"
 dependencies = [
@@ -5607,7 +5621,9 @@ dependencies = [
  "reqwest",
  "rig-http",
  "thiserror 2.0.21",
+ "tracing",
  "url",
+ "webpki-root-certs",
 ]
 
 [[package]]
