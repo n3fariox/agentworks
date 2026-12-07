@@ -10,6 +10,7 @@ use crate::{
     agent::{Agent, Error as TurnError, Meter, SYSTEM_PROMPT, Update},
     history::{History, Item, Part},
     mcp::McpServers,
+    project::{Homes, Project},
     provider::{self, Connection, Effort, Event, Finish, ModelInfo, RigModel},
     tasks::{Event as TaskEvent, Tasks},
     tools::{self, Tools},
@@ -145,10 +146,13 @@ impl Instructions {
         }
     }
 
-    fn system_prompt(instructions: Option<&Self>) -> String {
+    /// The harness's prompt with the project's section, then the client's
+    /// instructions; an override replaces all of it.
+    fn system_prompt(instructions: Option<&Self>, project: &Project) -> String {
+        let base = format!("{SYSTEM_PROMPT}{}", project.prompt_section());
         match instructions {
-            None => SYSTEM_PROMPT.to_owned(),
-            Some(Self::Append(text)) => format!("{SYSTEM_PROMPT}\n\n{text}"),
+            None => base,
+            Some(Self::Append(text)) => format!("{base}\n\n{text}"),
             Some(Self::Override(text)) => text.clone(),
         }
     }
@@ -156,6 +160,8 @@ impl Instructions {
 
 struct State {
     history: History,
+    /// Instruction files and skills, read when the session opened.
+    project: Project,
     instructions: Option<Instructions>,
     /// The model option's value; see [`ModelInfo::value`].
     model: String,
@@ -271,9 +277,17 @@ impl Server {
         params: &Value,
         cx: &ConnectionTo<Client>,
     ) -> Result<Value> {
-        let (mcp, notices) = McpServers::connect(&params["mcpServers"], &cwd).await;
+        let (mcp, mut notices) = McpServers::connect(&params["mcpServers"], &cwd).await;
+        let project = Project::load(&cwd, &Homes::from_env(Some(self.settings.home.clone())));
+        notices.extend(project.problems.iter().cloned());
+        let commands: Vec<Value> = project
+            .skills
+            .iter()
+            .map(|skill| json!({"name": skill.name, "description": skill.description, "input": {"hint": "what to do"}}))
+            .collect();
         let state = State {
             history,
+            project,
             instructions: Instructions::parse(&params["systemPrompt"])?,
             model: self.default_model()?,
             effort: None,
@@ -305,6 +319,11 @@ impl Server {
             cancel: Mutex::new(None),
         });
         self.sessions.lock().unwrap().insert(id.clone(), session);
+        send_update(
+            cx,
+            &id,
+            json!({"sessionUpdate": "available_commands_update", "availableCommands": commands}),
+        )?;
         Ok(json!({"sessionId": id, "configOptions": options}))
     }
 
@@ -459,7 +478,11 @@ impl Server {
             .with_tasks(session.tasks.clone());
         let mut agent = Agent::new(Arc::new(model), tools);
         agent.effort = state.effort;
-        agent.system = Instructions::system_prompt(state.instructions.as_ref());
+        agent.system = Instructions::system_prompt(state.instructions.as_ref(), &state.project);
+        let text = match state.project.expand(&text) {
+            Ok(expanded) => expanded.unwrap_or(text),
+            Err(problem) => return Err(failure(problem)),
+        };
         agent.meter = std::mem::replace(&mut state.meter, Meter::new(None));
         agent.meter.window = window;
 
@@ -870,6 +893,7 @@ mod tests {
         let state = State {
             history: History::in_memory(),
             instructions: None,
+            project: Project::default(),
             model: "gpt-5.6-sol".into(),
             effort: Some(Effort::High),
             meter: Meter::new(None),
@@ -892,16 +916,22 @@ mod tests {
             {"type": "text", "text": "You review code."},
         ]});
         let append = Instructions::parse(&role).unwrap();
-        let prompt = Instructions::system_prompt(append.as_ref());
+        let prompt = Instructions::system_prompt(append.as_ref(), &Project::default());
         assert!(prompt.starts_with(SYSTEM_PROMPT));
         assert!(prompt.ends_with("\n\nAgentworks session s1.\n\nYou review code."));
         let replace = Instructions::parse(
             &json!({"mode": "override", "content": [{"type": "text", "text": "Only this."}]}),
         )
         .unwrap();
-        assert_eq!(Instructions::system_prompt(replace.as_ref()), "Only this.");
+        assert_eq!(
+            Instructions::system_prompt(replace.as_ref(), &Project::default()),
+            "Only this."
+        );
         assert_eq!(Instructions::parse(&Value::Null).unwrap(), None);
-        assert_eq!(Instructions::system_prompt(None), SYSTEM_PROMPT);
+        assert_eq!(
+            Instructions::system_prompt(None, &Project::default()),
+            SYSTEM_PROMPT
+        );
         assert!(Instructions::parse(&json!({"mode": "merge", "content": []})).is_err());
         assert!(Instructions::parse(&json!({"content": [{"type": "image", "data": ""}]})).is_err());
     }

@@ -1,7 +1,8 @@
 //! `agentworks-harness [options] PROMPT...` runs one turn and prints it.
 use agentworks_harness::{
-    agent::{Agent, Update},
+    agent::{Agent, SYSTEM_PROMPT, Update},
     history::History,
+    project::{Homes, Project},
     provider::{Connection, Effort, Event, RigModel},
     tasks::Tasks,
     tools::Tools,
@@ -96,9 +97,15 @@ async fn run(args: Args) -> Result<(), String> {
         Some(path) => path.with_extension("tasks"),
         None => std::env::temp_dir().join(format!("agentworks-harness-{}", history.id())),
     };
-    let tools = Tools::new(cwd).with_tasks(Tasks::new(tasks_dir));
+    let tools = Tools::new(cwd.clone()).with_tasks(Tasks::new(tasks_dir));
+    let project = Project::load(&cwd, &Homes::from_env(None));
+    for problem in &project.problems {
+        eprintln!("note: {problem}");
+    }
+    let prompt = project.expand(&args.prompt)?.unwrap_or(args.prompt);
     let mut agent = Agent::new(Arc::new(model), tools);
     agent.effort = args.effort;
+    agent.system = format!("{SYSTEM_PROMPT}{}", project.prompt_section());
 
     let (updates, mut received) = mpsc::unbounded_channel();
     let printer = tokio::spawn(async move {
@@ -123,7 +130,7 @@ async fn run(args: Args) -> Result<(), String> {
             let _ = out.flush();
         }
     });
-    let turn = agent.turn(&mut history, args.prompt, updates);
+    let turn = agent.turn(&mut history, prompt, updates);
     let result = tokio::select! {
         result = turn => result.map_err(|e| e.to_string()),
         _ = tokio::signal::ctrl_c() => Err("cancelled".into()),
