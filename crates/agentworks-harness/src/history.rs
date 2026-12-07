@@ -42,6 +42,8 @@ pub enum Item {
     },
     /// Text the harness adds for the model, such as the meter line.
     Note { text: String },
+    /// What the model wrote in place of `replaced` earlier items.
+    Summary { text: String, replaced: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -182,6 +184,28 @@ impl History {
         self.file.as_deref()
     }
 
+    /// Replace `range` with `with`, rewriting the file in one step. The
+    /// session line cannot be replaced.
+    pub fn splice(&mut self, range: std::ops::Range<usize>, with: Vec<Item>) -> io::Result<()> {
+        if range.start == 0 || range.end > self.items.len() || range.start > range.end {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid range"));
+        }
+        let mut items = self.items.clone();
+        items.splice(range, with);
+        if let Some(path) = &self.file {
+            let mut text = Vec::new();
+            for item in &items {
+                serde_json::to_writer(&mut text, item)?;
+                text.push(b'\n');
+            }
+            let temp = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
+            std::fs::write(&temp, &text)?;
+            std::fs::rename(&temp, path)?;
+        }
+        self.items = items;
+        Ok(())
+    }
+
     pub fn push(&mut self, item: Item) -> io::Result<()> {
         if let Some(path) = &self.file {
             let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -287,6 +311,29 @@ mod tests {
         let title = reopened.title().unwrap();
         assert!(title.starts_with("fix the xxx") && title.ends_with('…'));
         assert_eq!(title.chars().count(), 81);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn splices_rewrite_the_file() {
+        let dir = std::env::temp_dir().join(format!("aw-harness-splice-{}", std::process::id()));
+        let mut history = History::create_in(&dir, Path::new("/w")).unwrap();
+        for text in ["a", "b", "c"] {
+            history.push(Item::User { text: text.into() }).unwrap();
+        }
+        let summary = Item::Summary {
+            text: "a and b".into(),
+            replaced: 2,
+        };
+        history.splice(1..3, vec![summary.clone()]).unwrap();
+        assert!(history.splice(0..1, vec![]).is_err());
+        let path = dir.join(format!("{}.jsonl", history.id()));
+        let reopened = History::open(&path).unwrap();
+        assert_eq!(reopened.items(), history.items());
+        assert_eq!(
+            reopened.items()[1..],
+            [summary, Item::User { text: "c".into() }]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

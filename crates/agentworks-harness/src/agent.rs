@@ -1,6 +1,7 @@
 //! The turn loop: request, stream, run the tool calls, append, repeat until
 //! the model answers without calling a tool.
 use crate::{
+    context,
     history::{History, Item},
     provider::{
         Effort, Error as ModelError, Event, Finish, ModelPort, ToolSpec, TurnRequest, Usage,
@@ -22,7 +23,12 @@ conversation to you, runs the tools you call, and appends their results. How you
 the task and how you use your context are yours to decide. Complete the task as efficiently \
 and accurately as you can.
 
-Tool: shell. Independent commands can be issued as parallel tool calls.
+Tools: shell, and context. Independent commands can be issued as parallel tool calls.
+
+Your context is yours to manage: the context tool lists the earlier items of this \
+conversation, trims tool outputs you no longer need, and replaces a range of earlier items \
+with your own summary. Lean context costs less and keeps you focused; keep what you will \
+still need, exactly.
 
 After each model call the harness appends a [meter] line with the call number, the context \
 size, the tokens and cost so far, and the elapsed time. When the task is done, reply without \
@@ -156,7 +162,8 @@ pub struct Agent {
     model: Arc<dyn ModelPort>,
     tools: Tools,
     specs: Vec<ToolSpec>,
-    system: String,
+    /// The system prompt sent with every request.
+    pub system: String,
     pub effort: Option<Effort>,
     pub max_tokens: Option<u64>,
     pub max_steps: usize,
@@ -169,7 +176,10 @@ impl Agent {
         Self {
             model,
             tools,
-            specs: tools::specs(),
+            specs: tools::specs()
+                .into_iter()
+                .chain([context::spec()])
+                .collect(),
             system: SYSTEM_PROMPT.to_owned(),
             effort: None,
             max_tokens: Some(16_000),
@@ -234,9 +244,27 @@ impl Agent {
                     arguments: arguments.clone(),
                 });
                 let tools = &self.tools;
-                async move { tools.call(name, arguments).await }
+                async move {
+                    // Context edits run afterwards, one at a time, on the history.
+                    if name == context::CONTEXT {
+                        None
+                    } else {
+                        Some(tools.call(name, arguments).await)
+                    }
+                }
             });
             let outputs = join_all(runs).await;
+            // The calling reply is still the last item: its results come after.
+            let outputs: Vec<tools::Output> = calls
+                .iter()
+                .zip(outputs)
+                .map(|((_, _, arguments), output)| {
+                    output.unwrap_or_else(|| {
+                        let caller = history.items().len() - 1;
+                        context::apply(history, caller, arguments)
+                    })
+                })
+                .collect();
             for ((id, name, _), output) in calls.into_iter().zip(outputs) {
                 let _ = updates.send(Update::ToolEnd {
                     id: id.clone(),
@@ -428,6 +456,52 @@ mod tests {
             starts += usize::from(matches!(update, Update::ToolStart { .. }));
         }
         assert_eq!(starts, 2);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn context_edits_reach_the_next_request() {
+        let model = Arc::new(Scripted {
+            replies: Mutex::new(vec![
+                reply(
+                    vec![Part::ToolCall {
+                        id: "a".into(),
+                        name: tools::SHELL.into(),
+                        arguments: json!({"command": "seq 1 500"}),
+                    }],
+                    Finish::ToolCalls,
+                ),
+                reply(
+                    vec![Part::ToolCall {
+                        id: "b".into(),
+                        name: context::CONTEXT.into(),
+                        arguments: json!({"action": "summarize", "from": 2, "to": 4, "summary": "seq printed 1..500"}),
+                    }],
+                    Finish::ToolCalls,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "done".into(),
+                    }],
+                    Finish::Stop,
+                ),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(model.clone(), Tools::new(std::env::temp_dir()));
+        let mut history = History::in_memory();
+        let (updates, _received) = mpsc::unbounded_channel();
+        agent.turn(&mut history, "count", updates).await.unwrap();
+        let seen = model.seen.lock().unwrap();
+        // #2 call a, #3 its result, #4 the meter note became one summary.
+        assert!(
+            matches!(&seen[2][2], Item::Summary { text, replaced: 3 } if text == "seq printed 1..500")
+        );
+        assert!(matches!(&seen[2][3], Item::Assistant { .. }));
+        assert!(
+            matches!(&seen[2][4], Item::ToolResult { call_id, output, is_error: false, .. }
+            if call_id == "b" && output.contains("3 items"))
+        );
     }
 
     #[test]

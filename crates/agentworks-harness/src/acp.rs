@@ -7,7 +7,7 @@
 //! a ChatGPT sign-in for this session (a `chatgpt_codex` model provider), in
 //! which case each turn asks the client for a fresh access token.
 use crate::{
-    agent::{Agent, Error as TurnError, Meter, Update},
+    agent::{Agent, Error as TurnError, Meter, SYSTEM_PROMPT, Update},
     history::{History, Item, Part},
     provider::{self, Connection, Effort, Event, Finish, ModelInfo, RigModel},
     tools::{self, Tools},
@@ -104,8 +104,48 @@ struct Session {
     cancel: Mutex<Option<oneshot::Sender<()>>>,
 }
 
+/// Instructions the client gives the session, such as an Agentworks role.
+#[derive(Clone, Debug, PartialEq)]
+enum Instructions {
+    /// Added after the harness's own system prompt.
+    Append(String),
+    /// Used instead of it.
+    Override(String),
+}
+
+impl Instructions {
+    /// `systemPrompt` of a new or load request; absent is `None`.
+    fn parse(value: &Value) -> Result<Option<Self>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let mut text = Vec::new();
+        for block in value["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("text") => text.push(block["text"].as_str().unwrap_or_default()),
+                _ => return Err(invalid("A system prompt may only hold text")),
+            }
+        }
+        let text = text.join("\n\n");
+        match value["mode"].as_str().unwrap_or("append") {
+            "append" => Ok(Some(Self::Append(text))),
+            "override" => Ok(Some(Self::Override(text))),
+            other => Err(invalid(format!("Unknown system prompt mode {other}"))),
+        }
+    }
+
+    fn system_prompt(instructions: Option<&Self>) -> String {
+        match instructions {
+            None => SYSTEM_PROMPT.to_owned(),
+            Some(Self::Append(text)) => format!("{SYSTEM_PROMPT}\n\n{text}"),
+            Some(Self::Override(text)) => text.clone(),
+        }
+    }
+}
+
 struct State {
     history: History,
+    instructions: Option<Instructions>,
     /// The model option's value; see [`ModelInfo::value`].
     model: String,
     effort: Option<Effort>,
@@ -165,7 +205,7 @@ impl Server {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
-                    "sessionCapabilities": {"list": {}, "close": {}},
+                    "sessionCapabilities": {"list": {}, "close": {}, "systemPrompt": {}},
                 },
                 "agentInfo": {"name": "agentworks-harness", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": [],
@@ -188,9 +228,10 @@ impl Server {
         }
     }
 
-    fn open(&self, history: History, cwd: PathBuf) -> Result<Value> {
+    fn open(&self, history: History, cwd: PathBuf, params: &Value) -> Result<Value> {
         let state = State {
             history,
+            instructions: Instructions::parse(&params["systemPrompt"])?,
             model: self.default_model()?,
             effort: None,
             meter: Meter::new(None),
@@ -210,8 +251,10 @@ impl Server {
         let cwd = absolute_dir(field(params, "cwd")?)?;
         // Make sure a model exists before creating a file for the session.
         self.default_model()?;
+        // Reject a bad system prompt before creating a file for the session.
+        Instructions::parse(&params["systemPrompt"])?;
         let history = History::create_in(&self.sessions_dir(), &cwd).map_err(failure)?;
-        self.open(history, cwd)
+        self.open(history, cwd, params)
     }
 
     fn history_path(&self, id: &str) -> Result<PathBuf> {
@@ -241,7 +284,7 @@ impl Server {
                 send_update(cx, id, update)?;
             }
         }
-        let mut response = self.open(history, cwd)?;
+        let mut response = self.open(history, cwd, params)?;
         response.as_object_mut().unwrap().remove("sessionId");
         Ok(response)
     }
@@ -348,6 +391,7 @@ impl Server {
         let window = provider::ModelPort::context_window(&model);
         let mut agent = Agent::new(Arc::new(model), Tools::new(&session.cwd));
         agent.effort = state.effort;
+        agent.system = Instructions::system_prompt(state.instructions.as_ref());
         agent.meter = std::mem::replace(&mut state.meter, Meter::new(None));
         agent.meter.window = window;
 
@@ -479,6 +523,16 @@ fn tool_title(name: &str, arguments: &Value) -> String {
                 None => line.to_owned(),
             }
         }
+        None if name == crate::context::CONTEXT => {
+            match arguments["action"].as_str().unwrap_or_default() {
+                "summarize" => format!(
+                    "Summarize context #{}–#{}",
+                    arguments["from"], arguments["to"]
+                ),
+                "trim" => format!("Trim context items {}", arguments["items"]),
+                _ => "List context".to_owned(),
+            }
+        }
         None => name.to_owned(),
     }
 }
@@ -549,6 +603,10 @@ fn replay(item: &Item) -> Vec<Value> {
             is_error,
             ..
         } => vec![tool_result(call_id, output, *is_error)],
+        Item::Summary { text, replaced } => vec![text_chunk(
+            "agent_thought_chunk",
+            &format!("Context summary of {replaced} earlier items:\n{text}"),
+        )],
         Item::Session { .. } | Item::Note { .. } => vec![],
     }
 }
@@ -703,6 +761,7 @@ mod tests {
         }];
         let state = State {
             history: History::in_memory(),
+            instructions: None,
             model: "gpt-5.6-sol".into(),
             effort: Some(Effort::High),
             meter: Meter::new(None),
@@ -716,6 +775,27 @@ mod tests {
         );
         assert_eq!(options[1]["category"], "thought_level");
         assert_eq!(options[1]["currentValue"], "high");
+    }
+
+    #[test]
+    fn instructions_append_to_or_replace_the_harness_prompt() {
+        let role = json!({"mode": "append", "content": [
+            {"type": "text", "text": "Agentworks session s1."},
+            {"type": "text", "text": "You review code."},
+        ]});
+        let append = Instructions::parse(&role).unwrap();
+        let prompt = Instructions::system_prompt(append.as_ref());
+        assert!(prompt.starts_with(SYSTEM_PROMPT));
+        assert!(prompt.ends_with("\n\nAgentworks session s1.\n\nYou review code."));
+        let replace = Instructions::parse(
+            &json!({"mode": "override", "content": [{"type": "text", "text": "Only this."}]}),
+        )
+        .unwrap();
+        assert_eq!(Instructions::system_prompt(replace.as_ref()), "Only this.");
+        assert_eq!(Instructions::parse(&Value::Null).unwrap(), None);
+        assert_eq!(Instructions::system_prompt(None), SYSTEM_PROMPT);
+        assert!(Instructions::parse(&json!({"mode": "merge", "content": []})).is_err());
+        assert!(Instructions::parse(&json!({"content": [{"type": "image", "data": ""}]})).is_err());
     }
 
     #[test]

@@ -385,6 +385,9 @@ fn to_messages(system: &str, items: &[Item]) -> Result<Vec<Arc<Message>>, Error>
     for item in items {
         match item {
             Item::User { text } | Item::Note { text } => texts.push(UserContent::text(text)),
+            Item::Summary { text, replaced } => texts.push(UserContent::text(format!(
+                "<context-summary replaced-items=\"{replaced}\">\n{text}\n</context-summary>"
+            ))),
             Item::ToolResult {
                 call_id,
                 name,
