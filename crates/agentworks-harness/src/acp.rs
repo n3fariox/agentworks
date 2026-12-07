@@ -11,6 +11,7 @@ use crate::{
     history::{History, Item, Part},
     mcp::McpServers,
     provider::{self, Connection, Effort, Event, Finish, ModelInfo, RigModel},
+    tasks::{Event as TaskEvent, Tasks},
     tools::{self, Tools},
 };
 use agent_client_protocol::{
@@ -20,7 +21,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
@@ -104,6 +108,8 @@ struct Session {
     mcp: Arc<McpServers>,
     /// Problems to show at the start of the next prompt.
     notices: Mutex<Vec<String>>,
+    /// Background work; it outlives turns but not the session.
+    tasks: Arc<Tasks>,
     state: AsyncMutex<State>,
     /// Set while a prompt runs; `session/cancel` fires it.
     cancel: Mutex<Option<oneshot::Sender<()>>>,
@@ -159,6 +165,8 @@ struct State {
 
 struct Server {
     settings: Settings,
+    /// The client takes AIR `asyncTasks` updates.
+    async_tasks: AtomicBool,
     models: Vec<ModelInfo>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
@@ -205,7 +213,46 @@ impl Server {
         cx: &ConnectionTo<Client>,
     ) -> Result<Value> {
         match method {
-            "initialize" => Ok(json!({
+            "initialize" => {
+                let air = &params["clientCapabilities"]["_meta"]["jetbrains"]["air"];
+                let tasks = air["version"].as_u64().is_some_and(|v| v >= 1)
+                    && air["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.iter().any(|c| c == "asyncTasks"));
+                self.async_tasks.store(tasks, Ordering::Relaxed);
+                let mut response = self.initialize();
+                if tasks {
+                    response["_meta"]["jetbrains"] =
+                        json!({"air": {"version": 1, "capabilities": ["asyncTasks"]}});
+                }
+                Ok(response)
+            }
+            "_session/async_task/stop" => {
+                let session = self.session(&params)?;
+                let task = field(&params, "asyncTaskId")?;
+                Ok(json!({"stopped": session.tasks.stop(task)}))
+            }
+            "session/new" => self.new_session(&params, cx).await,
+            "session/load" => self.load_session(&params, cx).await,
+            "session/list" => self.list_sessions(&params),
+            "session/prompt" => self.prompt(&params, cx).await,
+            "session/set_config_option" => self.set_config_option(&params).await,
+            "session/close" => {
+                let id = field(&params, "sessionId")?;
+                if let Some(session) = self.sessions.lock().unwrap().remove(id) {
+                    session.tasks.stop_all();
+                    if let Some(cancel) = session.cancel.lock().unwrap().take() {
+                        let _ = cancel.send(());
+                    }
+                }
+                Ok(json!({}))
+            }
+            _ => Err(Error::method_not_found()),
+        }
+    }
+
+    fn initialize(&self) -> Value {
+        json!({
                 "protocolVersion": 1,
                 "agentCapabilities": {
                     "loadSession": true,
@@ -214,26 +261,16 @@ impl Server {
                 },
                 "agentInfo": {"name": "agentworks-harness", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": [],
-            })),
-            "session/new" => self.new_session(&params).await,
-            "session/load" => self.load_session(&params, cx).await,
-            "session/list" => self.list_sessions(&params),
-            "session/prompt" => self.prompt(&params, cx).await,
-            "session/set_config_option" => self.set_config_option(&params).await,
-            "session/close" => {
-                let id = field(&params, "sessionId")?;
-                if let Some(session) = self.sessions.lock().unwrap().remove(id)
-                    && let Some(cancel) = session.cancel.lock().unwrap().take()
-                {
-                    let _ = cancel.send(());
-                }
-                Ok(json!({}))
-            }
-            _ => Err(Error::method_not_found()),
-        }
+        })
     }
 
-    async fn open(&self, history: History, cwd: PathBuf, params: &Value) -> Result<Value> {
+    async fn open(
+        &self,
+        history: History,
+        cwd: PathBuf,
+        params: &Value,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<Value> {
         let (mcp, notices) = McpServers::connect(&params["mcpServers"], &cwd).await;
         let state = State {
             history,
@@ -244,10 +281,26 @@ impl Server {
         };
         let options = config_options(&self.models, &state);
         let id = state.history.id().to_owned();
+        let tasks = Tasks::new(self.sessions_dir().join(format!("{id}.tasks")));
+        if self.async_tasks.load(Ordering::Relaxed) {
+            let (events, mut received) = mpsc::unbounded_channel();
+            tasks.subscribe(events);
+            let (cx, id) = (cx.clone(), id.clone());
+            tokio::spawn(async move {
+                while let Some(event) = received.recv().await {
+                    for update in task_updates(&event) {
+                        if send_update(&cx, &id, update).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
         let session = Arc::new(Session {
             cwd,
             mcp: Arc::new(mcp),
             notices: Mutex::new(notices),
+            tasks,
             state: AsyncMutex::new(state),
             cancel: Mutex::new(None),
         });
@@ -255,14 +308,14 @@ impl Server {
         Ok(json!({"sessionId": id, "configOptions": options}))
     }
 
-    async fn new_session(&self, params: &Value) -> Result<Value> {
+    async fn new_session(&self, params: &Value, cx: &ConnectionTo<Client>) -> Result<Value> {
         let cwd = absolute_dir(field(params, "cwd")?)?;
         // Make sure a model exists before creating a file for the session.
         self.default_model()?;
         // Reject a bad system prompt before creating a file for the session.
         Instructions::parse(&params["systemPrompt"])?;
         let history = History::create_in(&self.sessions_dir(), &cwd).map_err(failure)?;
-        self.open(history, cwd, params).await
+        self.open(history, cwd, params, cx).await
     }
 
     fn history_path(&self, id: &str) -> Result<PathBuf> {
@@ -292,7 +345,7 @@ impl Server {
                 send_update(cx, id, update)?;
             }
         }
-        let mut response = self.open(history, cwd, params).await?;
+        let mut response = self.open(history, cwd, params, cx).await?;
         response.as_object_mut().unwrap().remove("sessionId");
         Ok(response)
     }
@@ -401,7 +454,9 @@ impl Server {
         for notice in notices {
             send_update(cx, &id, text_chunk("agent_thought_chunk", &notice))?;
         }
-        let tools = Tools::new(&session.cwd).with_mcp(session.mcp.clone());
+        let tools = Tools::new(&session.cwd)
+            .with_mcp(session.mcp.clone())
+            .with_tasks(session.tasks.clone());
         let mut agent = Agent::new(Arc::new(model), tools);
         agent.effort = state.effort;
         agent.system = Instructions::system_prompt(state.instructions.as_ref());
@@ -574,6 +629,38 @@ fn tool_result(id: &str, output: &str, is_error: bool) -> Value {
     })
 }
 
+/// A task event as AIR `asyncTasks` updates.
+fn task_updates(event: &TaskEvent) -> Vec<Value> {
+    match event {
+        TaskEvent::Spawned {
+            id,
+            name,
+            kind,
+            call_id,
+            output,
+        } => vec![
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": call_id,
+                   "_meta": {"jetbrains": {"air": {"version": 1, "asyncTasks": {"backgrounded": true}}}}}),
+            json!({"sessionUpdate": "async_task_spawned", "asyncTaskId": id, "name": name,
+                   "taskType": kind, "description": name, "showInTranscript": false, "canStop": true,
+                   "toolCallId": call_id, "outputFilePath": output}),
+        ],
+        TaskEvent::Progress { id, summary } => vec![
+            json!({"sessionUpdate": "async_task_progress", "asyncTaskId": id, "summary": summary}),
+        ],
+        TaskEvent::State {
+            id,
+            state,
+            call_id,
+            summary,
+        } => vec![
+            json!({"sessionUpdate": "async_task_state_update", "asyncTaskId": id,
+                         "state": state.word(), "toolCallId": call_id,
+                         "summary": summary.chars().take(2_000).collect::<String>()}),
+        ],
+    }
+}
+
 /// A live turn update as ACP session updates.
 fn live(update: &Update) -> Vec<Value> {
     match update {
@@ -640,6 +727,7 @@ pub async fn run_with(settings: Settings) -> Result<()> {
     let models = provider::available_models(settings.managed_chatgpt);
     let server = Arc::new(Server {
         settings,
+        async_tasks: AtomicBool::new(false),
         models,
         sessions: Mutex::default(),
     });
@@ -821,6 +909,7 @@ mod tests {
     #[test]
     fn session_ids_cannot_leave_the_sessions_directory() {
         let server = Server {
+            async_tasks: AtomicBool::new(false),
             settings: Settings {
                 home: PathBuf::from("/h"),
                 managed_chatgpt: false,

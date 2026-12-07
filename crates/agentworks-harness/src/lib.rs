@@ -8,4 +8,5 @@ pub mod context;
 pub mod history;
 pub mod mcp;
 pub mod provider;
+pub mod tasks;
 pub mod tools;

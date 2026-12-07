@@ -2,14 +2,14 @@
 //! the model answers without calling a tool.
 use crate::{
     context,
-    history::{History, Item},
+    history::{History, Item, Part},
     provider::{
         Effort, Error as ModelError, Event, Finish, ModelPort, ToolSpec, TurnRequest, Usage,
     },
     tools::{self, Tools},
 };
-use futures::future::join_all;
-use serde_json::Value;
+use futures::future::{BoxFuture, join_all};
+use serde_json::{Value, json};
 use std::{
     fmt, io,
     sync::Arc,
@@ -17,13 +17,68 @@ use std::{
 };
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+pub const AGENT: &str = "agent";
+
+const SUBAGENT_PROMPT: &str = "\
+You are a subagent of a coding agent, doing one delegated task in the user's working \
+directory with the tools you have. Work efficiently. Your final reply, without a tool call, \
+is all the delegating agent will see: make it a complete, self-contained answer.";
+
+fn agent_spec() -> ToolSpec {
+    ToolSpec {
+        name: AGENT.into(),
+        description: "Delegate a self-contained task to a subagent with a fresh context and \
+            your tools; it returns only its final answer. With background: true it runs as a \
+            background task and you are told its answer when it finishes."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "The whole task: the subagent sees nothing else."},
+                "name": {"type": "string", "description": "A short label for the task."},
+                "background": {"type": "boolean"}
+            },
+            "required": ["prompt"]
+        }),
+    }
+}
+
+/// The text of the last reply in `history`.
+fn final_answer(history: &History) -> String {
+    history
+        .items()
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            Item::Assistant { parts, .. } => {
+                let text: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Part::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                (!text.is_empty()).then(|| text.join("\n"))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "(the subagent gave no answer)".into())
+}
+
 pub const SYSTEM_PROMPT: &str = "\
 You are a coding agent. You run inside a minimal harness: one loop that sends this \
 conversation to you, runs the tools you call, and appends their results. How you approach \
 the task and how you use your context are yours to decide. Complete the task as efficiently \
 and accurately as you can.
 
-Tools: shell, and context. Independent commands can be issued as parallel tool calls.
+Tools: shell, context, and, when available, agent, tasks and MCP servers' tools. Independent \
+commands can be issued as parallel tool calls.
+
+Long work can run in the background: a shell command with background: true, or an agent \
+with background: true. You are told when each background task finishes; the tasks tool lists \
+them, waits for them, reads their output and stops them. The agent tool hands a \
+self-contained task to a subagent with a fresh context and returns only its answer, which \
+keeps exploration out of your own context.
 
 Your context is yours to manage: the context tool lists the earlier items of this \
 conversation, trims tool outputs you no longer need, and replaces a range of earlier items \
@@ -172,8 +227,17 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(model: Arc<dyn ModelPort>, tools: Tools) -> Self {
+        Self::build(model, tools, true)
+    }
+
+    fn build(model: Arc<dyn ModelPort>, tools: Tools, delegates: bool) -> Self {
         let window = model.context_window();
-        let specs = tools.specs().into_iter().chain([context::spec()]).collect();
+        let specs = tools
+            .specs()
+            .into_iter()
+            .chain([context::spec()])
+            .chain(delegates.then(agent_spec))
+            .collect();
         Self {
             model,
             tools,
@@ -199,6 +263,11 @@ impl Agent {
             text: prompt.into(),
         })?;
         for step in 0..self.max_steps {
+            if let Some(tasks) = self.tools.tasks() {
+                for report in tasks.take_finished() {
+                    history.push(Item::Note { text: report })?;
+                }
+            }
             let (events, mut received) = mpsc::unbounded_channel();
             let forward = {
                 let updates = updates.clone();
@@ -227,7 +296,10 @@ impl Agent {
                 .collect();
             history.push(reply.item)?;
             if calls.is_empty() {
-                let line = self.meter.line();
+                let mut line = self.meter.line();
+                if let Some(running) = self.tools.tasks().map(|t| t.running()).filter(|n| *n > 0) {
+                    line.push_str(&format!(" | {running} background task(s) running"));
+                }
                 let _ = updates.send(Update::Meter(self.meter.clone()));
                 history.push(Item::Note { text: line })?;
                 return Ok(TurnEnd {
@@ -235,19 +307,22 @@ impl Agent {
                     calls: step + 1,
                 });
             }
+            let agent = &*self;
             let runs = calls.iter().map(|(id, name, arguments)| {
                 let _ = updates.send(Update::ToolStart {
                     id: id.clone(),
                     name: name.clone(),
                     arguments: arguments.clone(),
                 });
-                let tools = &self.tools;
+                let tools = &agent.tools;
                 async move {
                     // Context edits run afterwards, one at a time, on the history.
                     if name == context::CONTEXT {
                         None
+                    } else if name == AGENT {
+                        Some(agent.delegate(id, arguments).await)
                     } else {
-                        Some(tools.call(name, arguments).await)
+                        Some(tools.call(id, name, arguments).await)
                     }
                 }
             });
@@ -281,6 +356,116 @@ impl Agent {
             history.push(Item::Note { text: line })?;
         }
         Err(Error::TooManySteps(self.max_steps))
+    }
+}
+
+impl Agent {
+    /// A subagent: the same model and tools, a fresh context, no delegation
+    /// and no background tasks of its own.
+    fn child(&self) -> Agent {
+        let mut child = Agent::build(self.model.clone(), self.tools.without_tasks(), false);
+        child.system = SUBAGENT_PROMPT.to_owned();
+        child.effort = self.effort;
+        child.max_steps = 40;
+        child
+    }
+
+    /// Run an `agent` call.
+    async fn delegate(&self, call_id: &str, arguments: &Value) -> tools::Output {
+        let Some(prompt) = arguments["prompt"]
+            .as_str()
+            .filter(|p| !p.trim().is_empty())
+        else {
+            return tools::Output::error("agent: `prompt` is required");
+        };
+        let name = arguments["name"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                prompt
+                    .split_whitespace()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+        let mut child = self.child();
+        if arguments["background"] != true {
+            let mut history = History::in_memory();
+            let (updates, _ignored) = mpsc::unbounded_channel();
+            return match run_child(&mut child, &mut history, prompt.to_owned(), updates).await {
+                Ok(_) => tools::Output {
+                    text: final_answer(&history),
+                    is_error: false,
+                },
+                Err(error) => tools::Output::error(format!("agent: {error}")),
+            };
+        }
+        let Some(tasks) = self.tools.tasks().cloned() else {
+            return tools::Output::error("background agents are not available here");
+        };
+        let prompt = prompt.to_owned();
+        let reporter = tasks.clone();
+        let started = tasks.start("agent", &name, call_id, move |id, log| async move {
+            let mut history = History::in_memory();
+            let (updates, mut received) = mpsc::unbounded_channel();
+            let watch = async {
+                while let Some(update) = received.recv().await {
+                    if let Update::ToolStart {
+                        name, arguments, ..
+                    } = update
+                    {
+                        let line = format!("→ {name} {}", arguments);
+                        reporter.progress(&id, line.chars().take(200).collect::<String>());
+                        append(&log, &format!("{line}\n"));
+                    }
+                }
+            };
+            let (result, ()) =
+                tokio::join!(run_child(&mut child, &mut history, prompt, updates), watch);
+            match result {
+                Ok(_) => {
+                    let answer = final_answer(&history);
+                    append(&log, &format!("\n{answer}\n"));
+                    (crate::tasks::State::Completed, answer)
+                }
+                Err(error) => (crate::tasks::State::Failed, error.to_string()),
+            }
+        });
+        match started {
+            Ok((id, log)) => tools::Output {
+                text: format!(
+                    "Started background agent {id} ({name}); its tool calls are logged to {}. \
+                     You will be told its answer when it finishes.",
+                    log.display()
+                ),
+                is_error: false,
+            },
+            Err(error) => {
+                tools::Output::error(format!("could not start a background agent: {error}"))
+            }
+        }
+    }
+}
+
+/// A subagent's turn, boxed: a turn can delegate, so its future cannot hold
+/// another turn's future by value.
+fn run_child<'a>(
+    child: &'a mut Agent,
+    history: &'a mut History,
+    prompt: String,
+    updates: UnboundedSender<Update>,
+) -> BoxFuture<'a, Result<TurnEnd, Error>> {
+    Box::pin(child.turn(history, prompt, updates))
+}
+
+fn append(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(text.as_bytes());
     }
 }
 
@@ -500,6 +685,185 @@ mod tests {
             matches!(&seen[2][4], Item::ToolResult { call_id, output, is_error: false, .. }
             if call_id == "b" && output.contains("3 items"))
         );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn waiting_delivers_a_background_result() {
+        let dir = std::env::temp_dir().join(format!("aw-harness-bg-{}", std::process::id()));
+        let tasks = crate::tasks::Tasks::new(&dir);
+        let model = Arc::new(Scripted {
+            replies: Mutex::new(vec![
+                reply(
+                    vec![Part::ToolCall {
+                        id: "a".into(),
+                        name: tools::SHELL.into(),
+                        arguments: json!({"command": "sleep 0.3; echo bg-done", "background": true}),
+                    }],
+                    Finish::ToolCalls,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "started".into(),
+                    }],
+                    Finish::Stop,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "saw it".into(),
+                    }],
+                    Finish::Stop,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "again".into(),
+                    }],
+                    Finish::Stop,
+                ),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let tools = Tools::new(&dir).with_tasks(tasks.clone());
+        let mut agent = Agent::new(model.clone(), tools);
+        let mut history = History::in_memory();
+        let (updates, _received) = mpsc::unbounded_channel();
+        agent
+            .turn(&mut history, "start it", updates.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&history.items()[3], Item::ToolResult { output, .. } if output.contains("Started background task t1"))
+        );
+        assert!(
+            matches!(history.items().last(), Some(Item::Note { text }) if text.contains("1 background task(s) running"))
+        );
+        // Finishes after the turn ended.
+        tasks
+            .handle(&json!({"action": "wait", "id": "t1", "timeout_secs": 10}))
+            .await;
+        agent
+            .turn(&mut history, "next", updates.clone())
+            .await
+            .unwrap();
+        agent.turn(&mut history, "and next", updates).await.unwrap();
+        let seen = model.seen.lock().unwrap();
+        let reports = |items: &[Item]| {
+            items
+                .iter()
+                .filter(|i| matches!(i, Item::Note { text } if text.contains("bg-done")))
+                .count()
+        };
+        // `wait` above delivered it, so neither later request repeats it.
+        assert_eq!(reports(&seen[2]), 0);
+        drop(seen);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn finished_tasks_are_reported_before_the_next_request() {
+        let dir = std::env::temp_dir().join(format!("aw-harness-bg2-{}", std::process::id()));
+        let tasks = crate::tasks::Tasks::new(&dir);
+        let model = Arc::new(Scripted {
+            replies: Mutex::new(vec![
+                reply(
+                    vec![Part::ToolCall {
+                        id: "a".into(),
+                        name: tools::SHELL.into(),
+                        arguments: json!({"command": "echo bg-done", "background": true}),
+                    }],
+                    Finish::ToolCalls,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "started".into(),
+                    }],
+                    Finish::Stop,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "saw it".into(),
+                    }],
+                    Finish::Stop,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "again".into(),
+                    }],
+                    Finish::Stop,
+                ),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(model.clone(), Tools::new(&dir).with_tasks(tasks.clone()));
+        let mut history = History::in_memory();
+        let (updates, _received) = mpsc::unbounded_channel();
+        agent
+            .turn(&mut history, "start it", updates.clone())
+            .await
+            .unwrap();
+        while tasks.running() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        agent
+            .turn(&mut history, "next", updates.clone())
+            .await
+            .unwrap();
+        agent.turn(&mut history, "and next", updates).await.unwrap();
+        let seen = model.seen.lock().unwrap();
+        let reports = |items: &[Item]| {
+            items
+                .iter()
+                .filter(|i| matches!(i, Item::Note { text } if text.contains("t1 (shell echo bg-done) completed") && text.contains("bg-done")))
+                .count()
+        };
+        assert_eq!(reports(&seen[2]), 1, "told once, before the next request");
+        assert_eq!(reports(&seen[3]), 1, "and not told again");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn foreground_agents_return_their_answer() {
+        let model = Arc::new(Scripted {
+            replies: Mutex::new(vec![
+                reply(
+                    vec![Part::ToolCall {
+                        id: "d".into(),
+                        name: AGENT.into(),
+                        arguments: json!({"prompt": "find the config"}),
+                    }],
+                    Finish::ToolCalls,
+                ),
+                // The subagent's own reply.
+                reply(
+                    vec![Part::Text {
+                        text: "it is in etc/app.toml".into(),
+                    }],
+                    Finish::Stop,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "done".into(),
+                    }],
+                    Finish::Stop,
+                ),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(model.clone(), Tools::new(std::env::temp_dir()));
+        let mut history = History::in_memory();
+        let (updates, _received) = mpsc::unbounded_channel();
+        agent
+            .turn(&mut history, "where is the config?", updates)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&history.items()[3], Item::ToolResult { call_id, output, is_error: false, .. }
+            if call_id == "d" && output == "it is in etc/app.toml")
+        );
+        let seen = model.seen.lock().unwrap();
+        // The subagent saw only its own task.
+        assert!(matches!(&seen[1][1], Item::User { text } if text == "find the config"));
     }
 
     #[test]

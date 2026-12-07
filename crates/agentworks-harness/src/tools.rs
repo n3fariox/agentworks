@@ -1,7 +1,16 @@
 //! The tools the model can call. Freehand-style: the shell is the main tool.
-use crate::{mcp::McpServers, provider::ToolSpec};
+use crate::{
+    mcp::McpServers,
+    provider::ToolSpec,
+    tasks::{self, State, Tasks},
+};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{io::AsyncReadExt, process::Command};
 
 pub const SHELL: &str = "shell";
@@ -9,23 +18,28 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest output kept in the conversation; the middle is cut.
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
 
-fn shell_spec() -> ToolSpec {
+fn shell_spec(background: bool) -> ToolSpec {
+    let mut description = format!(
+        "Run a command with {} in the working directory and return its exit status, \
+         stdout and stderr. Set timeout_secs for long commands (default {}).",
+        shell_name(),
+        DEFAULT_TIMEOUT.as_secs()
+    );
+    let mut properties = json!({
+        "command": {"type": "string", "description": "The command line to run."},
+        "timeout_secs": {"type": "integer", "minimum": 1}
+    });
+    if background {
+        description.push_str(
+            " With background: true it returns at once and runs as a background task \
+             (servers, watchers, long builds), with no timeout; you are told when it ends.",
+        );
+        properties["background"] = json!({"type": "boolean"});
+    }
     ToolSpec {
         name: SHELL.into(),
-        description: format!(
-            "Run a command with {} in the working directory and return its exit status, \
-             stdout and stderr. Set timeout_secs for long commands (default {}).",
-            shell_name(),
-            DEFAULT_TIMEOUT.as_secs()
-        ),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "The command line to run."},
-                "timeout_secs": {"type": "integer", "minimum": 1}
-            },
-            "required": ["command"]
-        }),
+        description,
+        parameters: json!({"type": "object", "properties": properties, "required": ["command"]}),
     }
 }
 
@@ -49,6 +63,7 @@ impl Output {
 pub struct Tools {
     cwd: PathBuf,
     mcp: Option<Arc<McpServers>>,
+    tasks: Option<Arc<Tasks>>,
 }
 
 impl Tools {
@@ -56,6 +71,25 @@ impl Tools {
         Self {
             cwd: cwd.into(),
             mcp: None,
+            tasks: None,
+        }
+    }
+
+    /// Let commands run in the background as tasks of `tasks`.
+    pub fn with_tasks(mut self, tasks: Arc<Tasks>) -> Self {
+        self.tasks = Some(tasks);
+        self
+    }
+
+    pub fn tasks(&self) -> Option<&Arc<Tasks>> {
+        self.tasks.as_ref()
+    }
+
+    /// These tools without background tasks.
+    pub fn without_tasks(&self) -> Self {
+        Self {
+            tasks: None,
+            ..self.clone()
         }
     }
 
@@ -70,26 +104,65 @@ impl Tools {
             .mcp
             .iter()
             .flat_map(|servers| servers.specs().iter().cloned());
-        std::iter::once(shell_spec()).chain(mcp).collect()
+        let tasks = self.tasks.iter().map(|_| Tasks::spec());
+        std::iter::once(shell_spec(self.tasks.is_some()))
+            .chain(tasks)
+            .chain(mcp)
+            .collect()
     }
 
-    /// Run one call. Dropping the future kills the command.
-    pub async fn call(&self, name: &str, arguments: &Value) -> Output {
+    /// Run call `id`. Dropping the future kills a foreground command.
+    pub async fn call(&self, id: &str, name: &str, arguments: &Value) -> Output {
         match name {
             SHELL => {
                 let Some(command) = arguments.get("command").and_then(Value::as_str) else {
                     return Output::error("shell: `command` is required");
                 };
+                if arguments["background"] == true {
+                    return self.background(id, command);
+                }
                 let timeout = arguments
                     .get("timeout_secs")
                     .and_then(Value::as_u64)
                     .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
                 self.shell(command, timeout).await
             }
+            tasks::TASKS => match &self.tasks {
+                Some(tasks) => tasks.handle(arguments).await,
+                None => Output::error("background tasks are not available here"),
+            },
             other => match &self.mcp {
                 Some(servers) if servers.offers(other) => servers.call(other, arguments).await,
                 _ => Output::error(format!("unknown tool `{other}`")),
             },
+        }
+    }
+
+    fn background(&self, call_id: &str, command: &str) -> Output {
+        let Some(tasks) = &self.tasks else {
+            return Output::error("background tasks are not available here");
+        };
+        let name = command
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let cwd = self.cwd.clone();
+        let line = command.to_owned();
+        match tasks.start("shell", &name, call_id, move |_, output| {
+            run_to_file(cwd, line, output)
+        }) {
+            Ok((id, output)) => Output {
+                text: format!(
+                    "Started background task {id}; its output goes to {}. You will be told when \
+                     it finishes; `tasks` can wait for it, read its output or stop it.",
+                    output.display()
+                ),
+                is_error: false,
+            },
+            Err(error) => Output::error(format!("could not start a background task: {error}")),
         }
     }
 
@@ -158,6 +231,60 @@ impl Tools {
                 }
             }
         }
+    }
+}
+
+/// Run `command` to its end with its output going to `output`; dropping the
+/// future (stopping the task) kills its whole process group.
+async fn run_to_file(cwd: PathBuf, command: String, output: PathBuf) -> (State, String) {
+    let file = match std::fs::File::create(&output) {
+        Ok(file) => file,
+        Err(error) => {
+            return (
+                State::Failed,
+                format!("could not create {}: {error}", output.display()),
+            );
+        }
+    };
+    let err = match file.try_clone() {
+        Ok(err) => err,
+        Err(error) => return (State::Failed, format!("could not open the output: {error}")),
+    };
+    let mut process = shell_command(&command);
+    process
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(file)
+        .stderr(err)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return (
+                State::Failed,
+                format!("could not start {}: {error}", shell_name()),
+            );
+        }
+    };
+    let mut group = Group(child.id());
+    let status = child.wait().await;
+    group.0 = None;
+    let text = |status: String| format!("{status}\n{}", tasks::tail(Path::new(&output), 2_000));
+    match status {
+        Ok(status) if status.success() => (State::Completed, text("exit status: 0".into())),
+        Ok(status) => (
+            State::Failed,
+            text(format!(
+                "exit status: {}",
+                status.code().map_or("signal".into(), |c| c.to_string())
+            )),
+        ),
+        Err(error) => (
+            State::Failed,
+            format!("could not wait for the command: {error}"),
+        ),
     }
 }
 
@@ -236,13 +363,13 @@ mod tests {
     async fn shell_reports_status_and_streams() {
         let tools = Tools::new(std::env::temp_dir());
         let ok = tools
-            .call(SHELL, &json!({"command": "echo out; echo err >&2"}))
+            .call("c", SHELL, &json!({"command": "echo out; echo err >&2"}))
             .await;
         assert!(!ok.is_error);
         assert!(ok.text.contains("exit status: 0"));
         assert!(ok.text.contains("stdout:\nout\n"));
         assert!(ok.text.contains("stderr:\nerr\n"));
-        let failed = tools.call(SHELL, &json!({"command": "exit 3"})).await;
+        let failed = tools.call("c", SHELL, &json!({"command": "exit 3"})).await;
         assert!(failed.is_error);
         assert!(failed.text.contains("exit status: 3"));
     }
@@ -252,7 +379,11 @@ mod tests {
     async fn shell_times_out() {
         let tools = Tools::new(std::env::temp_dir());
         let out = tools
-            .call(SHELL, &json!({"command": "sleep 5", "timeout_secs": 1}))
+            .call(
+                "c",
+                SHELL,
+                &json!({"command": "sleep 5", "timeout_secs": 1}),
+            )
             .await;
         assert!(out.is_error);
         assert!(out.text.contains("timed out after 1s"));
@@ -265,7 +396,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tools = Tools::new(&dir);
         let call = json!({"command": "sleep 30 & echo $! > pid; wait"});
-        let run = tools.call(SHELL, &call);
+        let run = tools.call("c", SHELL, &call);
         let pid_file = dir.join("pid");
         let cancelled = async {
             while std::fs::read_to_string(&pid_file).map_or(true, |s| s.trim().is_empty()) {
@@ -300,7 +431,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_bad_calls() {
         let tools = Tools::new(std::env::temp_dir());
-        assert!(tools.call("nope", &json!({})).await.is_error);
-        assert!(tools.call(SHELL, &json!({})).await.is_error);
+        assert!(tools.call("c", "nope", &json!({})).await.is_error);
+        assert!(tools.call("c", SHELL, &json!({})).await.is_error);
     }
 }

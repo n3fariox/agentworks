@@ -1,0 +1,523 @@
+//! Background tasks: shell commands and subagents that outlive the tool call
+//! and the turn that started them. A session owns its tasks. The model hears
+//! of each finished task once, as a note before its next request, and can
+//! list, wait for, read and stop them with the `tasks` tool.
+use crate::{provider::ToolSpec, tools::Output};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, mpsc::UnboundedSender},
+    task::AbortHandle,
+};
+
+pub const TASKS: &str = "tasks";
+const RESULT_TAIL: usize = 4_000;
+const MAX_WAIT: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl State {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// What a client is told about tasks.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Spawned {
+        id: String,
+        name: String,
+        kind: &'static str,
+        call_id: String,
+        output: PathBuf,
+    },
+    Progress {
+        id: String,
+        summary: String,
+    },
+    State {
+        id: String,
+        state: State,
+        call_id: String,
+        summary: String,
+    },
+}
+
+struct Task {
+    name: String,
+    kind: &'static str,
+    call_id: String,
+    state: State,
+    output: PathBuf,
+    result: String,
+    /// The model has been told how it ended.
+    delivered: bool,
+    abort: Option<AbortHandle>,
+}
+
+#[derive(Default)]
+struct Inner {
+    next: u64,
+    tasks: BTreeMap<u64, Task>,
+    events: Option<UnboundedSender<Event>>,
+}
+
+/// One session's tasks.
+pub struct Tasks {
+    dir: PathBuf,
+    inner: Mutex<Inner>,
+    finished: Notify,
+}
+
+fn parse_id(id: &str) -> Option<u64> {
+    id.strip_prefix('t')?.parse().ok()
+}
+
+fn ok(text: impl Into<String>) -> Output {
+    Output {
+        text: text.into(),
+        is_error: false,
+    }
+}
+
+fn error(text: impl Into<String>) -> Output {
+    Output {
+        text: text.into(),
+        is_error: true,
+    }
+}
+
+/// The end of a file's text, for results.
+pub fn tail(path: &Path, chars: usize) -> String {
+    let text = std::fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let count = text.chars().count();
+    if count <= chars {
+        return text;
+    }
+    let tail: String = text.chars().skip(count - chars).collect();
+    format!("[... {} characters before]\n{tail}", count - chars)
+}
+
+impl Tasks {
+    /// Tasks whose output files go in `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            dir: dir.into(),
+            inner: Mutex::default(),
+            finished: Notify::new(),
+        })
+    }
+
+    /// Send task events to `events` from now on.
+    pub fn subscribe(&self, events: UnboundedSender<Event>) {
+        self.inner.lock().unwrap().events = Some(events);
+    }
+
+    fn emit(inner: &Inner, event: Event) {
+        if let Some(events) = &inner.events {
+            let _ = events.send(event);
+        }
+    }
+
+    /// Start a task. `run` gets the task's id and output file and ends with
+    /// its state and result; stopping the task drops it.
+    pub fn start<F>(
+        self: &Arc<Self>,
+        kind: &'static str,
+        name: &str,
+        call_id: &str,
+        run: impl FnOnce(String, PathBuf) -> F,
+    ) -> std::io::Result<(String, PathBuf)>
+    where
+        F: Future<Output = (State, String)> + Send + 'static,
+    {
+        std::fs::create_dir_all(&self.dir)?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.next += 1;
+        let number = inner.next;
+        let id = format!("t{number}");
+        let output = self.dir.join(format!("{id}.log"));
+        let work = run(id.clone(), output.clone());
+        let tasks = self.clone();
+        let handle = tokio::spawn(async move {
+            let (state, result) = work.await;
+            tasks.finish(number, state, result);
+        });
+        inner.tasks.insert(
+            number,
+            Task {
+                name: name.to_owned(),
+                kind,
+                call_id: call_id.to_owned(),
+                state: State::Running,
+                output: output.clone(),
+                result: String::new(),
+                delivered: false,
+                abort: Some(handle.abort_handle()),
+            },
+        );
+        Self::emit(
+            &inner,
+            Event::Spawned {
+                id: id.clone(),
+                name: name.to_owned(),
+                kind,
+                call_id: call_id.to_owned(),
+                output: output.clone(),
+            },
+        );
+        Ok((id, output))
+    }
+
+    pub fn progress(&self, id: &str, summary: impl Into<String>) {
+        let inner = self.inner.lock().unwrap();
+        let running = parse_id(id)
+            .and_then(|n| inner.tasks.get(&n))
+            .is_some_and(|task| task.state == State::Running);
+        if running {
+            Self::emit(
+                &inner,
+                Event::Progress {
+                    id: id.to_owned(),
+                    summary: summary.into(),
+                },
+            );
+        }
+    }
+
+    fn finish(&self, number: u64, state: State, result: String) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(task) = inner.tasks.get_mut(&number) else {
+            return;
+        };
+        if task.state != State::Running {
+            return;
+        }
+        task.state = state;
+        task.result = result;
+        task.abort = None;
+        let event = Event::State {
+            id: format!("t{number}"),
+            state,
+            call_id: task.call_id.clone(),
+            summary: task.result.clone(),
+        };
+        Self::emit(&inner, event);
+        drop(inner);
+        self.finished.notify_waiters();
+    }
+
+    /// Stop a running task. Whether it was running.
+    pub fn stop(&self, id: &str) -> bool {
+        let abort = {
+            let mut inner = self.inner.lock().unwrap();
+            match parse_id(id).and_then(|n| inner.tasks.get_mut(&n)) {
+                Some(task) if task.state == State::Running => task.abort.take(),
+                _ => None,
+            }
+        };
+        let Some(abort) = abort else {
+            return false;
+        };
+        abort.abort();
+        if let Some(number) = parse_id(id) {
+            self.finish(number, State::Stopped, "stopped before it finished".into());
+        }
+        true
+    }
+
+    pub fn stop_all(&self) {
+        let running: Vec<String> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .tasks
+                .iter()
+                .filter(|(_, task)| task.state == State::Running)
+                .map(|(n, _)| format!("t{n}"))
+                .collect()
+        };
+        for id in running {
+            self.stop(&id);
+        }
+    }
+
+    fn report(number: u64, task: &Task) -> String {
+        format!(
+            "[background task t{number} ({} {}) {}]\n{}",
+            task.kind,
+            task.name,
+            task.state.word(),
+            task.result
+        )
+    }
+
+    /// Finished tasks the model has not been told about, now told.
+    pub fn take_finished(&self) -> Vec<String> {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .tasks
+            .iter_mut()
+            .filter(|(_, task)| task.state != State::Running && !task.delivered)
+            .map(|(number, task)| {
+                task.delivered = true;
+                Self::report(*number, task)
+            })
+            .collect()
+    }
+
+    pub fn running(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .tasks
+            .values()
+            .filter(|task| task.state == State::Running)
+            .count()
+    }
+
+    fn list(&self) -> String {
+        let inner = self.inner.lock().unwrap();
+        if inner.tasks.is_empty() {
+            return "No background tasks.".into();
+        }
+        inner
+            .tasks
+            .iter()
+            .map(|(number, task)| {
+                format!(
+                    "t{number} {} {} — {} (output: {})",
+                    task.kind,
+                    task.name,
+                    task.state.word(),
+                    task.output.display()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Wait until `id` (or, without one, any undelivered task) has finished.
+    async fn wait(&self, id: Option<u64>, timeout: Duration) -> Output {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.finished.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.inner.lock().unwrap();
+                match id {
+                    Some(number) => match inner.tasks.get_mut(&number) {
+                        None => return error(format!("tasks: no task t{number}")),
+                        Some(task) if task.state != State::Running => {
+                            task.delivered = true;
+                            return ok(Self::report(number, task));
+                        }
+                        Some(_) => {}
+                    },
+                    None => {
+                        let ready: Vec<String> = inner
+                            .tasks
+                            .iter_mut()
+                            .filter(|(_, task)| task.state != State::Running && !task.delivered)
+                            .map(|(number, task)| {
+                                task.delivered = true;
+                                Self::report(*number, task)
+                            })
+                            .collect();
+                        if !ready.is_empty() {
+                            return ok(ready.join("\n\n"));
+                        }
+                        if !inner.tasks.values().any(|t| t.state == State::Running) {
+                            return ok("No background task is running.");
+                        }
+                    }
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return ok(format!(
+                    "Still running after {}s; wait again or keep working.",
+                    timeout.as_secs()
+                ));
+            }
+        }
+    }
+
+    pub fn spec() -> ToolSpec {
+        ToolSpec {
+            name: TASKS.into(),
+            description: "Manage background tasks (shell commands started with background: true, \
+                and background agents). `list` shows them; `wait` blocks until the given task, or \
+                any task, finishes (up to timeout_secs, default 300); `output` reads the end of a \
+                task's output; `stop` ends one. You are also told when each task finishes."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "wait", "output", "stop"]},
+                    "id": {"type": "string", "description": "A task id such as t1."},
+                    "timeout_secs": {"type": "integer", "minimum": 1}
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    /// Run one `tasks` call.
+    pub async fn handle(&self, arguments: &Value) -> Output {
+        let id = arguments["id"].as_str();
+        let number = match id.map(|id| parse_id(id).ok_or(id)) {
+            Some(Err(bad)) => return error(format!("tasks: `{bad}` is not a task id")),
+            Some(Ok(number)) => Some(number),
+            None => None,
+        };
+        match arguments["action"].as_str() {
+            Some("list") => ok(self.list()),
+            Some("wait") => {
+                let timeout = arguments["timeout_secs"]
+                    .as_u64()
+                    .map_or(Duration::from_secs(300), Duration::from_secs)
+                    .min(MAX_WAIT);
+                self.wait(number, timeout).await
+            }
+            Some("output") => {
+                let Some(number) = number else {
+                    return error("tasks output: `id` is required");
+                };
+                let path = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.tasks.get(&number).map(|t| t.output.clone())
+                };
+                match path {
+                    Some(path) => ok(tail(&path, RESULT_TAIL)),
+                    None => error(format!("tasks: no task t{number}")),
+                }
+            }
+            Some("stop") => match id {
+                Some(id) if self.stop(id) => ok(format!("Stopped {id}.")),
+                Some(id) => ok(format!("{id} was not running.")),
+                None => error("tasks stop: `id` is required"),
+            },
+            _ => error("tasks: `action` must be list, wait, output or stop"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("aw-harness-tasks-{name}-{}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn tasks_report_once_and_can_be_awaited() {
+        let tasks = Tasks::new(dir("report"));
+        let (events, mut received) = mpsc::unbounded_channel();
+        tasks.subscribe(events);
+        let (id, output) = tasks
+            .start("shell", "echo hi", "call-1", |_, path| async move {
+                std::fs::write(&path, "hi\n").unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                (State::Completed, "exit status: 0".to_owned())
+            })
+            .unwrap();
+        assert_eq!(id, "t1");
+        assert!(tasks.take_finished().is_empty());
+        let waited = tasks.handle(&json!({"action": "wait", "id": "t1"})).await;
+        assert!(
+            waited.text.contains("t1 (shell echo hi) completed"),
+            "{}",
+            waited.text
+        );
+        // Waiting delivered it: the next request does not repeat it.
+        assert!(tasks.take_finished().is_empty());
+        let read = tasks.handle(&json!({"action": "output", "id": "t1"})).await;
+        assert_eq!(read.text, "hi\n");
+        assert!(
+            matches!(received.recv().await, Some(Event::Spawned { id, kind: "shell", call_id, output: o, .. })
+            if id == "t1" && call_id == "call-1" && o == output)
+        );
+        assert!(matches!(
+            received.recv().await,
+            Some(Event::State {
+                state: State::Completed,
+                ..
+            })
+        ));
+        std::fs::remove_dir_all(dir("report")).ok();
+    }
+
+    #[tokio::test]
+    async fn stopping_drops_the_work_and_is_reported() {
+        let tasks = Tasks::new(dir("stop"));
+        let (dropped, mut was_dropped) = mpsc::unbounded_channel::<()>();
+        struct Guard(mpsc::UnboundedSender<()>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        tasks
+            .start("agent", "slow", "c", |_, _| async move {
+                let _guard = Guard(dropped);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                (State::Completed, String::new())
+            })
+            .unwrap();
+        assert_eq!(tasks.running(), 1);
+        tokio::task::yield_now().await;
+        assert!(tasks.stop("t1"));
+        assert!(!tasks.stop("t1"));
+        assert!(was_dropped.recv().await.is_some());
+        assert_eq!(tasks.running(), 0);
+        let told = tasks.take_finished();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains("stopped"));
+        std::fs::remove_dir_all(dir("stop")).ok();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_any_times_out_while_work_continues() {
+        let tasks = Tasks::new(dir("timeout"));
+        tasks
+            .start("shell", "sleep", "c", |_, _| async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                (State::Completed, String::new())
+            })
+            .unwrap();
+        let out = tasks
+            .handle(&json!({"action": "wait", "timeout_secs": 1}))
+            .await;
+        assert!(out.text.starts_with("Still running after 1s"));
+        assert!(
+            tasks
+                .handle(&json!({"action": "stop", "id": "x9"}))
+                .await
+                .is_error
+        );
+        tasks.stop_all();
+        assert_eq!(tasks.running(), 0);
+        std::fs::remove_dir_all(dir("timeout")).ok();
+    }
+}

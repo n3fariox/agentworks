@@ -3,6 +3,7 @@ use agentworks_harness::{
     agent::{Agent, Update},
     history::History,
     provider::{Connection, Effort, Event, RigModel},
+    tasks::Tasks,
     tools::Tools,
 };
 use std::{io::Write, process::ExitCode, sync::Arc};
@@ -89,7 +90,14 @@ async fn run(args: Args) -> Result<(), String> {
         Some(path) => History::open(path).map_err(|e| e.to_string())?,
         None => History::in_memory(),
     };
-    let mut agent = Agent::new(Arc::new(model), Tools::new(cwd));
+    // Background tasks live as long as this process; their output sits next
+    // to the session file, or in the temporary directory.
+    let tasks_dir = match history.path() {
+        Some(path) => path.with_extension("tasks"),
+        None => std::env::temp_dir().join(format!("agentworks-harness-{}", history.id())),
+    };
+    let tools = Tools::new(cwd).with_tasks(Tasks::new(tasks_dir));
+    let mut agent = Agent::new(Arc::new(model), tools);
     agent.effort = args.effort;
 
     let (updates, mut received) = mpsc::unbounded_channel();

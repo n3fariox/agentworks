@@ -119,7 +119,15 @@ When creating a session, choose a **ChatGPT** model provider from Settings → M
 
 Sessions are JSONL files under `.agentworks/harness/sessions/`, or under `AGENTWORKS_HARNESS_HOME`. Each file starts with the session's id and working directory. Assistant replies keep the provider's native items, so encrypted reasoning replays exactly after a restart. The session id is also the prompt-cache key, so a resumed session keeps its cache. Loading a session replays it; listing filters by directory. Cancelling kills the running command's whole process group. Calls a cancelled turn left open are answered as cancelled before the next turn.
 
-Not yet: permission prompts (commands run without asking), roles, MCP servers, background tasks and subagents, images, and process-group cleanup on Windows. For a quick check outside Agentworks, the crate's development CLI runs one turn in a terminal with keys from the environment: `cargo run -p agentworks-harness -- --model anthropic/claude-sonnet-5-5 --session /tmp/s.jsonl "prompt"`.
+**Roles.** The harness accepts ACP system prompts. Roles and the shared session context are appended to its own prompt, or replace it in override mode.
+
+**Context tool.** The model manages its own context with a `context` tool. `list` shows the earlier items with their sizes. `trim` replaces tool outputs it no longer needs with a marker. `summarize` replaces a range of earlier items with its own summary, which is compaction on demand. Edits only reach items before the reply that makes them, and they never separate a tool call from its result. The history file is rewritten atomically. Each edit makes the provider re-read the conversation from the first edited item.
+
+**MCP servers.** The servers a client passes in `mcpServers`, stdio or streamable HTTP, connect when a session opens or loads. That includes Agentworks' own server. Their tools reach the model as `mcp__<server>__<tool>` and appear as `server · tool`. A server that fails is reported at the start of the next prompt; it does not fail the session.
+
+**Background work.** A shell command with `background: true` runs as a task. Its output goes to a file under the session's `.tasks` directory, with no timeout. The `agent` tool hands a self-contained task to a subagent with a fresh context and the same model and tools, in the foreground or as a background task. The model is told once, before its next request, when each task finishes, even after the turn that started it has ended. A `tasks` tool lists, waits for, reads and stops tasks. Agentworks shows tasks in Background jobs through the AIR `asyncTasks` extension and can stop them from there. Closing the session stops its tasks.
+
+Not yet: permission prompts (commands run without asking), images, OpenAI-compatible profiles, and process-group cleanup on Windows. For a quick check outside Agentworks, the crate's development CLI runs one turn in a terminal with keys from the environment: `cargo run -p agentworks-harness -- --model anthropic/claude-sonnet-5-5 --session /tmp/s.jsonl "prompt"`
 
 ## Antigravity (official ACP)
 
