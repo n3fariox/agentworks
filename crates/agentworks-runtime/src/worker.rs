@@ -520,6 +520,9 @@ async fn run_process(
     if !PROVIDERS.contains(&provider) {
         return Err("Unknown provider".into());
     }
+    if crate::provider::local_only(provider) {
+        return Err(format!("{provider} runs only on the Agentworks host"));
+    }
     let cwd = PathBuf::from(request["cwd"].as_str().unwrap_or(""));
     if !cwd.is_dir() {
         return Err(format!(
@@ -1018,6 +1021,7 @@ async fn diff_request(request: &Value) -> Result<Value, (http::StatusCode, Strin
 fn available_providers(env: &HashMap<String, String>) -> Vec<&'static str> {
     PROVIDERS
         .into_iter()
+        .filter(|provider| !crate::provider::local_only(provider))
         .filter(|provider| match crate::provider::cli_provider(provider) {
             "demo" => true,
             "goose" => cfg!(feature = "goose"),
@@ -1216,6 +1220,17 @@ mod tests {
         assert!(providers.contains(&"codex-rust"));
         assert!(providers.contains(&"codex"));
         assert_eq!(providers.contains(&"goose"), cfg!(feature = "goose"));
+    }
+    #[test]
+    fn workers_never_offer_local_only_hermes() {
+        let dir = std::env::temp_dir().join(format!("aw-worker-hermes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hermes"), "").unwrap();
+        let env = HashMap::from([("PATH".into(), dir.to_string_lossy().into_owned())]);
+        let providers = available_providers(&env);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!providers.contains(&"hermes"));
+        assert!(!providers.contains(&"hermes-managed"));
     }
     #[test]
     fn configured_opencode_path_is_found_and_spawned() {

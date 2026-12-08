@@ -73,10 +73,12 @@ import {setupCreatePlace} from './create-place.js';
 const $ = id => document.getElementById(id);
 // randomUUID is unavailable on plain HTTP remote origins; getRandomValues is supported.
 const uuid = () => globalThis.crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-const labels = {goose:'Goose · embedded',harness:'Agentworks harness',demo:'Demo agent',claude:'Claude','claude-rust':'Claude',codex:'Codex','codex-rust':'Codex',opencode:'OpenCode',antigravity:'Antigravity'};
+const labels = {goose:'Goose · embedded',harness:'Agentworks harness',demo:'Demo agent',claude:'Claude','claude-rust':'Claude',codex:'Codex','codex-rust':'Codex',opencode:'OpenCode',antigravity:'Antigravity',hermes:'Hermes · System','hermes-managed':'Hermes · Managed'};
 // Sessions saved under the retired npm adapter IDs now run the Rust bridges.
 const currentProvider=id=>({claude:'claude-rust',codex:'codex-rust'})[id]||id;
-const icons = {goose:'◉',demo:'◈',claude:'✳','claude-rust':'✳',codex:'⌘','codex-rust':'⌘',opencode:'▣',antigravity:'△'};
+const icons = {goose:'◉',demo:'◈',claude:'✳','claude-rust':'✳',codex:'⌘','codex-rust':'⌘',opencode:'▣',antigravity:'△',hermes:'☿','hermes-managed':'☿'};
+// Opt-in harnesses are hidden until switched on; the rest are shown until switched off.
+const providerHidden=(provider,settings)=>provider.optIn?!(settings.shownProviders||[]).includes(provider.id):(settings.hiddenProviders||[]).includes(provider.id);
 function readStorage(storage,key,fallback){try{return JSON.parse(storage.getItem(key))??fallback;}catch{return fallback;}}
 let workspace;
 let projects=[],locations=[],hosts=[{id:'local',name:'Local',status:'connected'}],orchestratorId=null;
@@ -219,7 +221,7 @@ function providerNote() {
     $('create-submit').disabled=!available||!remote.roots?.length||(['goose','harness'].includes(p.id)&&$('create-model-provider').disabled)||creating||worktrees.blocked()||!!(forkSource?.role&&!p.roles);
     createChanged();return;
   }
-  $('provider-note').textContent=p.id==='demo'?'Local test agent. No model calls, API key, or file changes.':p.id==='goose'?'Uses the model provider configured for Goose on this host.':p.id==='harness'?'Experimental Agentworks harness (Rig). Choose a ChatGPT or OpenAI-compatible model provider, or use API keys from this host’s environment.':p.id==='antigravity'?(p.installed?'Official ACP using your Antigravity sign-in. Sign in with agy on this host first.':'Install Antigravity CLI on this host or set AGENTWORKS_ANTIGRAVITY_PATH.'):p.id==='opencode'?(p.installed?'Native ACP. Choose an advertised free model, or an OpenAI-compatible model provider under Model & role.':'Install OpenCode on this host or set AGENTWORKS_OPENCODE_PATH.'):!p.installed?(p.id==='codex-rust'?'Install native Codex on this host or set CODEX_PATH.':'Install native Claude Code on this host or set CLAUDE_CODE_EXECUTABLE.'):p.authMode==='existing'?'Uses the existing agent sign-in on this host. If it has expired, sign in with the CLI and try again.':!p.keyPresent?`Set ${['claude','claude-rust'].includes(p.id)?'ANTHROPIC_API_KEY':'OPENAI_API_KEY or CODEX_API_KEY'} before starting the server.`:'API key available on the host. Messages use your provider account.';
+  $('provider-note').textContent=p.id==='hermes'?(p.installed?'Native ACP using your own Hermes home (memory, skills and sign-in). Runs on this server only.':'Install Hermes Agent on this server or set AGENTWORKS_HERMES_PATH.'):p.id==='hermes-managed'?(p.installed?'Native ACP in a Hermes home Agentworks owns, separate from yours. Sign in once with HERMES_HOME=.agentworks/hermes hermes auth add. Runs on this server only.':'Install Hermes Agent on this server or set AGENTWORKS_HERMES_PATH.'):p.id==='demo'?'Local test agent. No model calls, API key, or file changes.':p.id==='goose'?'Uses the model provider configured for Goose on this host.':p.id==='harness'?'Experimental Agentworks harness (Rig). Choose a ChatGPT or OpenAI-compatible model provider, or use API keys from this host’s environment.':p.id==='antigravity'?(p.installed?'Official ACP using your Antigravity sign-in. Sign in with agy on this host first.':'Install Antigravity CLI on this host or set AGENTWORKS_ANTIGRAVITY_PATH.'):p.id==='opencode'?(p.installed?'Native ACP. Choose an advertised free model, or an OpenAI-compatible model provider under Model & role.':'Install OpenCode on this host or set AGENTWORKS_OPENCODE_PATH.'):!p.installed?(p.id==='codex-rust'?'Install native Codex on this host or set CODEX_PATH.':'Install native Claude Code on this host or set CLAUDE_CODE_EXECUTABLE.'):p.authMode==='existing'?'Uses the existing agent sign-in on this host. If it has expired, sign in with the CLI and try again.':!p.keyPresent?`Set ${['claude','claude-rust'].includes(p.id)?'ANTHROPIC_API_KEY':'OPENAI_API_KEY or CODEX_API_KEY'} before starting the server.`:'API key available on the host. Messages use your provider account.';
   $('create-submit').disabled=!p.installed||(p.authMode==='api_key'&&!p.keyPresent)||(['goose','harness'].includes(p.id)&&$('create-model-provider').disabled)||creating||worktrees.blocked()||!!(forkSource?.role&&!p.roles);
   createChanged();
 }
@@ -2097,7 +2099,6 @@ async function openSettings(){
     modelCatalog.refresh().then(()=>{for(const view of knownModelViews)view();});
     updateRoutingDecisionVisibility();
     const fields=$('default-model-fields');fields.replaceChildren();
-    const hidden=new Set(settings.hiddenProviders||[]);
     for(const provider of config.providers){
       // The power switch hides a harness from new sessions and collapses its defaults.
       const section=el('section','settings-section harness-settings'),heading=el('div','harness-heading'),title=el('h3','',provider.name),state=el('span','harness-state');
@@ -2105,9 +2106,10 @@ async function openSettings(){
       const power=el('button','harness-power');power.type='button';power.setAttribute('role','switch');power.dataset.visible=provider.id;
       power.setAttribute('aria-label',`Show ${provider.name} in the new session picker`);power.append(el('span','harness-power-knob','⏻'));
       const body=el('div','harness-body');
-      const setShown=on=>{power.setAttribute('aria-checked',String(on));section.classList.toggle('is-off',!on);body.hidden=!on;state.textContent=on?'':'Hidden from new sessions';};
+      const setShown=on=>{power.setAttribute('aria-checked',String(on));section.classList.toggle('is-off',!on);body.hidden=!on;state.textContent=on?'':provider.optIn?'Off · opt in to offer in new sessions':'Hidden from new sessions';};
       power.onclick=()=>{setShown(power.getAttribute('aria-checked')!=='true');syncRoutingProviders();};
-      heading.append(title,state,power);section.append(heading,body);setShown(!hidden.has(provider.id));
+      heading.append(title,state,power);section.append(heading,body);setShown(!providerHidden(provider,settings));
+      if(provider.localOnly)body.append(el('p','field-note','Runs on this server only; remote hosts do not offer it.'));
       if(provider.id!=='demo'){
         const id='default-model-'+provider.id,label=el('label','','Default model');label.htmlFor=id;
         const input=el('input');input.id=id;input.dataset.provider=provider.id;input.value=settings.defaultModels[provider.id]||'';input.placeholder='Harness default';input.maxLength=256;
@@ -2196,11 +2198,13 @@ $('settings-form').onsubmit=async event=>{
   event.preventDefault();$('save-settings').disabled=true;$('settings-error').textContent='';
   try{
     const defaultModels={};for(const input of $('default-model-fields').querySelectorAll('input[data-provider]')){if(input.value.trim())defaultModels[input.dataset.provider]=input.value.trim();}
-    const hiddenProviders=[...$('default-model-fields').querySelectorAll('[data-visible]')].filter(power=>power.getAttribute('aria-checked')!=='true').map(power=>power.dataset.visible);
+    const powers=[...$('default-model-fields').querySelectorAll('[data-visible]')],optIn=new Set(config.providers.filter(p=>p.optIn).map(p=>p.id));
+    const hiddenProviders=powers.filter(power=>!optIn.has(power.dataset.visible)&&power.getAttribute('aria-checked')!=='true').map(power=>power.dataset.visible);
+    const shownProviders=powers.filter(power=>optIn.has(power.dataset.visible)&&power.getAttribute('aria-checked')==='true').map(power=>power.dataset.visible);
     const timeouts=timeoutControls.pendingDefault();
-    const settings=await api('/api/settings',{method:'PUT',body:JSON.stringify({git:gitSettings.value(),roots:rootValues().filter(Boolean),defaultModels,defaultModelProvider:$('default-model-provider')?.value||null,claudeDefaultPermissionMode:$('claude-default-permission-mode')?.value,codexDefaultPermissionMode:$('codex-default-permission-mode')?.value,antigravityDefaultPermissionMode:$('antigravity-default-permission-mode')?.value,gooseToolLabels:$('goose-tool-labels')?.checked,hiddenProviders,defaultCommunicationRole:$('default-communication-role').value,sessionRouting:readRoutingSettings(),maxActiveSessions:Number.isInteger($('max-active-sessions').valueAsNumber)?$('max-active-sessions').valueAsNumber:undefined,idleSleepMinutes:Number.isFinite($('idle-sleep-hours').valueAsNumber)?Math.round($('idle-sleep-hours').valueAsNumber*60):undefined,...(timeouts?{timeouts}:{})})});
+    const settings=await api('/api/settings',{method:'PUT',body:JSON.stringify({git:gitSettings.value(),roots:rootValues().filter(Boolean),defaultModels,defaultModelProvider:$('default-model-provider')?.value||null,claudeDefaultPermissionMode:$('claude-default-permission-mode')?.value,codexDefaultPermissionMode:$('codex-default-permission-mode')?.value,antigravityDefaultPermissionMode:$('antigravity-default-permission-mode')?.value,gooseToolLabels:$('goose-tool-labels')?.checked,hiddenProviders,shownProviders,defaultCommunicationRole:$('default-communication-role').value,sessionRouting:readRoutingSettings(),maxActiveSessions:Number.isInteger($('max-active-sessions').valueAsNumber)?$('max-active-sessions').valueAsNumber:undefined,idleSleepMinutes:Number.isFinite($('idle-sleep-hours').valueAsNumber)?Math.round($('idle-sleep-hours').valueAsNumber*60):undefined,...(timeouts?{timeouts}:{})})});
     if(timeouts)timeoutControls.acceptDefault(timeouts);
-    config.roots=settings.roots;config.defaultModels=settings.defaultModels;config.defaultModelProvider=settings.defaultModelProvider;for(const p of config.providers)p.hidden=settings.hiddenProviders.includes(p.id);config.defaultCommunicationRole=settings.defaultCommunicationRole||'participant';config.sessionRouting=settings.sessionRouting;applyRoots();
+    config.roots=settings.roots;config.defaultModels=settings.defaultModels;config.defaultModelProvider=settings.defaultModelProvider;for(const p of config.providers)p.hidden=providerHidden(p,settings);config.defaultCommunicationRole=settings.defaultCommunicationRole||'participant';config.sessionRouting=settings.sessionRouting;applyRoots();
     $('settings-dialog').close();toast('Settings saved. They apply to new sessions.','success');
   }catch(e){$('settings-error').textContent='Host settings were not saved: '+e.message+' Display preferences are stored separately in this browser.';}finally{$('save-settings').disabled=false;}
 };
