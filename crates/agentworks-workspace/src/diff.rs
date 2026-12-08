@@ -1,10 +1,18 @@
 //! Read-only comparisons with verified commit IDs and literal pathspecs.
 use crate::git as git_context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path as FsPath;
+use std::{collections::BTreeMap, path::Path as FsPath};
 const LIST_LIMIT: u64 = 128 * 1024;
+const NUMSTAT_LIMIT: u64 = 256 * 1024;
 const PATCH_LIMIT: u64 = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+struct FileStat {
+    added: u64,
+    removed: u64,
+    binary: bool,
+}
 
 #[derive(Deserialize, Default)]
 pub struct Request {
@@ -77,6 +85,50 @@ async fn resolve_head_or_empty(
 }
 fn paths(value: &str) -> Vec<&str> {
     value.split('\0').filter(|p| !p.is_empty()).collect()
+}
+fn parse_numstat(value: &str) -> Result<(Vec<&str>, u64, u64, BTreeMap<&str, FileStat>), String> {
+    let mut files = Vec::new();
+    let mut total_added: u64 = 0;
+    let mut total_removed: u64 = 0;
+    let mut by_file: BTreeMap<&str, FileStat> = BTreeMap::new();
+    for entry in value.split('\0').filter(|entry| !entry.is_empty()) {
+        let mut parts = entry.splitn(3, '\t');
+        let (Some(added_raw), Some(removed_raw), Some(path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err("Git comparison unavailable; unexpected diff stats output".into());
+        };
+        if path.is_empty() {
+            return Err("Git comparison unavailable; unexpected diff stats output".into());
+        }
+        let stat = if added_raw == "-" || removed_raw == "-" {
+            FileStat {
+                added: 0,
+                removed: 0,
+                binary: true,
+            }
+        } else {
+            let added = added_raw
+                .parse::<u64>()
+                .map_err(|_| "Git comparison unavailable; unexpected diff stats output".to_owned())?;
+            let removed = removed_raw
+                .parse::<u64>()
+                .map_err(|_| "Git comparison unavailable; unexpected diff stats output".to_owned())?;
+            total_added = total_added.saturating_add(added);
+            total_removed = total_removed.saturating_add(removed);
+            FileStat {
+                added,
+                removed,
+                binary: false,
+            }
+        };
+        files.push(path);
+        let slot = by_file.entry(path).or_default();
+        slot.added = slot.added.saturating_add(stat.added);
+        slot.removed = slot.removed.saturating_add(stat.removed);
+        slot.binary |= stat.binary;
+    }
+    Ok((files, total_added, total_removed, by_file))
 }
 async fn auxiliary(cwd: &FsPath, root: &FsPath, args: &[&str]) -> Value {
     match run(cwd, root, args, LIST_LIMIT).await {
@@ -181,9 +233,9 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
         args.push(value);
     }
     let mut list_args = args.clone();
-    list_args.extend(["--name-only", "-z", "--"]);
-    let list = run(cwd, root, &list_args, LIST_LIMIT).await?;
-    let files = paths(&list);
+    list_args.extend(["--numstat", "-z", "--"]);
+    let list = run(cwd, root, &list_args, NUMSTAT_LIMIT).await?;
+    let (files, total_added, total_removed, file_stats) = parse_numstat(&list)?;
     if files.len() > 2000 {
         return Err("Comparison exceeds the 2000-file inspection limit".into());
     }
@@ -261,7 +313,8 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
     };
     Ok(
         json!({"mode":mode,"base":req.base,"from":from,"to":to,"mergeBase":merge_base,"resolvedBase":resolved_base,
-        "rootCommit":root_commit,"files":files,"file":req.file,"patch":patch,"patchUnavailable":patch_unavailable,
+        "rootCommit":root_commit,"files":files,"stats":{"added":total_added,"removed":total_removed,"files":file_stats},
+        "file":req.file,"patch":patch,"patchUnavailable":patch_unavailable,
         "patchLimitBytes":PATCH_LIMIT,"unstaged":unstaged,"staged":staged,"untracked":untracked,
         "bases":refs.unwrap_or_default().lines().take(500).collect::<Vec<_>>(),
         "handling":handling}),
@@ -279,5 +332,77 @@ mod tests {
         for value in ["HEAD", "origin/main", "HEAD~2", "feature/diff"] {
             assert!(valid_ref(value));
         }
+    }
+
+    #[test]
+    fn parses_numstat_with_special_paths_binaries_and_duplicates() {
+        let input = "12\t3\tsrc/app.rs\0-\t-\tassets/logo.png\00\t0\tempty.txt\04\t1\tline\nbreak.txt\01\t2\twith\ttab.txt\00\t0\tconflict.txt\05\t0\tconflict.txt\0";
+        let (files, added, removed, by_file) = parse_numstat(input).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                "src/app.rs",
+                "assets/logo.png",
+                "empty.txt",
+                "line\nbreak.txt",
+                "with\ttab.txt",
+                "conflict.txt",
+                "conflict.txt",
+            ]
+        );
+        assert_eq!(added, 22);
+        assert_eq!(removed, 6);
+        assert_eq!(
+            by_file["src/app.rs"],
+            FileStat {
+                added: 12,
+                removed: 3,
+                binary: false
+            }
+        );
+        assert_eq!(
+            by_file["assets/logo.png"],
+            FileStat {
+                added: 0,
+                removed: 0,
+                binary: true
+            }
+        );
+        assert_eq!(
+            by_file["empty.txt"],
+            FileStat {
+                added: 0,
+                removed: 0,
+                binary: false
+            }
+        );
+        assert_eq!(
+            by_file["line\nbreak.txt"],
+            FileStat {
+                added: 4,
+                removed: 1,
+                binary: false
+            }
+        );
+        assert_eq!(
+            by_file["with\ttab.txt"],
+            FileStat {
+                added: 1,
+                removed: 2,
+                binary: false
+            }
+        );
+        assert_eq!(
+            by_file["conflict.txt"],
+            FileStat {
+                added: 5,
+                removed: 0,
+                binary: false
+            }
+        );
+        assert_eq!(parse_numstat("").unwrap(), (vec![], 0, 0, BTreeMap::new()));
+        assert!(parse_numstat("bad\tentry\0").is_err());
+        assert!(parse_numstat("1\t2\t\0").is_err());
+        assert!(parse_numstat("abc\t2\tfile.txt\0").is_err());
     }
 }

@@ -59,6 +59,10 @@ test('unstaged is index-to-worktree, staged/untracked separate; literal selectio
   expect(d.files).toContain('both.txt');expect(d.files).not.toContain('staged.txt');expect(d.files).not.toContain('untracked.txt');
   expect(d.staged.files).toEqual(['both.txt','staged.txt']);expect(d.untracked.files).toEqual(['untracked.txt']);
   expect(d.unstaged.files).toContain('both.txt');
+  expect(d.stats).toMatchObject({added:9,removed:8});
+  expect(d.stats.files['both.txt']).toEqual({added:1,removed:1,binary:false});
+  expect(d.stats.files['binary.dat']).toEqual({added:0,removed:0,binary:true});
+  expect(d.stats.files['line\nbreak.txt']).toEqual({added:2,removed:1,binary:false});
   const expected=execFileSync(gitBin,['--no-optional-locks','--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=all','--patch','--unified=3','--','both.txt'],{cwd:linked,encoding:'utf8'});
   expect(d.patch).toBe(expected);
   expect(d.patch).toContain('-staged version');expect(d.patch).toContain('+working version');expect(d.patch).not.toContain('-initial');
@@ -81,9 +85,9 @@ test('unstaged is index-to-worktree, staged/untracked separate; literal selectio
 
 test('branch uses merge base of selectable base; commit/root/merge/detached comparisons',async()=>{
   const d=await diff({mode:'branch',base:'selectable',file:'branch.txt'});
-  expect(d.mergeBase).toBe(initial);expect(d.to).toBe(head);expect(d.files).toEqual(['branch.txt']);expect(d.patch).toContain('+feature only');expect(d.bases).toContain('selectable');
+  expect(d.mergeBase).toBe(initial);expect(d.to).toBe(head);expect(d.files).toEqual(['branch.txt']);expect(d.stats).toMatchObject({added:1,removed:0});expect(d.stats.files['branch.txt']).toEqual({added:1,removed:0,binary:false});expect(d.patch).toContain('+feature only');expect(d.bases).toContain('selectable');
   const commit=await diff({mode:'commit',commit:head,file:'branch.txt'});expect(commit.from).toBe(initial);expect(commit.files).toEqual(['branch.txt']);
-  const root=await diff({mode:'commit',commit:initial,file:'both.txt'});expect(root.rootCommit).toBe(true);expect(root.patch).toContain('+initial');
+  const root=await diff({mode:'commit',commit:initial,file:'both.txt'});expect(root.rootCommit).toBe(true);expect(root.stats.added).toBeGreaterThan(0);expect(root.stats.files['binary.dat']).toEqual({added:0,removed:0,binary:true});expect(root.patch).toContain('+initial');
   git(repo,'merge','--no-ff','feature','-m','Merge feature');const merge=git(repo,'rev-parse','HEAD');
   expect((await diff({mode:'commit',commit:merge})).files).toEqual(['branch.txt']);
   git(linked,'checkout','--detach');expect((await diff({mode:'branch',base:'main'})).context.head).toBe('detached');
@@ -131,6 +135,9 @@ for(const mobile of [false,true])test(`diff browser ${mobile?'mobile':'desktop'}
   await expect(page.locator('#session-state')).toHaveText('Ready');await page.locator('#prompt-editor .cm-content').fill('Keep diff draft');const before=sockets;
   if(mobile)await page.locator('#session-more').click();
   await page.getByRole('button',{name:'Diff',exact:true}).click();await expect(page.locator('#diff-status')).toContainText('changed file');
+  await expect(page.locator('#diff-stats')).toContainText('+9');await expect(page.locator('#diff-stats')).toContainText('-8');
+  await expect(page.locator('#diff-files li').filter({has:page.locator('button[data-path="both.txt"]')}).locator('.diff-file-stats')).toHaveText('+1-1');
+  await expect(page.locator('#diff-files li').filter({has:page.locator('button[data-path="binary.dat"]')}).locator('.diff-file-stats')).toHaveText('bin');
   await expect(page.locator('#diff-context')).toContainText(nested);await page.locator('#diff-files button').filter({hasText:/^both.txt$/}).click();
   await expect(page.locator('#diff-patch')).toContainText('-staged version');await expect(page.locator('#diff-patch')).toContainText('+working version');
   await expect(page.locator('#diff-working-controls')).toBeVisible();await expect(page.locator('#diff-include-unstaged-label')).toBeHidden();
@@ -148,7 +155,10 @@ for(const mobile of [false,true])test(`diff browser ${mobile?'mobile':'desktop'}
   await expect(page.locator('#diff-patch')).toContainText('-initial');await expect(page.locator('#diff-patch')).toContainText('+working version');
   if(!mobile){await expect(page.locator('#workspace-chat-column')).not.toBeVisible();expect(await page.locator('#side-panel').evaluate(n=>n.clientWidth/n.parentElement.clientWidth)).toBeGreaterThan(.95);}
   await page.locator('#diff-mode').selectOption('branch');await expect(page.locator('#diff-working-controls')).toBeHidden();await page.locator('#diff-base').fill('selectable');await page.getByRole('button',{name:'Refresh diff',exact:true}).click();
-  await expect(page.locator('#diff-comparison')).toContainText(initial);await page.locator('#diff-files button').filter({hasText:/^branch.txt$/}).click();await expect(page.locator('#diff-patch')).toContainText('+feature only');
+  await expect(page.locator('#diff-comparison')).toContainText(initial);
+  await expect(page.locator('#diff-stats')).toContainText('+1');await expect(page.locator('#diff-stats')).toContainText('-0');
+  await expect(page.locator('#diff-files li').filter({has:page.locator('button[data-path="branch.txt"]')}).locator('.diff-file-stats')).toHaveText('+1');
+  await page.locator('#diff-files li').filter({has:page.locator('button[data-path="branch.txt"]')}).locator('.diff-file-stats').click();await expect(page.locator('#diff-patch')).toContainText('+feature only');
   await page.locator('#diff-mode').selectOption('commit');await page.locator('#diff-commit').fill(initial);await page.getByRole('button',{name:'Refresh diff',exact:true}).click();
   await expect(page.locator('#diff-comparison')).toContainText('Empty tree');
   expect(await page.locator('#side-panel').evaluate(n=>{const r=n.getBoundingClientRect();return r.left>=0&&Math.round(r.right)<=innerWidth&&r.height<=innerHeight;})).toBe(true);
