@@ -467,12 +467,12 @@ impl Server {
     }
 
     async fn connect(&self, value: &str, cx: &ConnectionTo<Client>) -> Result<RigModel> {
-        let reference = self
+        let info = self
             .models
             .iter()
             .find(|m| m.value == value)
-            .map(|m| m.reference.as_str())
             .ok_or_else(|| invalid(format!("Unknown model {value}")))?;
+        let reference = info.reference.as_str();
         if let (Some(endpoint), Some(model)) = (
             &self.settings.endpoint,
             reference.strip_prefix(provider::ENDPOINT_PREFIX),
@@ -481,6 +481,7 @@ impl Server {
                 &endpoint.base_url,
                 endpoint.api_key.as_deref(),
                 model,
+                info.context_window,
             ));
         }
         let mut connection = Connection::default();
@@ -813,16 +814,22 @@ async fn models(settings: &Settings) -> Vec<ModelInfo> {
             eprintln!("agentworks harness: {error}");
             Vec::new()
         });
-    let ids = if listed.is_empty() {
-        settings.default_model.iter().cloned().collect()
+    let listed = if listed.is_empty() {
+        settings
+            .default_model
+            .iter()
+            .map(|id| (id.clone(), None))
+            .collect()
     } else {
         listed
     };
-    ids.into_iter()
-        .map(|id| ModelInfo {
+    listed
+        .into_iter()
+        .map(|(id, context_window)| ModelInfo {
             reference: format!("{}{id}", provider::ENDPOINT_PREFIX),
             name: id.clone(),
             value: id,
+            context_window,
         })
         .collect()
 }
@@ -970,6 +977,7 @@ mod tests {
             value: "gpt-5.6-sol".into(),
             reference: "chatgpt/gpt-5.6-sol".into(),
             name: "GPT-5.6 Sol".into(),
+            context_window: None,
         }];
         let state = State {
             history: History::in_memory(),

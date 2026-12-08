@@ -158,8 +158,13 @@ fn provider_error(e: ProviderError) -> Error {
 /// How [`RigModel::endpoint`] names its models.
 pub const ENDPOINT_PREFIX: &str = "endpoint/";
 
-/// The ids an OpenAI-compatible endpoint lists at `<base_url>/models`.
-pub async fn endpoint_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>, Error> {
+/// The models an OpenAI-compatible endpoint lists at `<base_url>/models`,
+/// with the context window each reports, if any (`context_length` from
+/// llama.cpp and OpenRouter, `max_model_len` from vLLM).
+pub async fn endpoint_models(
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<(String, Option<u64>)>, Error> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let mut request = reqwest::Client::new()
         .get(&url)
@@ -178,15 +183,25 @@ pub async fn endpoint_models(base_url: &str, api_key: Option<&str>) -> Result<Ve
         .json()
         .await
         .map_err(|_| Error::new(format!("{url} did not answer with JSON")))?;
-    let mut ids: Vec<String> = body["data"]
+    Ok(listed_models(&body))
+}
+
+fn listed_models(body: &Value) -> Vec<(String, Option<u64>)> {
+    let mut models: Vec<(String, Option<u64>)> = body["data"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .filter_map(|m| {
+            let window = ["context_length", "max_model_len"]
+                .iter()
+                .find_map(|key| m[*key].as_u64())
+                .filter(|n| *n > 0);
+            Some((m["id"].as_str()?.to_owned(), window))
+        })
         .collect();
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
+    models.sort();
+    models.dedup_by(|a, b| a.0 == b.0);
+    models
 }
 
 /// A model the harness can run turns against.
@@ -223,6 +238,9 @@ pub struct ModelInfo {
     /// `vendor/model`, as [`RigModel::connect`] takes it.
     pub reference: String,
     pub name: String,
+    /// The context window, when the catalog does not know it but the
+    /// provider said.
+    pub context_window: Option<u64>,
 }
 
 impl ModelInfo {
@@ -236,6 +254,7 @@ impl ModelInfo {
             },
             reference,
             name: spec.display_name.clone(),
+            context_window: None,
         }
     }
 }
@@ -296,15 +315,23 @@ impl RigModel {
         Ok(Self::wrap(reference, model))
     }
 
-    /// `model` at an OpenAI-compatible endpoint, over Chat Completions.
-    pub fn endpoint(base_url: &str, api_key: Option<&str>, model: &str) -> Self {
+    /// `model` at an OpenAI-compatible endpoint, over Chat Completions, with
+    /// the context window the endpoint reported for it.
+    pub fn endpoint(
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        context_window: Option<u64>,
+    ) -> Self {
         let mut config = OpenAIConfig::new(api_key.unwrap_or_default().to_owned());
         config.base_url = base_url.trim_end_matches('/').to_owned();
         let connected = config
             .connect(rig_reqwest::ReqwestClient::default())
             .chat(model)
             .erase();
-        Self::wrap(&format!("{ENDPOINT_PREFIX}{model}"), connected)
+        let mut wrapped = Self::wrap(&format!("{ENDPOINT_PREFIX}{model}"), connected);
+        wrapped.context_window = wrapped.context_window.or(context_window);
+        wrapped
     }
 
     fn wrap(reference: &str, model: DynModel<Completion>) -> Self {
@@ -575,6 +602,25 @@ mod tests {
                 text: "[meter]".into(),
             },
         ]
+    }
+
+    #[test]
+    fn endpoint_listings_carry_their_context_windows() {
+        let body = json!({"data": [
+            {"id": "Qwen4-35B-A3B", "context_length": 1048576},
+            {"id": "vllm-model", "max_model_len": 32768},
+            {"id": "bare"},
+            {"id": "bare"},
+            {"object": "no id"},
+        ]});
+        assert_eq!(
+            listed_models(&body),
+            [
+                ("Qwen4-35B-A3B".to_owned(), Some(1048576)),
+                ("bare".to_owned(), None),
+                ("vllm-model".to_owned(), Some(32768)),
+            ]
+        );
     }
 
     #[test]
