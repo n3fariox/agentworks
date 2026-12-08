@@ -352,7 +352,8 @@ workers, the server rejects worktree requests with an update diagnostic.
 The optional `tools` map reports native CLI paths, including bundled Codex/Claude
 CLIs. `worktreeCleanup: true` gates inspection, removal and restore on workers that
 support the full lifecycle. `directories: true` gates `browseDirectories` and
-`createDirectory`, and `files: true` gates remote file browsing and previews/downloads; older workers get an update diagnostic. An unrecognized request can time out.
+`createDirectory`, `files: true` gates remote file browsing and previews/downloads, and
+`gitDiff: true` gates per-session Git diff inspection; older workers get an update diagnostic. An unrecognized request can time out.
 
 Protocol 2 is intentionally rejected because it does not establish the protocol-3
 ownership-ready contract. Upgrade both binaries within a coordinated maintenance
@@ -397,9 +398,9 @@ Inbox context is injected by the server. Remote agents can independently discove
 read/send and acknowledge messages through the MCP relay described above; coordinator
 MCP tools remain outside this bounded slice.
 
-Remote file browsing, previews and downloads (`GET /api/locations/{id}/files`, `GET /api/locations/{id}/file`, `GET /api/sessions/{id}/file`, and `POST /api/locations` with `hostId`) run on the worker under the same path-canonicalization, root-containment, symlink, and 10 MB rules as Local.
+Remote file browsing, previews and downloads (`GET /api/locations/{id}/files`, `GET /api/locations/{id}/file`, `GET /api/sessions/{id}/file`, and `POST /api/locations` with `hostId`) run on the worker under the same path-canonicalization, root-containment, symlink, and 10 MB rules as Local. Per-session Git context and diffs (`GET /api/sessions/{id}/workspace` and `GET /api/sessions/{id}/diff`) also run on the worker under the same root-containment and Git bounds as Local.
 
-Git views/diffs, additional Agentworks MCP operations, remote account/quota probes and
+Additional Agentworks MCP operations, remote account/quota probes and
 explicit remote API-key mode remain unavailable. See the roadmap for remaining enrichment.
 
 Implementation entry points:

@@ -655,6 +655,33 @@ pub(crate) async fn git_context(
         .map_err(|_| fail(StatusCode::CONFLICT, "Remote Git context is unavailable"))
 }
 
+/// Inspects a session's Git diff on the connected remote host owning its workspace.
+pub(crate) async fn diff(
+    app: &App,
+    host_id: &str,
+    cwd: &str,
+    req: &agentworks_workspace::diff::Request,
+) -> ApiResult {
+    let roots = host_roots(app, host_id)?;
+    if roots.is_empty() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Add working directories for this host first.",
+        ));
+    }
+    let live = connected(app, host_id)?;
+    live.git_diff(json!({
+        "cwd": cwd,
+        "roots": roots,
+        "mode": req.mode,
+        "base": req.base,
+        "commit": req.commit,
+        "file": req.file,
+    }))
+    .await
+    .map(Json)
+}
+
 /// An older worker fails to parse `localSubmodules` and silently falls back to
 /// default copy and hook settings; leave it out so those still apply there.
 fn worker_git_settings(worker: &serde_json::Value, settings: &mut serde_json::Value) {

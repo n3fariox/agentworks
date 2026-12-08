@@ -72,6 +72,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         // Accepts `gitSettings.localSubmodules`; older workers reject unknown fields.
         "localSubmodules": true,
         "gitContext": true,
+        "gitDiff": true,
         // `prepare` can reserve a new worktree for `populateWorktree` to fill later.
         "deferredWorktree": true,
         // Model-provider profiles only run on the embedded Goose harness.
@@ -365,14 +366,23 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     Some("files") => {
                         let out = out.clone();
                         tokio::spawn(async move {
-                            let mut reply = json!({"type":"reply","request":request["request"]});
-                            reply["result"] = match files_request(&request).await {
-                                Ok(value) => value,
-                                Err((status, error)) => {
-                                    json!({"error": error, "status": status.as_u16()})
-                                }
-                            };
-                            let _ = out.send(Message::text(reply.to_string())).await;
+                            send_status_reply(
+                                out,
+                                request["request"].clone(),
+                                files_request(&request).await,
+                            )
+                            .await;
+                        });
+                    }
+                    Some("gitDiff") => {
+                        let out = out.clone();
+                        tokio::spawn(async move {
+                            send_status_reply(
+                                out,
+                                request["request"].clone(),
+                                diff_request(&request).await,
+                            )
+                            .await;
                         });
                     }
                     _ => {}
@@ -922,15 +932,32 @@ async fn workspace_request(request: &Value) -> Result<Value, String> {
     }
 }
 
-async fn files_request(request: &Value) -> Result<Value, (http::StatusCode, String)> {
-    let roots: Vec<PathBuf> = request["roots"]
+async fn send_status_reply(
+    out: mpsc::Sender<Message>,
+    request_id: Value,
+    result: Result<Value, (http::StatusCode, String)>,
+) {
+    let mut reply = json!({"type": "reply", "request": request_id});
+    reply["result"] = match result {
+        Ok(value) => value,
+        Err((status, error)) => json!({"error": error, "status": status.as_u16()}),
+    };
+    let _ = out.send(Message::text(reply.to_string())).await;
+}
+
+fn parse_roots(request: &Value) -> Result<Vec<PathBuf>, (http::StatusCode, String)> {
+    Ok(request["roots"]
         .as_array()
         .ok_or_else(|| (http::StatusCode::BAD_REQUEST, "Missing host roots".into()))?
         .iter()
         .filter_map(Value::as_str)
         .filter_map(|r| check_dir(r).ok())
         .map(PathBuf::from)
-        .collect();
+        .collect())
+}
+
+async fn files_request(request: &Value) -> Result<Value, (http::StatusCode, String)> {
+    let roots = parse_roots(request)?;
     let cwd = check_dir(request["cwd"].as_str().unwrap_or(""))
         .map_err(|e| (http::StatusCode::BAD_REQUEST, e))?;
     let operation = request["operation"].as_str().unwrap_or("").to_owned();
@@ -963,6 +990,29 @@ async fn files_request(request: &Value) -> Result<Value, (http::StatusCode, Stri
             "File operation failed".into(),
         )
     })?
+}
+
+async fn diff_request(request: &Value) -> Result<Value, (http::StatusCode, String)> {
+    let roots = parse_roots(request)?;
+    let cwd = expand_home(request["cwd"].as_str().unwrap_or_default());
+    let req = agentworks_workspace::diff::Request {
+        mode: request["mode"].as_str().unwrap_or_default().to_owned(),
+        base: request["base"].as_str().map(str::to_owned),
+        commit: request["commit"].as_str().map(str::to_owned),
+        file: request["file"].as_str().map(str::to_owned),
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        agentworks_workspace::diff::session_diff(&roots, &cwd, &req),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err((
+            http::StatusCode::REQUEST_TIMEOUT,
+            "Git diff inspection timed out".into(),
+        )),
+    }
 }
 
 /// Which providers can actually start here, using the mise environment.
@@ -1105,12 +1155,16 @@ fn resolve(program: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     crate::provider::find_executable(program, path.as_deref())
 }
 
-fn check_dir(path: &str) -> Result<String, String> {
-    let expanded = match path.strip_prefix("~/") {
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
         Some(rest) => home().join(rest),
         None if path == "~" => home(),
         None => PathBuf::from(path),
-    };
+    }
+}
+
+fn check_dir(path: &str) -> Result<String, String> {
+    let expanded = expand_home(path);
     let canonical = agentworks_workspace::paths::canonicalize(&expanded)
         .map_err(|_| format!("{path} does not exist on this host."))?;
     if !canonical.is_dir() {
@@ -1363,6 +1417,66 @@ mod tests {
             .await
             .unwrap_err()
             .0,
+            http::StatusCode::FORBIDDEN
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn diff_operations_stay_inside_host_roots_and_return_patches() {
+        let dir =
+            std::env::temp_dir().join(format!("agentworks-worker-diff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("root/repo")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let root = dir.join("root");
+        let repo = root.join("repo");
+        let run = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(repo.join("tracked.txt"), "before\n").unwrap();
+        run(&["add", "tracked.txt"]);
+        run(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "-m",
+            "initial",
+        ]);
+        std::fs::write(repo.join("tracked.txt"), "after\n").unwrap();
+
+        let list = diff_request(&json!({"roots":[root],"cwd":repo,"mode":"unstaged"}))
+            .await
+            .unwrap();
+        assert_eq!(list["context"]["status"], "git");
+        assert_eq!(list["files"], json!(["tracked.txt"]));
+        assert_eq!(list["stats"]["added"], 1);
+        assert_eq!(list["stats"]["removed"], 1);
+
+        let patch = diff_request(
+            &json!({"roots":[root],"cwd":repo,"mode":"unstaged","file":"tracked.txt"}),
+        )
+        .await
+        .unwrap();
+        assert!(patch["patch"].as_str().unwrap().contains("+after"));
+
+        assert_eq!(
+            diff_request(&json!({"roots":[root],"cwd":dir.join("outside")}))
+                .await
+                .unwrap_err()
+                .0,
             http::StatusCode::FORBIDDEN
         );
         std::fs::remove_dir_all(dir).unwrap();

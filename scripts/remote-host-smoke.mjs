@@ -6,9 +6,11 @@ import {serverReady,stopChild,removeFixture} from '../tests/support/cleanup.mjs'
 import assert from 'node:assert/strict';
 import {spawn,execFileSync} from 'node:child_process';
 import {mkdtemp,mkdir,symlink,readdir,readlink,writeFile,readFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {resolve,join} from 'node:path';
 await mkdir('.cache',{recursive:true});
 const dir=await mkdtemp(resolve('.cache/remote-host-'));
+const remoteOnly=await mkdtemp(join(tmpdir(),'agentworks-remote-only-'));
 const port=process.env.AGENTWORKS_REMOTE_HOST_PORT||'4323',base=`http://127.0.0.1:${port}`;
 const binary=resolve('target/debug/agentworks');
 // A unique path makes this run's workers identifiable even after they are orphaned.
@@ -61,6 +63,7 @@ try{
   assert.equal(connected.worker.version,(await api('/api/status')).build);
   assert.equal(connected.worker.workspace,true);
   assert.equal(connected.worker.gitContext,true);
+  assert.equal(connected.worker.gitDiff,true);
   assert.equal(connected.worker.files,true);
   assert.equal(typeof connected.worker.tools,'object');
   assert.equal(workers().length,1);
@@ -158,8 +161,22 @@ try{
   await api(`/api/sessions/${slow.id}`,undefined,'DELETE');
   const other=await api('/api/hosts',{name:'Other',destination:'dev@other',command:worker});
   await until(other.id,h=>h.status==='connected','Second host did not connect');
-  await api(`/api/hosts/${other.id}/roots`,{roots:[sibling]},'PUT');
+  execFileSync('git',['init','-q',remoteOnly]);
+  await writeFile(join(remoteOnly,'remote.txt'),'before\n');
+  execFileSync('git',['-C',remoteOnly,'add','remote.txt']);
+  execFileSync('git',['-C',remoteOnly,'-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','initial']);
+  await writeFile(join(remoteOnly,'remote.txt'),'remote change\n');
+  await api(`/api/hosts/${other.id}/roots`,{roots:[sibling,remoteOnly]},'PUT');
   await api('/api/sessions',{provider:'demo',cwd:work,hostId:other.id},'POST',403);
+  const remoteOnlySession=await api('/api/sessions',{provider:'demo',cwd:remoteOnly,hostId:other.id});
+  const remoteOnlyDiff=await api(`/api/sessions/${remoteOnlySession.id}/diff?file=remote.txt`);
+  assert.equal(remoteOnlyDiff.context.status,'git');
+  assert.deepEqual(remoteOnlyDiff.files,['remote.txt']);
+  assert.equal(remoteOnlyDiff.stats.added,1);
+  assert.equal(remoteOnlyDiff.stats.removed,1);
+  assert.match(remoteOnlyDiff.patch,/\+remote change/);
+  await idle(remoteOnlySession.id);
+  await api(`/api/sessions/${remoteOnlySession.id}`,undefined,'DELETE');
   const otherSession=await api('/api/sessions',{provider:'demo',cwd:sibling,hostId:other.id});
   assert.equal(otherSession.cwd,sibling);assert.equal(otherSession.hostId,other.id);
   assert.match(await prompt(otherSession.id,'second host'),/second host/);
@@ -192,6 +209,7 @@ try{
   await api(`/api/hosts/${box.id}/roots`,{roots:[join(work,'sub')]},'PUT');
   await api(`/api/locations/${remoteLoc.id}/files`,undefined,'GET',403);
   await api(`/api/sessions/${remote.id}/file?path=sub/nested.md`,undefined,'GET',403);
+  await api(`/api/sessions/${remote.id}/diff`,undefined,'GET',403);
   await api(`/api/hosts/${box.id}/roots`,{roots:[work]},'PUT');
   assert.equal((await api(`/api/sessions/${remote.id}/workspace`)).status,'git');
   await api(`/api/hosts/${box.id}`,undefined,'DELETE',409);
@@ -235,5 +253,6 @@ try{
   console.log('Remote host smoke passed');
 }finally{
   if(server)await stop();
+  await removeFixture(remoteOnly);
   await removeFixture(dir);
 }

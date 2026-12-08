@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 const base='http://127.0.0.1:4421';
 const gitBin=execFileSync('which',['git'],{encoding:'utf8'}).trim();
 const git=(cwd,...args)=>execFileSync(gitBin,['--no-optional-locks','-c','user.name=Diff Fixture','-c','user.email=diff@localhost',...args],{cwd,encoding:'utf8',env:{...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}}).trim();
-let fixture,repo,linked,nested,initial,head,session,server,exited=false,log='';
+let fixture,remoteFixture,repo,linked,nested,initial,head,session,server,exited=false,log='';
 async function api(path,body,method){
   const r=await fetch(base+path,{method:method||(body?'POST':'GET'),headers:{Origin:base,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
   expect(r.ok,await r.clone().text()).toBe(true);return r.json();
@@ -16,7 +16,7 @@ const create=cwd=>api('/api/sessions',{provider:'demo',cwd,title:'Diff fixture'}
 const diff=(params={},id=session.id)=>api(`/api/sessions/${id}/diff?${new URLSearchParams(params)}`);
 
 test.beforeAll(async()=>{
-  fixture=await mkdtemp(join(tmpdir(),'agentworks-diff-'));repo=join(fixture,'main');linked=join(fixture,'linked');nested=join(linked,'nested');
+  fixture=await mkdtemp(join(tmpdir(),'agentworks-diff-'));remoteFixture=await mkdtemp(join(tmpdir(),'agentworks-remote-diff-'));repo=join(fixture,'main');linked=join(fixture,'linked');nested=join(linked,'nested');
   await mkdir(repo);git(repo,'init','-b','main');
   for(const [name,content] of [['sample.js','const old = 1;\n// keep\n'],['both.txt','initial\n'],['staged.txt','initial\n'],['large.txt','small\n'],['binary.dat',Buffer.from([0,1,2])],['literal[1].txt','old\n'],['literal1.txt','old\n'],['with space.txt','old\n'],['line\nbreak.txt','old\n'],[':(glob)*','old\n']])await writeFile(join(repo,name),content);
   git(repo,'add','.');git(repo,'commit','-m','Initial');initial=git(repo,'rev-parse','HEAD');
@@ -37,7 +37,9 @@ test.beforeAll(async()=>{
   await mkdir(join(fixture,'bin'));
   const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
   await writeFile(join(fixture,'bin/git'),`#!/bin/sh\ncase "$PWD" in */slow) for arg in "$@"; do if [ "$arg" = diff ]; then exec sleep 20; fi; done;; esac\nexec ${quote(gitBin)} "$@"\n`,{mode:0o755});
+  await mkdir(join(remoteFixture,'home'));
   server=spawn(resolve('target/debug/agentworks'),[],{env:{...process.env,PATH:join(fixture,'bin')+':'+process.env.PATH,
+    HOME:join(remoteFixture,'home'),AGENTWORKS_SSH:resolve('scripts/fake-ssh.sh'),
     AGENTWORKS_BIND:'127.0.0.1',AGENTWORKS_PORT:'4421',AGENTWORKS_ROOTS:fixture,
     AGENTWORKS_CATALOG_PATH:join(fixture,'catalog.json'),AGENTWORKS_DB_PATH:join(fixture,'sessions.sqlite3'),AGENTWORKS_DEMO_STATE_DIR:join(fixture,'demo'),
     GIT_DIR:join(repo,'.git'),GIT_WORK_TREE:repo},stdio:['ignore','pipe','pipe']});
@@ -48,6 +50,7 @@ test.beforeAll(async()=>{
 });
 test.afterAll(async()=>{
   if(server&&!exited){const stopped=new Promise(r=>server.once('exit',r));server.kill('SIGTERM');await stopped;}
+  if(remoteFixture)await rm(remoteFixture,{recursive:true,force:true});
   if(fixture)await rm(fixture,{recursive:true,force:true});
 });
 
@@ -130,7 +133,7 @@ test('rejects refs/options, unknown selections; non-Git, unborn, current roots a
 
 for(const mobile of [false,true])test(`diff browser ${mobile?'mobile':'desktop'}: selection, refs, safe text, draft preserved`,async({page})=>{
   if(mobile)await page.setViewportSize({width:390,height:844});
-  const errors=[];page.on('pageerror',e=>errors.push(e.message));let sockets=0;page.on('websocket',()=>sockets++);
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));let sockets=0;page.on('websocket',ws=>{if(ws.url().includes('/api/sessions/'))sockets++;});
   await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),session.id);await page.goto(base);
   await expect(page.locator('#session-state')).toHaveText('Ready');await page.locator('#prompt-editor .cm-content').fill('Keep diff draft');const before=sockets;
   if(mobile)await page.locator('#session-more').click();
@@ -239,4 +242,46 @@ test('mobile tree compacts folder chains and scrolls wide paths locally',async({
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   await tree.locator('button').click();
   await expect(tree.locator('button')).toHaveAttribute('aria-current','true');
+});
+
+test('remote session diff routes through the worker and renders in the UI',async({page})=>{
+  const remoteRepo=join(remoteFixture,'repo');
+  await mkdir(remoteRepo);
+  git(remoteRepo,'init','-b','main');
+  await writeFile(join(remoteRepo,'remote.js'),'const old = 1;\n');
+  git(remoteRepo,'add','remote.js');
+  git(remoteRepo,'commit','-m','Remote initial');
+  await writeFile(join(remoteRepo,'remote.js'),'const next = 2;\n');
+
+  const host=await api('/api/hosts',{name:'Remote box',destination:'dev@remote-diff',command:resolve('target/debug/agentworks')});
+  try{
+    let connected;
+    for(let i=0;i<150;i++){
+      const catalog=await api('/api/catalog');
+      connected=catalog.hosts.find(h=>h.id===host.id);
+      if(connected?.status==='connected')break;
+      await new Promise(r=>setTimeout(r,100));
+    }
+    expect(connected?.status).toBe('connected');
+    expect(connected?.worker?.gitDiff).toBe(true);
+    await api(`/api/hosts/${host.id}/roots`,{roots:[remoteFixture]},'PUT');
+    const remoteSession=await api('/api/sessions',{provider:'demo',cwd:remoteRepo,hostId:host.id,title:'Remote diff'});
+    try{
+      await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),remoteSession.id);
+      await page.goto(base);
+      await expect(page.locator('#session-heading-title')).toHaveText('Remote diff');
+      await page.getByRole('button',{name:'Diff',exact:true}).click();
+      await expect(page.locator('#diff-status')).toContainText('1 changed file');
+      await expect(page.locator('#diff-stats')).toContainText('+1');
+      await expect(page.locator('#diff-stats')).toContainText('-1');
+      await expect(page.locator('#diff-context')).toContainText(remoteRepo);
+      await page.locator('#diff-files button[data-path="remote.js"]').click();
+      await expect(page.locator('#diff-patch')).toContainText('-const old = 1;');
+      await expect(page.locator('#diff-patch')).toContainText('+const next = 2;');
+    }finally{
+      await fetch(base+`/api/sessions/${remoteSession.id}`,{method:'DELETE',headers:{Origin:base}});
+    }
+  }finally{
+    await fetch(base+`/api/hosts/${host.id}`,{method:'DELETE',headers:{Origin:base}});
+  }
 });

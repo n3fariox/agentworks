@@ -833,20 +833,19 @@ impl Live {
         let result = self.request(request).await?;
         serde_json::from_str(&result).map_err(|_| "Invalid workspace reply".into())
     }
-    pub async fn files(&self, mut request: Value) -> Result<Value, (http::StatusCode, String)> {
-        if self.worker["files"] != true {
-            return Err((
-                http::StatusCode::CONFLICT,
-                "Update the worker on this host to view files there.".into(),
-            ));
-        }
-        request["type"] = json!("files");
+    async fn status_request(
+        &self,
+        kind: &str,
+        mut request: Value,
+        invalid_reply: &str,
+    ) -> Result<Value, (http::StatusCode, String)> {
+        request["type"] = json!(kind);
         let result = self
             .request(request)
             .await
             .map_err(|e| (http::StatusCode::CONFLICT, e))?;
         let value: Value = serde_json::from_str(&result)
-            .map_err(|_| (http::StatusCode::BAD_GATEWAY, "Invalid file reply".into()))?;
+            .map_err(|_| (http::StatusCode::BAD_GATEWAY, invalid_reply.to_owned()))?;
         if let Some(error) = value.get("error").and_then(Value::as_str) {
             let status = value["status"]
                 .as_u64()
@@ -856,6 +855,26 @@ impl Live {
             return Err((status, error.to_owned()));
         }
         Ok(value)
+    }
+    pub async fn files(&self, request: Value) -> Result<Value, (http::StatusCode, String)> {
+        if self.worker["files"] != true {
+            return Err((
+                http::StatusCode::CONFLICT,
+                "Update the worker on this host to view files there.".into(),
+            ));
+        }
+        self.status_request("files", request, "Invalid file reply")
+            .await
+    }
+    pub async fn git_diff(&self, request: Value) -> Result<Value, (http::StatusCode, String)> {
+        if self.worker["gitDiff"] != true {
+            return Err((
+                http::StatusCode::CONFLICT,
+                "Update the worker on this host to view Git diffs there.".into(),
+            ));
+        }
+        self.status_request("gitDiff", request, "Invalid diff reply")
+            .await
     }
     pub async fn antigravity_quota(&self) -> Result<Value, String> {
         if self.worker["antigravityQuota"] != true {
@@ -1202,6 +1221,7 @@ fn check_hello(hello: &Value) -> Result<Value, String> {
         "workspace": hello["workspace"] == true,
         "gitSettings": hello["gitSettings"] == true,
         "gitContext": hello["gitContext"] == true,
+        "gitDiff": hello["gitDiff"] == true,
         "deferredWorktree": hello["deferredWorktree"] == true,
         "modelProviders": hello["modelProviders"] == true,
         "antigravityQuota": hello["antigravityQuota"] == true,
@@ -1537,12 +1557,19 @@ mod tests {
                 .unwrap_err()
                 .contains("Update the worker")
         );
+        assert!(
+            live.git_diff(json!({"cwd":"/remote"}))
+                .await
+                .unwrap_err()
+                .1
+                .contains("Update the worker")
+        );
         assert!(frames.try_recv().is_err());
         assert!(live.requests.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn hello_preserves_explicit_git_context_support() {
+    fn hello_preserves_explicit_git_context_and_diff_support() {
         for (capability, expected) in [
             (Some(json!(true)), true),
             (Some(json!(false)), false),
@@ -1551,10 +1578,12 @@ mod tests {
         ] {
             let mut hello = json!({"type":"hello","protocol":PROTOCOL});
             if let Some(capability) = capability {
-                hello["gitContext"] = capability;
+                hello["gitContext"] = capability.clone();
+                hello["gitDiff"] = capability;
             }
             let worker = check_hello(&hello).unwrap();
             assert_eq!(worker["gitContext"], expected);
+            assert_eq!(worker["gitDiff"], expected);
         }
     }
 

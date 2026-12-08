@@ -1,8 +1,12 @@
 //! Read-only comparisons with verified commit IDs and literal pathspecs.
-use crate::git as git_context;
+use crate::{Error, fail, git as git_context, paths::canonicalize};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path as FsPath};
+use std::{
+    collections::BTreeMap,
+    path::{Path as FsPath, PathBuf},
+};
 const LIST_LIMIT: u64 = 128 * 1024;
 const NUMSTAT_LIMIT: u64 = 256 * 1024;
 const PATCH_LIMIT: u64 = 256 * 1024;
@@ -14,13 +18,13 @@ struct FileStat {
     binary: bool,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default)]
 pub struct Request {
     #[serde(default)]
-    mode: String,
-    base: Option<String>,
-    commit: Option<String>,
-    file: Option<String>,
+    pub mode: String,
+    pub base: Option<String>,
+    pub commit: Option<String>,
+    pub file: Option<String>,
 }
 
 async fn run(cwd: &FsPath, root: &FsPath, args: &[&str], limit: u64) -> Result<String, String> {
@@ -319,6 +323,69 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
         "bases":refs.unwrap_or_default().lines().take(500).collect::<Vec<_>>(),
         "handling":handling}),
     )
+}
+
+fn containing_root<'a>(roots: &'a [PathBuf], path: &FsPath) -> Option<&'a PathBuf> {
+    roots
+        .iter()
+        .filter(|r| path.starts_with(r))
+        .min_by_key(|r| r.components().count())
+}
+
+async fn canonicalize_async(path: PathBuf) -> Result<PathBuf, std::io::Error> {
+    tokio::task::spawn_blocking(move || canonicalize(&path))
+        .await
+        .map_err(|_| std::io::Error::other("Path canonicalization failed"))?
+}
+
+/// Runs repository context inspection and diff comparison for `saved_cwd`
+/// on the host that owns the filesystem, enforcing `roots` containment.
+pub async fn session_diff(
+    roots: &[PathBuf],
+    saved_cwd: &FsPath,
+    req: &Request,
+) -> Result<Value, Error> {
+    let canonical_cwd = canonicalize_async(saved_cwd.to_path_buf()).await.ok();
+    let path = canonical_cwd.as_deref().unwrap_or(saved_cwd);
+    let root = containing_root(roots, path).ok_or_else(|| {
+        fail(
+            StatusCode::FORBIDDEN,
+            "Project must be inside an allowed root directory",
+        )
+    })?;
+    let context = git_context::inspect(saved_cwd, root).await;
+    if context["status"] != "git" {
+        return Ok(json!({
+            "context": context,
+            "unavailable": "Diff requires an available Git worktree",
+        }));
+    }
+    let cwd = canonical_cwd
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Session directory is unavailable"))?;
+    let root = containing_root(roots, &cwd).ok_or_else(|| {
+        fail(
+            StatusCode::FORBIDDEN,
+            "Session directory is outside allowed roots",
+        )
+    })?;
+    let worktree_raw = context["worktreeRoot"]
+        .as_str()
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Worktree is unavailable"))?;
+    let worktree = canonicalize_async(PathBuf::from(worktree_raw))
+        .await
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "Worktree is unavailable"))?;
+    if !worktree.starts_with(root) {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Git worktree is outside allowed roots",
+        ));
+    }
+    // Run from the worktree root so nested sessions see the entire worktree.
+    let mut value = compare(&worktree, root, req)
+        .await
+        .map_err(|message| fail(StatusCode::BAD_REQUEST, message))?;
+    value["context"] = context;
+    Ok(value)
 }
 
 #[cfg(test)]
