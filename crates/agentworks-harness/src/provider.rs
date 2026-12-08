@@ -8,8 +8,8 @@ use rig_core::{
     completion::{
         CompletionRequest, ToolDefinition,
         message::{
-            AssistantContent, AssistantMessage, CallId, Message, ToolName, ToolResultContent,
-            UserContent,
+            AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image, ImageMediaType,
+            Message, MimeType, ToolName, ToolResultContent, UserContent,
         },
         options::{CacheRetention, Effort as RigEffort, GenerationOptions},
         request::FinishReason,
@@ -210,6 +210,10 @@ pub trait ModelPort: Send + Sync {
     fn name(&self) -> &str;
     /// The context window in tokens, when the catalog knows it.
     fn context_window(&self) -> Option<u64>;
+    /// Whether the model reads images, when the catalog knows.
+    fn accepts_images(&self) -> Option<bool> {
+        None
+    }
     /// Send one request. Events stream to `events` as they arrive; dropping
     /// the returned future cancels the request.
     fn turn(
@@ -364,6 +368,10 @@ impl ModelPort for RigModel {
         self.context_window
     }
 
+    fn accepts_images(&self) -> Option<bool> {
+        self.model.spec().map(|spec| spec.input.image)
+    }
+
     fn turn(
         &self,
         request: &TurnRequest<'_>,
@@ -503,6 +511,11 @@ fn to_messages(system: &str, items: &[Item]) -> Result<Vec<Arc<Message>>, Error>
     for item in items {
         match item {
             Item::User { text } | Item::Note { text } => texts.push(UserContent::text(text)),
+            Item::Image { media_type, data } => texts.push(UserContent::Image(Image {
+                data: DocumentSourceKind::base64(data),
+                media_type: ImageMediaType::from_mime_type(media_type),
+                ..Image::default()
+            })),
             Item::Summary { text, replaced } => texts.push(UserContent::text(format!(
                 "<context-summary replaced-items=\"{replaced}\">\n{text}\n</context-summary>"
             ))),
@@ -621,6 +634,30 @@ mod tests {
                 ("vllm-model".to_owned(), Some(32768)),
             ]
         );
+    }
+
+    #[test]
+    fn images_travel_with_their_prompt() {
+        let items = [
+            Item::User {
+                text: "what is this?".into(),
+            },
+            Item::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+        ];
+        let messages = to_messages("sys", &items).unwrap();
+        assert_eq!(messages.len(), 2);
+        let Message::User { content } = &*messages[1] else {
+            panic!("expected one user message");
+        };
+        assert!(matches!(&content[0], UserContent::Text(t) if t.text == "what is this?"));
+        let UserContent::Image(image) = &content[1] else {
+            panic!("expected the image after the text");
+        };
+        assert_eq!(image.data, DocumentSourceKind::base64("iVBORw0KGgo="));
+        assert_eq!(image.media_type, Some(ImageMediaType::PNG));
     }
 
     #[test]
