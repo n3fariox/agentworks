@@ -77,17 +77,14 @@ pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> ApiResult
         // Only erase a generated key directory owned by this catalog.
         if let (Some(dir), Ok(base)) =
             (key.parent(), tokio::fs::canonicalize(credentials_dir).await)
+            && dir.parent() == Some(base.as_path())
+            && key.file_name().is_some_and(|name| name == "id_ed25519")
+            && dir
+                .file_name()
+                .is_some_and(|name| uuid::Uuid::parse_str(&name.to_string_lossy()).is_ok())
+            && tokio::fs::remove_dir_all(dir).await.is_err()
         {
-            if dir.parent() == Some(base.as_path())
-                && key.file_name().is_some_and(|name| name == "id_ed25519")
-                && dir
-                    .file_name()
-                    .is_some_and(|name| uuid::Uuid::parse_str(&name.to_string_lossy()).is_ok())
-            {
-                if tokio::fs::remove_dir_all(dir).await.is_err() {
-                    tracing::warn!("Could not remove a deleted host's managed SSH key directory");
-                }
-            }
+            tracing::warn!("Could not remove a deleted host's managed SSH key directory");
         }
     }
     Ok(Json(json!({ "ok": true })))
@@ -139,10 +136,10 @@ pub(crate) async fn remote_directory(
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     let cwd = std::path::PathBuf::from(cwd);
     for root in &roots {
-        if let Ok(root) = live.check_dir(root).await {
-            if cwd.starts_with(&root) {
-                return Ok(cwd);
-            }
+        if let Ok(root) = live.check_dir(root).await
+            && cwd.starts_with(&root)
+        {
+            return Ok(cwd);
         }
     }
     Err(fail(
@@ -685,10 +682,10 @@ pub(crate) async fn diff(
 /// An older worker fails to parse `localSubmodules` and silently falls back to
 /// default copy and hook settings; leave it out so those still apply there.
 fn worker_git_settings(worker: &serde_json::Value, settings: &mut serde_json::Value) {
-    if worker["localSubmodules"] != true {
-        if let Some(settings) = settings.as_object_mut() {
-            settings.remove("localSubmodules");
-        }
+    if worker["localSubmodules"] != true
+        && let Some(settings) = settings.as_object_mut()
+    {
+        settings.remove("localSubmodules");
     }
 }
 

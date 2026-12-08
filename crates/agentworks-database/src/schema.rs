@@ -19,7 +19,6 @@ pub(crate) const ROLES: &str =
 /// `automation_runs`, so a crash between starting and recording cannot start
 /// the same occurrence twice. `automation_agent_requests` makes agent
 /// mutations idempotent per `(actor, requestId)` (schema v12).
-
 pub(crate) const AUTOMATIONS: &str = "
 CREATE TABLE IF NOT EXISTS automation_schedules(automation_id TEXT PRIMARY KEY,cursor INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS automation_slots(automation_id TEXT NOT NULL,slot INTEGER NOT NULL,request_id TEXT NOT NULL,outcome TEXT NOT NULL,detail TEXT,created INTEGER NOT NULL,PRIMARY KEY(automation_id,slot));

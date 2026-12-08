@@ -241,47 +241,66 @@ pub enum CompletionOutcome {
     Duplicate(Value),
     Conflict,
 }
+/// Parameters for persisting an agent completion report.
+pub struct CompletionReport<'a> {
+    pub author: &'a str,
+    pub title: &'a str,
+    pub project: Option<&'a str>,
+    pub request: &'a str,
+    pub payload: &'a str,
+    pub report: Value,
+    pub created: i64,
+}
+
 impl Store {
     pub fn report_completion(
         &mut self,
-        author: &str,
-        title: &str,
-        project: Option<&str>,
-        request: &str,
-        payload: &str,
-        mut report: Value,
-        created: i64,
+        completion: CompletionReport<'_>,
     ) -> Result<CompletionOutcome> {
         let tx = self.connection.transaction()?;
         let prior: Option<(String, String)> = tx
             .query_row(
                 "SELECT payload,report FROM agent_completions WHERE author=?1 AND request_id=?2",
-                params![author, request],
+                params![completion.author, completion.request],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         if let Some((old, saved)) = prior {
-            return Ok(if old == payload {
+            return Ok(if old == completion.payload {
                 CompletionOutcome::Duplicate(serde_json::from_str(&saved)?)
             } else {
                 CompletionOutcome::Conflict
             });
         }
-        tx.execute("INSERT INTO agent_completions(author,author_title,project_id,request_id,payload,report,created) VALUES (?1,?2,?3,?4,?5,'{}',?6)",params![author,title,project,request,payload,created])?;
+        tx.execute(
+            "INSERT INTO agent_completions(author,author_title,project_id,request_id,payload,report,created) VALUES (?1,?2,?3,?4,?5,'{}',?6)",
+            params![
+                completion.author,
+                completion.title,
+                completion.project,
+                completion.request,
+                completion.payload,
+                completion.created
+            ],
+        )?;
         let id = tx.last_insert_rowid();
+        let mut report = completion.report;
         let obj = report
             .as_object_mut()
             .ok_or("Completion report must be an object")?;
         obj.insert("id".into(), json!(id));
-        obj.insert("author".into(), json!(author));
-        obj.insert("authorTitle".into(), json!(title));
-        obj.insert("projectId".into(), json!(project));
-        obj.insert("created".into(), json!(created));
+        obj.insert("author".into(), json!(completion.author));
+        obj.insert("authorTitle".into(), json!(completion.title));
+        obj.insert("projectId".into(), json!(completion.project));
+        obj.insert("created".into(), json!(completion.created));
         tx.execute(
             "UPDATE agent_completions SET report=?2 WHERE id=?1",
             params![id, report.to_string()],
         )?;
-        tx.execute("INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES (?1,'completion_reported',?1,?2,?3)",params![author,format!("report:{id}"),created])?;
+        tx.execute(
+            "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES (?1,'completion_reported',?1,?2,?3)",
+            params![completion.author, format!("report:{id}"), completion.created],
+        )?;
         tx.commit()?;
         Ok(CompletionOutcome::Saved(report))
     }

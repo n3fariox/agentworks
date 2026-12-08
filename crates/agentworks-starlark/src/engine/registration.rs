@@ -134,6 +134,7 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_schedule<'v>(
         #[starlark(require = pos)] function: Value<'v>,
         #[starlark(require = named)] at: &str,
@@ -175,6 +176,7 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
         register(eval, function, "schedule_trigger", None, &descriptor, "", None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_github_trigger<'v>(
         #[starlark(require = pos)] function: Value<'v>,
         #[starlark(require = named)] host: &str,

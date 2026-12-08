@@ -150,7 +150,7 @@ fn explicit_store(env: &str) -> Result<()> {
         let value = env
             .lines()
             .filter_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
-            .last()
+            .next_back()
             .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\''));
         if !value.is_some_and(|v| Path::new(v).is_absolute()) {
             return Err(format!(

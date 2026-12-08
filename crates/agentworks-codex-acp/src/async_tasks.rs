@@ -145,14 +145,14 @@ impl Bridge {
         }
         let key = (context.thread.clone(), item.to_owned());
         jobs.ended.insert(key.clone());
-        if let Some(task) = jobs.tasks.get(&key) {
-            if task.published {
-                update(
-                    cx,
-                    &task.session,
-                    json!({"sessionUpdate":"async_task_state_update","asyncTaskId":task.id(),"state":state,"toolCallId":task.item}),
-                )?;
-            }
+        if let Some(task) = jobs.tasks.get(&key)
+            && task.published
+        {
+            update(
+                cx,
+                &task.session,
+                json!({"sessionUpdate":"async_task_state_update","asyncTaskId":task.id(),"state":state,"toolCallId":task.item}),
+            )?;
         }
         jobs.tasks.remove(&key);
         Ok(())
@@ -167,33 +167,33 @@ impl Bridge {
             return Ok(());
         };
         let item = &p["item"];
-        if item["type"] == "commandExecution" {
-            if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
-                if method == "item/completed" {
-                    let success = item["status"] == "completed"
-                        && item["exitCode"].as_i64().is_none_or(|code| code == 0);
-                    self.finish_task(
-                        cx,
-                        &context,
-                        id,
-                        if success { "completed" } else { "failed" },
-                    )?;
-                } else if method == "item/started" && process_id(&item["processId"]) {
-                    let mut jobs = self.async_tasks.lock().unwrap();
-                    let key = (context.thread.clone(), id.to_owned());
-                    if jobs.current(&context) && !jobs.ended.contains(&key) {
-                        jobs.tasks.entry(key).or_insert_with(|| Task {
-                            root: context.root.clone(),
-                            thread: context.thread.clone(),
-                            session: context.session.clone(),
-                            item: id.into(),
-                            process: item["processId"].clone(),
-                            name: item["command"].as_str().unwrap_or("Terminal").into(),
-                            epoch: context.epoch,
-                            published: false,
-                            stopping: false,
-                        });
-                    }
+        if item["type"] == "commandExecution"
+            && let Some(id) = item["id"].as_str().filter(|s| !s.is_empty())
+        {
+            if method == "item/completed" {
+                let success = item["status"] == "completed"
+                    && item["exitCode"].as_i64().is_none_or(|code| code == 0);
+                self.finish_task(
+                    cx,
+                    &context,
+                    id,
+                    if success { "completed" } else { "failed" },
+                )?;
+            } else if method == "item/started" && process_id(&item["processId"]) {
+                let mut jobs = self.async_tasks.lock().unwrap();
+                let key = (context.thread.clone(), id.to_owned());
+                if jobs.current(&context) && !jobs.ended.contains(&key) {
+                    jobs.tasks.entry(key).or_insert_with(|| Task {
+                        root: context.root.clone(),
+                        thread: context.thread.clone(),
+                        session: context.session.clone(),
+                        item: id.into(),
+                        process: item["processId"].clone(),
+                        name: item["command"].as_str().unwrap_or("Terminal").into(),
+                        epoch: context.epoch,
+                        published: false,
+                        stopping: false,
+                    });
                 }
             }
         }
@@ -448,22 +448,21 @@ impl Bridge {
             });
         let mut jobs = self.async_tasks.lock().unwrap();
         // A native completion or a replacement session can win while terminate is in flight.
-        if jobs.epochs.get(root) == Some(&task.epoch) {
-            if let Some(live) = jobs
+        if jobs.epochs.get(root) == Some(&task.epoch)
+            && let Some(live) = jobs
                 .tasks
                 .get_mut(&task.key())
                 .filter(|t| t.epoch == task.epoch)
-            {
-                live.stopping = false;
-                if matches!(result, Ok(true)) {
-                    update(
-                        cx,
-                        &live.session,
-                        json!({"sessionUpdate":"async_task_state_update","asyncTaskId":live.id(),"state":"stopped","toolCallId":live.item}),
-                    )?;
-                    jobs.ended.insert(task.key());
-                    jobs.tasks.remove(&task.key());
-                }
+        {
+            live.stopping = false;
+            if matches!(result, Ok(true)) {
+                update(
+                    cx,
+                    &live.session,
+                    json!({"sessionUpdate":"async_task_state_update","asyncTaskId":live.id(),"state":"stopped","toolCallId":live.item}),
+                )?;
+                jobs.ended.insert(task.key());
+                jobs.tasks.remove(&task.key());
             }
         }
         Ok(json!({"stopped":result?}))

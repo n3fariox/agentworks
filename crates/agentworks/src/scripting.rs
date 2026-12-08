@@ -162,12 +162,11 @@ pub fn bind_badge_sessions(hub: &Hub, sessions: &Arc<Mutex<HashMap<String, Arc<c
                 return;
             };
             let target = registry.lock().unwrap().get(id).cloned();
-            if let Some(session) = target {
-                if let Err(error) = crate::session_badges::apply(&session, source, hash, effects) {
-                    if failed.lock().unwrap().insert(format!("{source}@{hash}")) {
-                        eprintln!("Badge update from {source} failed: {error}");
-                    }
-                }
+            if let Some(session) = target
+                && let Err(error) = crate::session_badges::apply(&session, source, hash, effects)
+                && failed.lock().unwrap().insert(format!("{source}@{hash}"))
+            {
+                eprintln!("Badge update from {source} failed: {error}");
             }
         }));
 }

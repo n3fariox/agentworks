@@ -682,7 +682,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            prepare(&root, "other", &[text.id.clone()], "r1", &all())
+            prepare(&root, "other", std::slice::from_ref(&text.id), "r1", &all())
                 .unwrap_err()
                 .0,
             StatusCode::NOT_FOUND

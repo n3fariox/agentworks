@@ -299,8 +299,7 @@ mod tests {
     use super::*;
 
     fn db() -> Store {
-        let db = Store::memory().unwrap();
-        db
+        Store::memory().unwrap()
     }
     fn input(name: &str, instructions: &str) -> Input {
         Input {

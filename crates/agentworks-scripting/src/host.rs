@@ -131,6 +131,9 @@ enum Message {
     Forget(String),
 }
 
+/// Per-session/PR signal slots waiting on queued GitHub hook completion.
+type PendingGithubReplies = Arc<Mutex<HashMap<(String, i64), Arc<Mutex<mpsc::Receiver<()>>>>>>;
+
 /// Handle to the parser thread; cheap to clone.
 #[derive(Clone)]
 pub struct Hub {
@@ -140,7 +143,7 @@ pub struct Hub {
     headers: Headers,
     /// Chat message types with an enabled formatter, so rendering skips the thread otherwise.
     chat: Arc<Mutex<HashSet<String>>>,
-    github_pending: Arc<Mutex<HashMap<(String, i64), Arc<Mutex<mpsc::Receiver<()>>>>>>,
+    github_pending: PendingGithubReplies,
 }
 
 /// Formatted chat lines remembered across renders of a streaming message.
@@ -756,10 +759,14 @@ mod tests {
         let path = std::env::var_os("AGENTWORKS_BAZEL_PROGRESS_EVENTS")
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                std::env::var_os("CARGO_MANIFEST_DIR")
-                    .map(|d| std::path::PathBuf::from(d).join("../../tests/fixtures/bazel-progress-events.json"))
+                std::env::var_os("CARGO_MANIFEST_DIR").map(|d| {
+                    std::path::PathBuf::from(d)
+                        .join("../../tests/fixtures/bazel-progress-events.json")
+                })
             })
-            .unwrap_or_else(|| std::path::PathBuf::from("tests/fixtures/bazel-progress-events.json"));
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from("tests/fixtures/bazel-progress-events.json")
+            });
         let actual = serde_json::to_string_pretty(&published).unwrap() + "\n";
         if std::env::var_os("UPDATE_GOLDEN").is_some() {
             std::fs::write(&path, &actual).unwrap();

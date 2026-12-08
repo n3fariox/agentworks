@@ -231,23 +231,22 @@ pub fn finish_turn(
             // fresh structured blocking evidence may extend its existing reset.
             if p.limited
                 && let Some(evidence) = evidence
+                && let Some(reset) = evidence.reset.filter(|r| *r > time)
             {
-                if let Some(reset) = evidence.reset.filter(|r| *r > time) {
-                    p.observed_at = Some(time);
-                    p.source = Some(evidence.source);
-                    if p.eligible(time) {
-                        let backoff = 1_000u64.saturating_mul(1u64 << p.attempts.min(8));
-                        let due = reset.max(time + backoff).max(p.due_at.unwrap_or(0));
-                        p.due_at = p.deadline.filter(|d| due < *d).map(|_| due);
-                        p.phase = Some(
-                            if p.due_at.is_some() {
-                                "scheduled"
-                            } else {
-                                "paused"
-                            }
-                            .into(),
-                        );
-                    }
+                p.observed_at = Some(time);
+                p.source = Some(evidence.source);
+                if p.eligible(time) {
+                    let backoff = 1_000u64.saturating_mul(1u64 << p.attempts.min(8));
+                    let due = reset.max(time + backoff).max(p.due_at.unwrap_or(0));
+                    p.due_at = p.deadline.filter(|d| due < *d).map(|_| due);
+                    p.phase = Some(
+                        if p.due_at.is_some() {
+                            "scheduled"
+                        } else {
+                            "paused"
+                        }
+                        .into(),
+                    );
                 }
             }
         }

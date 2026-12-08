@@ -79,8 +79,11 @@ pub fn publish(s: &Session, update: &Value) {
     // Synchronize both specialized controls after every response: changing one
     // option may change another option's value or available choices.
     s.set_models(
-        agentworks_runtime::provider::parse_model_config(&config, crate::session_runtime::free_models_only(s))
-            .unwrap_or(Value::Null),
+        agentworks_runtime::provider::parse_model_config(
+            &config,
+            crate::session_runtime::free_models_only(s),
+        )
+        .unwrap_or(Value::Null),
     );
     s.set_permission_modes(crate::permission_modes::parse(&config).unwrap_or(Value::Null));
     s.emit("session_config", config);

@@ -15,7 +15,7 @@ pub struct Notification {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Update {
-    Current(SessionUpdate),
+    Current(Box<SessionUpdate>),
     Legacy(LegacyUpdate),
     Async(crate::async_tasks::Update),
 }

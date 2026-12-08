@@ -227,6 +227,9 @@ impl crate::Store {
     }
 }
 
+/// Persisted automation script row: `(name, source, hash, enabled, updated)`.
+pub type AutomationScriptRow = (String, String, String, bool, u64);
+
 impl crate::Store {
     /// Remove the obsolete shipped template and return user hook files eligible
     /// for interpreter-validated classification. No interpreter is loaded here.
@@ -242,7 +245,7 @@ impl crate::Store {
         )?;
         Ok(())
     }
-    pub fn automation_scripts(&self) -> rusqlite::Result<Vec<(String, String, String, bool, u64)>> {
+    pub fn automation_scripts(&self) -> rusqlite::Result<Vec<AutomationScriptRow>> {
         self.connection.prepare("SELECT name,source,hash,enabled,updated FROM scripts WHERE capability='automation' ORDER BY name")?
             .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get::<_,i64>(4)? as u64)))?.collect()
     }

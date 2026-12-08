@@ -124,10 +124,10 @@ impl Hub {
             .or_default()
             .clone();
         let mut cache = gate.lock().await;
-        if let Some((at, result)) = cache.as_ref() {
-            if at.elapsed() < Duration::from_secs(30) {
-                return result.clone();
-            }
+        if let Some((at, result)) = cache.as_ref()
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            return result.clone();
         }
         let result = if host == "local" {
             let home = std::env::var_os("HOME")

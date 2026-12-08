@@ -282,10 +282,10 @@ impl Session {
     fn refresh_window(self: &Arc<Self>) {
         let session = self.clone();
         tokio::spawn(async move {
-            if let Ok(usage) = session.control("get_context_usage", json!({})).await {
-                if let Some(size) = usage["rawMaxTokens"].as_u64().filter(|n| *n > 0) {
-                    session.state.lock().unwrap().size = size;
-                }
+            if let Ok(usage) = session.control("get_context_usage", json!({})).await
+                && let Some(size) = usage["rawMaxTokens"].as_u64().filter(|n| *n > 0)
+            {
+                session.state.lock().unwrap().size = size;
             }
         });
     }
@@ -1231,14 +1231,13 @@ impl Session {
             && v["subtype"] == "success"
             && v["is_error"] != true
             && v["usage"]["output_tokens"].as_u64().unwrap_or(0) == 0
+            && let Some(text) = v["result"].as_str().filter(|t| !t.is_empty())
         {
-            if let Some(text) = v["result"].as_str().filter(|t| !t.is_empty()) {
-                update(
-                    cx,
-                    &self.id,
-                    json!({"sessionUpdate":"agent_message_chunk","messageId":v["uuid"],"content":{"type":"text","text":text}}),
-                )?;
-            }
+            update(
+                cx,
+                &self.id,
+                json!({"sessionUpdate":"agent_message_chunk","messageId":v["uuid"],"content":{"type":"text","text":text}}),
+            )?;
         }
         let text = v["result"].as_str().map(str::to_owned).unwrap_or_else(|| {
             v["errors"]
@@ -1764,11 +1763,11 @@ impl Bridge {
                     let _ = live.end_jobs(cx);
                     live.kill().await;
                 }
-                if method == "session/delete" {
-                    if let Some(path) = find_transcript(id) {
-                        std::fs::remove_file(&path).map_err(failure)?;
-                        let _ = std::fs::remove_dir_all(path.with_extension(""));
-                    }
+                if method == "session/delete"
+                    && let Some(path) = find_transcript(id)
+                {
+                    std::fs::remove_file(&path).map_err(failure)?;
+                    let _ = std::fs::remove_dir_all(path.with_extension(""));
                 }
                 Ok(json!({}))
             }

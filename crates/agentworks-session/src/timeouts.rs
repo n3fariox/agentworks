@@ -50,10 +50,9 @@ impl Policy {
         if let (Some(w), Some(t)) = (
             self.inactivity_warning_seconds,
             self.inactivity_timeout_seconds,
-        ) {
-            if w >= t {
-                return Err("Inactivity warning must come before the inactivity timeout".into());
-            }
+        ) && w >= t
+        {
+            return Err("Inactivity warning must come before the inactivity timeout".into());
         }
         if !(5..=300).contains(&self.cancel_grace_seconds) {
             return Err("Cancellation grace must be 5–300 seconds".into());
@@ -188,10 +187,10 @@ impl Drop for TurnGuard {
 }
 /// Updates outside an active turn are ignored, so the map holds only running turns.
 pub fn observe(session: &str, update: &Value, now_ms: u64) {
-    if let Some(turn) = turns().lock().unwrap().get_mut(session) {
-        if turn.meaningful(update) {
-            turn.last = Some(now_ms);
-        }
+    if let Some(turn) = turns().lock().unwrap().get_mut(session)
+        && turn.meaningful(update)
+    {
+        turn.last = Some(now_ms);
     }
 }
 pub fn last_activity(session: &str) -> Option<u64> {
@@ -266,21 +265,22 @@ impl Clock {
         }
         if !waiting {
             let quiet = now.saturating_sub(self.quiet_since);
-            if let Some(t) = self.policy.inactivity_timeout_seconds {
-                if quiet >= t * 1000 {
-                    out.push(Event::Expired {
-                        reason: "inactivity",
-                    });
-                    return out;
-                }
+            if let Some(t) = self.policy.inactivity_timeout_seconds
+                && quiet >= t * 1000
+            {
+                out.push(Event::Expired {
+                    reason: "inactivity",
+                });
+                return out;
             }
-            if let Some(w) = self.policy.inactivity_warning_seconds {
-                if !self.warned_quiet && quiet >= w * 1000 {
-                    self.warned_quiet = true;
-                    out.push(Event::InactivityWarning {
-                        quiet_seconds: quiet / 1000,
-                    });
-                }
+            if let Some(w) = self.policy.inactivity_warning_seconds
+                && !self.warned_quiet
+                && quiet >= w * 1000
+            {
+                self.warned_quiet = true;
+                out.push(Event::InactivityWarning {
+                    quiet_seconds: quiet / 1000,
+                });
             }
         }
         out

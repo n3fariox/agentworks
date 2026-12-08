@@ -90,7 +90,9 @@ async fn resolve_head_or_empty(
 fn paths(value: &str) -> Vec<&str> {
     value.split('\0').filter(|p| !p.is_empty()).collect()
 }
-fn parse_numstat(value: &str) -> Result<(Vec<&str>, u64, u64, BTreeMap<&str, FileStat>), String> {
+type NumstatResult<'a> = (Vec<&'a str>, u64, u64, BTreeMap<&'a str, FileStat>);
+
+fn parse_numstat(value: &str) -> Result<NumstatResult<'_>, String> {
     let mut files = Vec::new();
     let mut total_added: u64 = 0;
     let mut total_removed: u64 = 0;
@@ -112,12 +114,12 @@ fn parse_numstat(value: &str) -> Result<(Vec<&str>, u64, u64, BTreeMap<&str, Fil
                 binary: true,
             }
         } else {
-            let added = added_raw
-                .parse::<u64>()
-                .map_err(|_| "Git comparison unavailable; unexpected diff stats output".to_owned())?;
-            let removed = removed_raw
-                .parse::<u64>()
-                .map_err(|_| "Git comparison unavailable; unexpected diff stats output".to_owned())?;
+            let added = added_raw.parse::<u64>().map_err(|_| {
+                "Git comparison unavailable; unexpected diff stats output".to_owned()
+            })?;
+            let removed = removed_raw.parse::<u64>().map_err(|_| {
+                "Git comparison unavailable; unexpected diff stats output".to_owned()
+            })?;
             total_added = total_added.saturating_add(added);
             total_removed = total_removed.saturating_add(removed);
             FileStat {
@@ -310,10 +312,18 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
     )
     .await;
     let handling = match mode {
-        "unstaged" => "Unstaged compares the index to the worktree. Staged and untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded.",
-        "staged" => "Staged compares HEAD (or the empty tree before the first commit) to the index. Unstaged and untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded.",
-        "combined" => "Combined compares HEAD (or the empty tree before the first commit) to the worktree, including both staged and unstaged changes. Untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded.",
-        _ => "Branch and commit views compare committed trees. Staged, unstaged and untracked files are excluded. Renames appear as deletion/addition. Submodule contents are excluded.",
+        "unstaged" => {
+            "Unstaged compares the index to the worktree. Staged and untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded."
+        }
+        "staged" => {
+            "Staged compares HEAD (or the empty tree before the first commit) to the index. Unstaged and untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded."
+        }
+        "combined" => {
+            "Combined compares HEAD (or the empty tree before the first commit) to the worktree, including both staged and unstaged changes. Untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded."
+        }
+        _ => {
+            "Branch and commit views compare committed trees. Staged, unstaged and untracked files are excluded. Renames appear as deletion/addition. Submodule contents are excluded."
+        }
     };
     Ok(
         json!({"mode":mode,"base":req.base,"from":from,"to":to,"mergeBase":merge_base,"resolvedBase":resolved_base,
@@ -403,7 +413,7 @@ mod tests {
 
     #[test]
     fn parses_numstat_with_special_paths_binaries_and_duplicates() {
-        let input = "12\t3\tsrc/app.rs\0-\t-\tassets/logo.png\00\t0\tempty.txt\04\t1\tline\nbreak.txt\01\t2\twith\ttab.txt\00\t0\tconflict.txt\05\t0\tconflict.txt\0";
+        let input = "12\t3\tsrc/app.rs\0-\t-\tassets/logo.png\x000\t0\tempty.txt\x004\t1\tline\nbreak.txt\x001\t2\twith\ttab.txt\x000\t0\tconflict.txt\x005\t0\tconflict.txt\0";
         let (files, added, removed, by_file) = parse_numstat(input).unwrap();
         assert_eq!(
             files,

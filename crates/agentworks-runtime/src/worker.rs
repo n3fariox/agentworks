@@ -244,14 +244,13 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                         }
                     }
                     Some("terminalInput") => {
-                        if let Some(handle) = terminals.get(&channel) {
-                            if let Ok(input) = serde_json::from_value(request["input"].clone()) {
-                                if handle.input.try_send(input).is_err() {
-                                    handle
-                                        .stopped
-                                        .store(true, std::sync::atomic::Ordering::Release);
-                                }
-                            }
+                        if let Some(handle) = terminals.get(&channel)
+                            && let Ok(input) = serde_json::from_value(request["input"].clone())
+                            && handle.input.try_send(input).is_err()
+                        {
+                            handle
+                                .stopped
+                                .store(true, std::sync::atomic::Ordering::Release);
                         }
                     }
                     Some("terminalClose") => {

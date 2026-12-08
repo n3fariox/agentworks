@@ -339,7 +339,7 @@ pub(crate) fn enqueue_locked(
         text: text.into(),
         request_id: request_id.into(),
     };
-    let s = session(&app, &id)?;
+    let s = session(app, id)?;
     validate(&req.text)?;
     if req.request_id.is_empty() || req.request_id.len() > MAX_REQUEST_ID {
         return Err(fail(

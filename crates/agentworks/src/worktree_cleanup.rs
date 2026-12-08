@@ -277,11 +277,11 @@ pub async fn restore(app: &App, s: &Session) -> Result<Option<Value>, Error> {
         if let Some(population) = result.as_ref().and_then(|v| v["population"].as_str()) {
             w.population = Some(population.to_owned());
         }
-        if let Some(hooks) = &mut w.hooks {
-            if hooks.exit == agentworks_workspace::hooks::Status::Succeeded {
-                hooks.enter = agentworks_workspace::hooks::Status::Pending;
-                hooks.exit = agentworks_workspace::hooks::Status::Pending;
-            }
+        if let Some(hooks) = &mut w.hooks
+            && hooks.exit == agentworks_workspace::hooks::Status::Succeeded
+        {
+            hooks.enter = agentworks_workspace::hooks::Status::Pending;
+            hooks.exit = agentworks_workspace::hooks::Status::Pending;
         }
     }
     crate::git_settings::run(app, s, "enter", "unarchive").await?;

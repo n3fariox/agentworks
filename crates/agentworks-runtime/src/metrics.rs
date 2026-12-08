@@ -159,13 +159,14 @@ impl WorkerMetrics {
         if id == 0 {
             return;
         }
-        if let Some(active) = &self.active {
-            if active.id == id && !active.task.is_finished() {
-                active
-                    .renewal
-                    .send_replace(tokio::time::Instant::now() + LEASE);
-                return;
-            }
+        if let Some(active) = &self.active
+            && active.id == id
+            && !active.task.is_finished()
+        {
+            active
+                .renewal
+                .send_replace(tokio::time::Instant::now() + LEASE);
+            return;
         }
         self.active = None;
         let (renewal, mut renewed) =
@@ -198,6 +199,50 @@ impl WorkerMetrics {
             self.active = None;
         }
     }
+}
+
+/// Treat worker events as untrusted input. Bound their shape before forwarding
+/// them to browsers or replacing the current observation.
+pub fn valid_sample(value: &Value) -> bool {
+    let reason = |value: &Value| {
+        value["reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 512)
+    };
+    let capacity = |v: &Value| {
+        if v.get("total").is_some() {
+            match (v["used"].as_u64(), v["total"].as_u64()) {
+                (Some(u), Some(t)) => u <= t,
+                _ => false,
+            }
+        } else {
+            reason(v)
+        }
+    };
+    if reason(value) {
+        return true;
+    }
+    value["sampledAt"]
+        .as_u64()
+        .is_some_and(|at| at <= 8_640_000_000_000_000)
+        && (if value["cpu"].get("percent").is_some() {
+            value["cpu"]["percent"]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && (0.0..=100.0).contains(&v))
+        } else {
+            reason(&value["cpu"])
+        })
+        && capacity(&value["memory"])
+        && capacity(&value["swap"])
+        && value["disks"].as_array().is_some_and(|disks| {
+            disks.len() <= MAX_DISKS
+                && disks.iter().all(|disk| {
+                    capacity(disk)
+                        && disk["path"]
+                            .as_str()
+                            .is_some_and(|p| !p.is_empty() && p.len() <= 4096)
+                })
+        })
 }
 
 #[cfg(test)]
@@ -310,48 +355,4 @@ mod tests {
         assert!(next["cpu"]["percent"].is_number());
         assert!(valid_sample(&next));
     }
-}
-
-/// Treat worker events as untrusted input. Bound their shape before forwarding
-/// them to browsers or replacing the current observation.
-pub fn valid_sample(value: &Value) -> bool {
-    let reason = |value: &Value| {
-        value["reason"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty() && s.len() <= 512)
-    };
-    let capacity = |v: &Value| {
-        if v.get("total").is_some() {
-            match (v["used"].as_u64(), v["total"].as_u64()) {
-                (Some(u), Some(t)) => u <= t,
-                _ => false,
-            }
-        } else {
-            reason(v)
-        }
-    };
-    if reason(value) {
-        return true;
-    }
-    value["sampledAt"]
-        .as_u64()
-        .is_some_and(|at| at <= 8_640_000_000_000_000)
-        && (if value["cpu"].get("percent").is_some() {
-            value["cpu"]["percent"]
-                .as_f64()
-                .is_some_and(|v| v.is_finite() && (0.0..=100.0).contains(&v))
-        } else {
-            reason(&value["cpu"])
-        })
-        && capacity(&value["memory"])
-        && capacity(&value["swap"])
-        && value["disks"].as_array().is_some_and(|disks| {
-            disks.len() <= MAX_DISKS
-                && disks.iter().all(|disk| {
-                    capacity(disk)
-                        && disk["path"]
-                            .as_str()
-                            .is_some_and(|p| !p.is_empty() && p.len() <= 4096)
-                })
-        })
 }

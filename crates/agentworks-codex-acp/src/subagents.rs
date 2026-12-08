@@ -114,14 +114,15 @@ impl Bridge {
             {
                 self.child_state(cx, id, state)?;
             }
-            if done && self.subagents.load(Ordering::Relaxed) {
-                if let Some(prompt) = item["prompt"].as_str() {
-                    update(
-                        cx,
-                        id,
-                        json!({"sessionUpdate":"session_message","messageId":item["id"],"senderSessionId":parent,"recipientSessionId":id,"content":[{"type":"text","text":prompt}]}),
-                    )?;
-                }
+            if done
+                && self.subagents.load(Ordering::Relaxed)
+                && let Some(prompt) = item["prompt"].as_str()
+            {
+                update(
+                    cx,
+                    id,
+                    json!({"sessionUpdate":"session_message","messageId":item["id"],"senderSessionId":parent,"recipientSessionId":id,"content":[{"type":"text","text":prompt}]}),
+                )?;
             }
         }
         Ok(())

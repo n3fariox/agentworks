@@ -1263,27 +1263,27 @@ mod tests {
         {
             let mut store = crate::store::Store::open(&path).unwrap();
             observe(&mut store, &def, &snapshot(17, true, true, "a"), 1).unwrap();
-            assert!(events(&store.test_connection()).is_empty()); // baseline does not sweep backlog
+            assert!(events(store.test_connection()).is_empty()); // baseline does not sweep backlog
             observe(&mut store, &def, &snapshot(17, true, true, "b"), 2).unwrap();
-            assert!(events(&store.test_connection()).is_empty()); // pushes are not new requests
+            assert!(events(store.test_connection()).is_empty()); // pushes are not new requests
             observe(&mut store, &def, &snapshot(17, true, false, "b"), 3).unwrap();
         }
         {
             let mut store = crate::store::Store::open(&path).unwrap();
             observe(&mut store, &def, &snapshot(17, true, true, "b"), 4).unwrap();
-            let rows = events(&store.test_connection());
+            let rows = events(store.test_connection());
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].1["reviewRequested"], true);
             assert_eq!(rows[0].1["assigned"], false);
             observe(&mut store, &def, &snapshot(17, true, true, "b"), 5).unwrap();
-            assert_eq!(events(&store.test_connection()).len(), 1);
+            assert_eq!(events(store.test_connection()).len(), 1);
             // An invalid/failed observation cannot erase membership.
             assert!(observe(&mut store, &def, &Value::Null, 6).is_err());
             observe(&mut store, &def, &snapshot(17, true, true, "b"), 7).unwrap();
-            assert_eq!(events(&store.test_connection()).len(), 1);
+            assert_eq!(events(store.test_connection()).len(), 1);
             observe(&mut store, &def, &json!({}), 8).unwrap();
             observe(&mut store, &def, &snapshot(17, true, true, "c"), 9).unwrap();
-            assert_eq!(events(&store.test_connection()).len(), 2); // removed then re-added
+            assert_eq!(events(store.test_connection()).len(), 2); // removed then re-added
             def.id = "include-existing".into();
             let mut backlog = recipe(&def);
             backlog.scope.include_existing = true;
@@ -1296,7 +1296,7 @@ mod tests {
                 10,
             )
             .unwrap();
-            assert_eq!(events(&store.test_connection()).len(), 3);
+            assert_eq!(events(store.test_connection()).len(), 3);
         }
         for suffix in ["", "-wal", "-shm", ".lock"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -1310,7 +1310,7 @@ mod tests {
         attach(&f.app, &f.s.id, 17);
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         f.s.data.lock().unwrap().status = "idle".into();
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
@@ -1347,7 +1347,7 @@ mod tests {
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
         observe_app(&f.app, &def, &json!({}), 3);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"b".repeat(40)), 4);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(1);
         {
             let mut d = f.s.data.lock().unwrap();
             d.status = "running".into();
@@ -1390,7 +1390,7 @@ mod tests {
         attach(&f.app, other_id, 17);
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -1422,7 +1422,7 @@ mod tests {
             .archived = true;
         observe_app(&f.app, &def, &json!({}), 3);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 4);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(1);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -1445,7 +1445,7 @@ mod tests {
         .to_owned();
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, false, true, &sha), 2);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -1497,7 +1497,7 @@ mod tests {
         // Another PR starts while this review is still alive.
         observe_app(&f.app, &def, &json!({}), 3);
         observe_app(&f.app, &def, &snapshot(18, true, false, &sha), 4);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(1);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -1551,7 +1551,7 @@ mod tests {
             .unwrap();
         observe_app(&f.app, &def, &snapshot(17, true, true, "a"), 3);
         assert_eq!(
-            events(&f.app.store.lock().unwrap().test_connection()).len(),
+            events(f.app.store.lock().unwrap().test_connection()).len(),
             1
         );
     }
@@ -1566,7 +1566,7 @@ mod tests {
             .seed_review_requests(scope, snapshot(17, true, true, &"a".repeat(40)))
             .await;
         tick(&f.app).await.unwrap();
-        assert!(events(&f.app.store.lock().unwrap().test_connection()).is_empty());
+        assert!(events(f.app.store.lock().unwrap().test_connection()).is_empty());
         // Disabled account is an unavailable poll, never an empty membership.
         f.app.catalog.lock().unwrap().data.github.connections[0].enabled = false;
         tick(&f.app).await.unwrap();
@@ -1580,7 +1580,7 @@ mod tests {
             .seed_review_requests(scope, snapshot(17, true, true, &"a".repeat(40)))
             .await;
         tick(&f.app).await.unwrap();
-        assert!(events(&f.app.store.lock().unwrap().test_connection()).is_empty());
+        assert!(events(f.app.store.lock().unwrap().test_connection()).is_empty());
         f.app
             .github
             .seed_review_requests(scope, snapshot(17, true, false, &"a".repeat(40)))
@@ -1626,7 +1626,7 @@ mod tests {
             .unwrap();
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -1654,7 +1654,7 @@ mod tests {
             .unwrap();
         observe_app(&f.app, &def, &json!({}), 3);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"b".repeat(40)), 4);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(1);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -1749,7 +1749,7 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         let def = configure(&f);
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, "a"), 2);
-        let (id, mut payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, mut payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         payload["prContext"] = event_pr_context(&f.app, &def, &payload, false)
             .await
             .unwrap();
@@ -1863,17 +1863,18 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
             .await
             .unwrap();
         assert_eq!(
-            events(&f.app.store.lock().unwrap().test_connection()).len(),
+            events(f.app.store.lock().unwrap().test_connection()).len(),
             1
         );
         tick(&f.app).await.unwrap();
         tick(&f.app).await.unwrap();
-        let data = orchestrator.data.lock().unwrap();
-        assert_eq!(data.input_queue.items.len(), 1);
-        let prompt = &data.input_queue.items[0].text;
-        assert!(prompt.contains("/repo/pull/17") && prompt.contains("/other/pull/18"));
-        assert!(prompt.contains(&f.s.id) && prompt.contains(second_id));
-        drop(data);
+        {
+            let data = orchestrator.data.lock().unwrap();
+            assert_eq!(data.input_queue.items.len(), 1);
+            let prompt = &data.input_queue.items[0].text;
+            assert!(prompt.contains("/repo/pull/17") && prompt.contains("/other/pull/18"));
+            assert!(prompt.contains(&f.s.id) && prompt.contains(second_id));
+        }
         let runs = f.app.store.lock().unwrap().automation_runs(id).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0]["status"], "completed");
@@ -1919,7 +1920,7 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         );
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
-        let (id, mut payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, mut payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         payload["prContext"] = json!({"rows":[{"pr":{"number":17}}],"fetchedAt":123,"stale":false,"complete":true,"error":null});
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
@@ -1990,9 +1991,9 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         save_recipe(&f.app, &source);
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, false, &"a".repeat(40)), 2);
-        assert!(events(&f.app.store.lock().unwrap().test_connection()).is_empty()); // subscription is script-owned
+        assert!(events(f.app.store.lock().unwrap().test_connection()).is_empty()); // subscription is script-owned
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 3);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         // Editing the recipe affects future events, not an already observed one.
         save_recipe(
             &f.app,
@@ -2043,7 +2044,7 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 2);
         observe_app(&f.app, &def, &json!({}), 4);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"b".repeat(40)), 5);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(1);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(1);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -2072,7 +2073,7 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         save_recipe(&f.app, &source);
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &"a".repeat(40)), 2);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -2131,7 +2132,7 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         .to_owned();
         observe_app(&f.app, &def, &json!({}), 1);
         observe_app(&f.app, &def, &snapshot(17, true, true, &sha), 2);
-        let (id, payload) = events(&f.app.store.lock().unwrap().test_connection()).remove(0);
+        let (id, payload) = events(f.app.store.lock().unwrap().test_connection()).remove(0);
         dispatch_with_snapshot(&f.app, &def, &id, &payload)
             .await
             .unwrap();
@@ -2198,13 +2199,13 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         .scope;
         f.app.github.seed_review_requests(&scope, json!({})).await;
         tick(&f.app).await.unwrap();
-        assert!(events(&f.app.store.lock().unwrap().test_connection()).is_empty());
+        assert!(events(f.app.store.lock().unwrap().test_connection()).is_empty());
         f.app
             .github
             .seed_review_requests(&scope, snapshot(17, false, true, &"a".repeat(40)))
             .await;
         tick(&f.app).await.unwrap();
-        let rows = events(&f.app.store.lock().unwrap().test_connection());
+        let rows = events(f.app.store.lock().unwrap().test_connection());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1["recipe"]["handler"], "review-again");
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
@@ -2214,7 +2215,7 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
             .await;
         tick(&f.app).await.unwrap();
         assert_eq!(
-            events(&f.app.store.lock().unwrap().test_connection()).len(),
+            events(f.app.store.lock().unwrap().test_connection()).len(),
             2
         );
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 2);

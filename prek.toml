@@ -1,0 +1,21 @@
+#:schema https://www.schemastore.org/prek.json
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "cargo fmt"
+entry = "cargo fmt -- --check"
+language = "system"
+types = ["rust"]
+exclude = "^vendor/"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "cargo clippy"
+entry = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+language = "system"
+files = '(^crates/.*\.rs$|(^|/)Cargo\.(toml|lock)$|^rust-toolchain\.toml$)'
+pass_filenames = false

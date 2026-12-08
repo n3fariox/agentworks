@@ -29,8 +29,12 @@ pub struct FileData {
 
 fn resolve_base(roots: &[PathBuf], cwd: &str) -> Result<(PathBuf, Vec<PathBuf>), Error> {
     let canonical_roots = canonical_roots(roots);
-    let base = canonicalize(cwd)
-        .map_err(|_| fail(StatusCode::BAD_REQUEST, "Choose an existing project directory"))?;
+    let base = canonicalize(cwd).map_err(|_| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "Choose an existing project directory",
+        )
+    })?;
     if !base.is_dir() {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -77,12 +81,8 @@ pub fn list(roots: &[PathBuf], cwd: &str, path: &str, hidden: bool) -> Result<Va
             truncated = true;
             break;
         }
-        let entry = entry.map_err(|_| {
-            fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Directory read failed",
-            )
-        })?;
+        let entry =
+            entry.map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Directory read failed"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !hidden && name.starts_with('.') {
             continue;
@@ -140,8 +140,8 @@ fn read_bytes(path: &Path) -> Result<FileData, Error> {
             "Preview/download limit: 10 MB",
         ));
     }
-    let file =
-        std::fs::File::open(path).map_err(|_| fail(StatusCode::NOT_FOUND, "File cannot be read"))?;
+    let file = std::fs::File::open(path)
+        .map_err(|_| fail(StatusCode::NOT_FOUND, "File cannot be read"))?;
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)

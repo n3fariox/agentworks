@@ -183,14 +183,13 @@ impl Workflow {
         {
             return Err("Add 1 to 20 steps, each with instructions");
         }
-        if self.steps.iter().any(|s| matches!(s, Step::Message { .. })) {
-            if !matches!(self.steps.as_slice(), [Step::Message { recipient, .. }] if !recipient.trim().is_empty() && recipient.len() <= 256)
-                || matches!(self.trigger, Trigger::Script(_))
-            {
-                return Err(
-                    "Message delivery requires exactly one message step and a manual or timed trigger",
-                );
-            }
+        if self.steps.iter().any(|s| matches!(s, Step::Message { .. }))
+            && (!matches!(self.steps.as_slice(), [Step::Message { recipient, .. }] if !recipient.trim().is_empty() && recipient.len() <= 256)
+                || matches!(self.trigger, Trigger::Script(_)))
+        {
+            return Err(
+                "Message delivery requires exactly one message step and a manual or timed trigger",
+            );
         }
         let prompt = match self.steps.as_slice() {
             [Step::Agent { text } | Step::Message { text, .. }] => text.clone(),

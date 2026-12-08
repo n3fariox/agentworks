@@ -107,14 +107,14 @@ fn render(events: &[Value], provider: &str) -> String {
     let mut own_user_seen = false;
     let mut origin = "";
     for event in events {
-        if let Some(cwd) = event["data"]["forkSourceCwd"].as_str() {
-            if cwd != origin {
-                body.push_str(&format!(
-                    "\n\nRecorded directory for the following messages: {cwd}\n"
-                ));
-                origin = cwd;
-                in_assistant = false;
-            }
+        if let Some(cwd) = event["data"]["forkSourceCwd"].as_str()
+            && cwd != origin
+        {
+            body.push_str(&format!(
+                "\n\nRecorded directory for the following messages: {cwd}\n"
+            ));
+            origin = cwd;
+            in_assistant = false;
         }
         if event["kind"] == "user" {
             in_assistant = false;

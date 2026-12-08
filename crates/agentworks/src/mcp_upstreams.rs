@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn validates_configuration_without_accepting_internal_credentials_or_protocol_headers() {
         let server = http();
-        assert!(validate(&[server.clone()]).is_ok());
+        assert!(validate(std::slice::from_ref(&server)).is_ok());
         assert!(validate(&[server.clone(), server.clone()]).is_err());
         for (header, source) in [
             ("Authorization", "AGENTWORKS_MCP_TOKEN"),

@@ -317,11 +317,11 @@ pub async fn update(
             }
         }
     }
-    if operation == "delete" {
-        if let Some(id) = id {
-            crate::terminal::remove_provider_auth(id).await;
-            crate::codex_oauth::remove(id).await;
-        }
+    if operation == "delete"
+        && let Some(id) = id
+    {
+        crate::terminal::remove_provider_auth(id).await;
+        crate::codex_oauth::remove(id).await;
     }
     Ok(Json(profiles::dispatch(&request).map_err(bad)?))
 }
@@ -504,7 +504,10 @@ mod rebind_tests {
         let models = as_opencode_models(json!({"configId":"model","currentValue":"a",
             "options":[{"value":"a","name":"a"},{"value":"{file:/etc/passwd}","name":"x"}]}));
         assert_eq!(models["currentValue"], "agentworks/a");
-        assert_eq!(models["options"], json!([{"value":"agentworks/a","name":"a"}]));
+        assert_eq!(
+            models["options"],
+            json!([{"value":"agentworks/a","name":"a"}])
+        );
     }
     #[test]
     fn rebinding_requires_an_existing_managed_idle_session_without_work() {
@@ -532,24 +535,24 @@ mod rebind_tests {
             data.status = status.into();
             assert!(rebindable(&data).is_err(), "{status}");
         }
-        let reject: Vec<Box<dyn Fn(&mut crate::SessionData)>> = vec![
-            Box::new(|d| d.turn_active = true),
-            Box::new(|d| d.lifecycle.archived = true),
-            Box::new(|d| d.lifecycle.suspended = true),
-            Box::new(|d| d.provider_history_deleted = true),
-            Box::new(|d| d.provider_history_delete_pending = true),
-            Box::new(|d| d.external = true),
-            Box::new(|d| d.import_pending = true),
-            Box::new(|d| d.provider_session_id = None),
-            Box::new(|d| d.storage_error = Some("disk failed".into())),
-            Box::new(|d| d.queued_prompt = Some("queued".into())),
-            Box::new(|d| {
+        let reject: &[fn(&mut crate::SessionData)] = &[
+            |d| d.turn_active = true,
+            |d| d.lifecycle.archived = true,
+            |d| d.lifecycle.suspended = true,
+            |d| d.provider_history_deleted = true,
+            |d| d.provider_history_delete_pending = true,
+            |d| d.external = true,
+            |d| d.import_pending = true,
+            |d| d.provider_session_id = None,
+            |d| d.storage_error = Some("disk failed".into()),
+            |d| d.queued_prompt = Some("queued".into()),
+            |d| {
                 d.input_queue.enqueue("request", "queued", 0).unwrap();
-            }),
-            Box::new(|d| d.continuation.limited = true),
-            Box::new(|d| d.continuation.due_at = Some(123)),
-            Box::new(|d| d.async_tasks.tasks.push(json!({"state":"running"}))),
-            Box::new(|d| d.async_tasks.tasks.push(json!({"state":"unknown"}))),
+            },
+            |d| d.continuation.limited = true,
+            |d| d.continuation.due_at = Some(123),
+            |d| d.async_tasks.tasks.push(json!({"state":"running"})),
+            |d| d.async_tasks.tasks.push(json!({"state":"unknown"})),
         ];
         for change in reject {
             for failed_binding in [false, true] {

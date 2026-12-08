@@ -174,6 +174,18 @@ pub(crate) async fn review_requests(app: &App, scope: &GithubReview) -> Result<V
 }
 
 #[cfg(test)]
+impl Hub {
+    pub(crate) async fn seed_review_requests(&self, scope: &GithubReview, value: Value) {
+        let key = json!([scope.host, scope.owner, scope.repo, scope.login]).to_string();
+        self.state
+            .lock()
+            .await
+            .review_requests
+            .insert(key, (Instant::now(), value));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]
@@ -237,17 +249,5 @@ mod tests {
             }
         }
         server.abort();
-    }
-}
-
-#[cfg(test)]
-impl Hub {
-    pub(crate) async fn seed_review_requests(&self, scope: &GithubReview, value: Value) {
-        let key = json!([scope.host, scope.owner, scope.repo, scope.login]).to_string();
-        self.state
-            .lock()
-            .await
-            .review_requests
-            .insert(key, (Instant::now(), value));
     }
 }

@@ -118,7 +118,10 @@ impl ModelTier {
 /// Infers a default capability/cost tier for well-known model families and harnesses
 /// when the candidate does not specify an explicit `tier`.
 pub fn infer_tier(provider: &str, model: Option<&str>) -> Option<ModelTier> {
-    if let Some(m) = model.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+    if let Some(m) = model
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
         // Match separator-delimited model tokens (with optional trailing version digits) so
         // substrings inside family names like "gemini" don't collide with "mini".
         let tokens: Vec<&str> = m
@@ -129,8 +132,9 @@ pub fn infer_tier(provider: &str, model: Option<&str>) -> Option<ModelTier> {
             tokens.iter().any(|t| {
                 list.iter().any(|tok| {
                     *t == *tok
-                        || t.strip_prefix(tok)
-                            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                        || t.strip_prefix(tok).is_some_and(|rest| {
+                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                        })
                 })
             })
         };
@@ -140,7 +144,9 @@ pub fn infer_tier(provider: &str, model: Option<&str>) -> Option<ModelTier> {
         ]) {
             return Some(ModelTier::Fast);
         }
-        if has_tok(&["opus", "argon", "max", "ultra", "heavy", "deep", "steady", "pro"]) {
+        if has_tok(&[
+            "opus", "argon", "max", "ultra", "heavy", "deep", "steady", "pro",
+        ]) {
             return Some(ModelTier::Deep);
         }
         if has_tok(&[
@@ -425,9 +431,12 @@ fn validate_decision_model(
         .filter(|s| !s.is_empty());
 
     if let Some(url) = &dm.base_url {
-        let parsed: axum::http::Uri = url
-            .parse()
-            .map_err(|_| fail(StatusCode::BAD_REQUEST, "Use a valid HTTP/HTTPS decision model URL"))?;
+        let parsed: axum::http::Uri = url.parse().map_err(|_| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "Use a valid HTTP/HTTPS decision model URL",
+            )
+        })?;
         if !matches!(parsed.scheme_str(), Some("http" | "https"))
             || parsed.host().is_none()
             || parsed.authority().is_some_and(|a| a.as_str().contains('@'))
@@ -463,7 +472,9 @@ fn validate_decision_model(
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            format!("Decision model instructions must be at most {MAX_INSTRUCTIONS_LEN} characters"),
+            format!(
+                "Decision model instructions must be at most {MAX_INSTRUCTIONS_LEN} characters"
+            ),
         ));
     }
     if let Some(timeout) = &mut dm.timeout_ms {
@@ -784,7 +795,8 @@ fn build_pool(
         let family = account_quota::family(&c.provider, c.model_provider.as_deref());
         let quota_entry = app.account_quota.get(host_id, &family);
         let (quota_used, exhausted) = quota_summary(quota_entry.as_ref(), &c.provider, now);
-        let (session_load, active_sessions) = family_loads.get(&family).copied().unwrap_or((0.0, 0));
+        let (session_load, active_sessions) =
+            family_loads.get(&family).copied().unwrap_or((0.0, 0));
         let tier = c
             .tier
             .or_else(|| infer_tier(&c.provider, resolved_model.as_deref()));
@@ -904,7 +916,8 @@ fn protocol_sequence(
             if trimmed.ends_with("/systemone") {
                 return vec![DecisionProtocol::Systemone];
             }
-            if trimmed.contains("generativelanguage.googleapis.com") || trimmed.ends_with("/v1beta") {
+            if trimmed.contains("generativelanguage.googleapis.com") || trimmed.ends_with("/v1beta")
+            {
                 return vec![DecisionProtocol::Gemini];
             }
             if trimmed.ends_with("/decisions") {
@@ -944,7 +957,12 @@ fn candidate_options(pool: &[EligibleCandidate]) -> Vec<(String, String, usize)>
     pool.iter()
         .enumerate()
         .map(|(idx, c)| {
-            let base_key = if provider_counts.get(c.provider.as_str()).copied().unwrap_or(0) > 1 {
+            let base_key = if provider_counts
+                .get(c.provider.as_str())
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
                 format!(
                     "{} · {}",
                     c.provider,
@@ -997,7 +1015,8 @@ fn match_candidate_choice<'a>(
     {
         return pool.get(*idx);
     }
-    pool.iter().find(|c| c.provider.eq_ignore_ascii_case(needle))
+    pool.iter()
+        .find(|c| c.provider.eq_ignore_ascii_case(needle))
 }
 
 enum ProtocolError {
@@ -1047,35 +1066,68 @@ async fn post_decision_json(
         .map_err(|_| ProtocolError::Other("invalid JSON from decision endpoint".to_owned()))
 }
 
-async fn call_openai_decisions_api(
-    client: &reqwest::Client,
-    base_url: &str,
-    api_key: Option<&str>,
-    decision_model_id: &str,
-    input_text: &str,
-    instructions: &str,
-    options: &[(String, String, usize)],
-    pool: &[EligibleCandidate],
-    default_models: &HashMap<String, String>,
+struct DecisionCall<'a> {
+    client: &'a reqwest::Client,
+    api_key: Option<&'a str>,
+    decision_model_id: &'a str,
+    context_text: &'a str,
+    instructions: &'a str,
+    options: &'a [(String, String, usize)],
+    pool: &'a [EligibleCandidate],
+    default_models: &'a HashMap<String, String>,
     mode: Mode,
+}
+
+fn finish_decision(
+    label: &str,
+    selected: &str,
+    reason: Option<String>,
+    call: &DecisionCall<'_>,
 ) -> Result<RoutingDecision, ProtocolError> {
-    let choices: Vec<Value> = options
+    let candidate = match_candidate_choice(selected, call.options, call.pool).ok_or_else(|| {
+        ProtocolError::Other(format!(
+            "{label} model chose ineligible option `{selected}`"
+        ))
+    })?;
+    let model = candidate
+        .model
+        .clone()
+        .or_else(|| call.default_models.get(&candidate.provider).cloned())
+        .filter(|m| !m.is_empty());
+
+    Ok(RoutingDecision {
+        mode: call.mode.as_str().into(),
+        approach: Approach::DecisionModel.as_str().into(),
+        provider: candidate.provider.clone(),
+        model,
+        model_provider: candidate.model_provider.clone(),
+        fallback: false,
+        reason,
+    })
+}
+
+async fn call_openai_decisions_api(
+    call: &DecisionCall<'_>,
+    base_url: &str,
+) -> Result<RoutingDecision, ProtocolError> {
+    let choices: Vec<Value> = call
+        .options
         .iter()
         .map(|(key, desc, _)| json!({"value": key, "description": desc}))
         .collect();
     let url = decision_endpoint_url(base_url, "v1", "decisions");
     let body = post_decision_json(
-        client,
+        call.client,
         &url,
-        api_key,
+        call.api_key,
         AuthStyle::Bearer,
         &json!({
-            "model": decision_model_id,
-            "input": input_text,
+            "model": call.decision_model_id,
+            "input": call.context_text,
             "questions": [{
                 "type": "choice",
                 "name": "candidate",
-                "instructions": instructions,
+                "instructions": call.instructions,
                 "choices": choices,
             }],
         }),
@@ -1091,17 +1143,14 @@ async fn call_openai_decisions_api(
         .or_else(|| answers.first())
         .ok_or_else(|| ProtocolError::Other("decisions response returned empty answers".into()))?;
     if answer["type"] == "refusal" {
-        return Err(ProtocolError::Other("decision model refused evaluation".into()));
+        return Err(ProtocolError::Other(
+            "decision model refused evaluation".into(),
+        ));
     }
     let selected = answer["selected"]
         .as_str()
         .or_else(|| answer["choice"].as_str())
         .ok_or_else(|| ProtocolError::Other("decisions answer missing selected choice".into()))?;
-    let candidate = match_candidate_choice(selected, options, pool).ok_or_else(|| {
-        ProtocolError::Other(format!(
-            "decisions model chose ineligible option `{selected}`"
-        ))
-    })?;
     let confidence = answer["confidence"].as_f64();
     let reason = confidence.map(|c| {
         format!(
@@ -1109,58 +1158,36 @@ async fn call_openai_decisions_api(
             c * 100.0
         )
     });
-    let model = candidate
-        .model
-        .clone()
-        .or_else(|| default_models.get(&candidate.provider).cloned())
-        .filter(|m| !m.is_empty());
-
-    Ok(RoutingDecision {
-        mode: mode.as_str().into(),
-        approach: Approach::DecisionModel.as_str().into(),
-        provider: candidate.provider.clone(),
-        model,
-        model_provider: candidate.model_provider.clone(),
-        fallback: false,
-        reason,
-    })
+    finish_decision("decisions", selected, reason, call)
 }
 
 /// Shared caller for criteria-map decision APIs:
 /// - Gemini Decisions (`/v1beta/decisions` using `input` + `x-goog-api-key`)
 /// - Jev / llama.cpp System One (`/v1/systemone` using `state` + Bearer)
 async fn call_criteria_decision_api(
-    client: &reqwest::Client,
+    call: &DecisionCall<'_>,
     url: &str,
-    api_key: Option<&str>,
     auth_style: AuthStyle,
     context_field: &str,
     label: &str,
-    decision_model_id: &str,
-    context_text: &str,
-    instructions: &str,
-    options: &[(String, String, usize)],
-    pool: &[EligibleCandidate],
-    default_models: &HashMap<String, String>,
-    mode: Mode,
 ) -> Result<RoutingDecision, ProtocolError> {
     let mut criteria = serde_json::Map::new();
-    for (key, desc, _) in options {
+    for (key, desc, _) in call.options {
         criteria.insert(key.clone(), json!(desc));
     }
     let mut payload = json!({
-        "model": decision_model_id,
+        "model": call.decision_model_id,
         "questions": {
             "candidate": {
                 "type": "choice",
-                "instructions": instructions,
+                "instructions": call.instructions,
                 "criteria": criteria,
             }
         },
     });
-    payload[context_field] = json!(context_text);
+    payload[context_field] = json!(call.context_text);
 
-    let body = post_decision_json(client, url, api_key, auth_style, &payload).await?;
+    let body = post_decision_json(call.client, url, call.api_key, auth_style, &payload).await?;
 
     let answer = &body["answers"]["candidate"];
     if !answer.is_object() {
@@ -1172,9 +1199,6 @@ async fn call_criteria_decision_api(
         .as_str()
         .or_else(|| answer["selected"].as_str())
         .ok_or_else(|| ProtocolError::Other(format!("{label} answer missing choice")))?;
-    let candidate = match_candidate_choice(selected, options, pool).ok_or_else(|| {
-        ProtocolError::Other(format!("{label} model chose ineligible option `{selected}`"))
-    })?;
     let prob = answer["probabilities"][selected].as_f64();
     let confidence = answer["confidence"].as_f64();
     let reason = match (prob, confidence) {
@@ -1193,21 +1217,7 @@ async fn call_criteria_decision_api(
         )),
         (None, None) => Some(format!("{label} selected `{selected}`")),
     };
-    let model = candidate
-        .model
-        .clone()
-        .or_else(|| default_models.get(&candidate.provider).cloned())
-        .filter(|m| !m.is_empty());
-
-    Ok(RoutingDecision {
-        mode: mode.as_str().into(),
-        approach: Approach::DecisionModel.as_str().into(),
-        provider: candidate.provider.clone(),
-        model,
-        model_provider: candidate.model_provider.clone(),
-        fallback: false,
-        reason,
-    })
+    finish_decision(label, selected, reason, call)
 }
 
 async fn call_decision_model(
@@ -1299,8 +1309,8 @@ async fn call_decision_model(
     }
 
     let options = candidate_options(pool);
-    let state_text = serde_json::to_string_pretty(&task_context)
-        .unwrap_or_else(|_| task_context.to_string());
+    let state_text =
+        serde_json::to_string_pretty(&task_context).unwrap_or_else(|_| task_context.to_string());
 
     let timeout_ms = dm
         .timeout_ms
@@ -1312,62 +1322,37 @@ async fn call_decision_model(
         .build()
         .map_err(|_| "Could not construct HTTP client".to_owned())?;
 
+    let call = DecisionCall {
+        client: &client,
+        api_key: api_key.as_deref(),
+        decision_model_id,
+        context_text: &state_text,
+        instructions: &base_instructions,
+        options: &options,
+        pool,
+        default_models,
+        mode: effective.mode,
+    };
     let sequence = protocol_sequence(dm.protocol, &base_url, decision_model_id);
     let mut last_err = String::from("no decision protocol succeeded");
     for proto in sequence {
         let attempt = match proto {
-            DecisionProtocol::Decisions => {
-                call_openai_decisions_api(
-                    &client,
-                    &base_url,
-                    api_key.as_deref(),
-                    decision_model_id,
-                    &state_text,
-                    &base_instructions,
-                    &options,
-                    pool,
-                    default_models,
-                    effective.mode,
-                )
-                .await
-            }
+            DecisionProtocol::Decisions => call_openai_decisions_api(&call, &base_url).await,
             DecisionProtocol::Gemini => {
                 let url = decision_endpoint_url(&base_url, "v1beta", "decisions");
                 call_criteria_decision_api(
-                    &client,
+                    &call,
                     &url,
-                    api_key.as_deref(),
                     AuthStyle::GoogApiKey,
                     "input",
                     "Gemini Decisions",
-                    decision_model_id,
-                    &state_text,
-                    &base_instructions,
-                    &options,
-                    pool,
-                    default_models,
-                    effective.mode,
                 )
                 .await
             }
             DecisionProtocol::Systemone => {
                 let url = decision_endpoint_url(&base_url, "v1", "systemone");
-                call_criteria_decision_api(
-                    &client,
-                    &url,
-                    api_key.as_deref(),
-                    AuthStyle::Bearer,
-                    "state",
-                    "System One",
-                    decision_model_id,
-                    &state_text,
-                    &base_instructions,
-                    &options,
-                    pool,
-                    default_models,
-                    effective.mode,
-                )
-                .await
+                call_criteria_decision_api(&call, &url, AuthStyle::Bearer, "state", "System One")
+                    .await
             }
             DecisionProtocol::Auto => continue,
         };
@@ -1393,10 +1378,7 @@ pub async fn route(
         let project = input
             .project_id
             .and_then(|id| catalog.data.projects.iter().find(|p| p.id == id));
-        let effective = resolve_settings(
-            global,
-            project.and_then(|p| p.session_routing.as_ref()),
-        );
+        let effective = resolve_settings(global, project.and_then(|p| p.session_routing.as_ref()));
         (
             effective,
             catalog
@@ -1496,7 +1478,10 @@ mod tests {
             mode: Some(Mode::Off),
             ..Default::default()
         };
-        assert_eq!(resolve_settings(Some(&global), Some(&proj_off)).mode, Mode::Off);
+        assert_eq!(
+            resolve_settings(Some(&global), Some(&proj_off)).mode,
+            Mode::Off
+        );
     }
 
     #[test]
@@ -1568,7 +1553,8 @@ mod tests {
     }
 
     fn test_app() -> TestApp {
-        let root = std::env::temp_dir().join(format!("agentworks-routing-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("agentworks-routing-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let store = std::sync::Arc::new(Mutex::new(
             crate::store::Store::open(&root.join("db.sqlite3")).unwrap(),
@@ -1677,8 +1663,10 @@ mod tests {
             strategy: RoundRobinStrategy::StrictRoundRobin,
             quota_limit_percent: 90,
         };
-        let first = select_quota_round_robin(&f.app, &pool, Some(&strict), Mode::Default, false, None);
-        let second = select_quota_round_robin(&f.app, &pool, Some(&strict), Mode::Default, false, None);
+        let first =
+            select_quota_round_robin(&f.app, &pool, Some(&strict), Mode::Default, false, None);
+        let second =
+            select_quota_round_robin(&f.app, &pool, Some(&strict), Mode::Default, false, None);
         assert_ne!(first.provider, second.provider);
 
         // Quota limit threshold marks claude-rust exhausted once quota >= 70%.
@@ -1686,8 +1674,10 @@ mod tests {
             strategy: RoundRobinStrategy::StrictRoundRobin,
             quota_limit_percent: 70,
         };
-        let capped_a = select_quota_round_robin(&f.app, &pool, Some(&tight), Mode::Default, false, None);
-        let capped_b = select_quota_round_robin(&f.app, &pool, Some(&tight), Mode::Default, false, None);
+        let capped_a =
+            select_quota_round_robin(&f.app, &pool, Some(&tight), Mode::Default, false, None);
+        let capped_b =
+            select_quota_round_robin(&f.app, &pool, Some(&tight), Mode::Default, false, None);
         assert_eq!(capped_a.provider, "codex-rust");
         assert_eq!(capped_b.provider, "codex-rust");
 
@@ -1748,11 +1738,19 @@ mod tests {
             "https://api.openai.com/v1/decisions"
         );
         assert_eq!(
-            decision_endpoint_url("https://generativelanguage.googleapis.com", "v1beta", "decisions"),
+            decision_endpoint_url(
+                "https://generativelanguage.googleapis.com",
+                "v1beta",
+                "decisions"
+            ),
             "https://generativelanguage.googleapis.com/v1beta/decisions"
         );
         assert_eq!(
-            decision_endpoint_url("https://generativelanguage.googleapis.com/v1beta", "v1beta", "decisions"),
+            decision_endpoint_url(
+                "https://generativelanguage.googleapis.com/v1beta",
+                "v1beta",
+                "decisions"
+            ),
             "https://generativelanguage.googleapis.com/v1beta/decisions"
         );
         assert_eq!(
@@ -1768,7 +1766,11 @@ mod tests {
             "http://127.0.0.1:8080/v1/systemone"
         );
         assert_eq!(
-            protocol_sequence(DecisionProtocol::Auto, "https://api.openai.com/v1", "gpt-6-luna")[0],
+            protocol_sequence(
+                DecisionProtocol::Auto,
+                "https://api.openai.com/v1",
+                "gpt-6-luna"
+            )[0],
             DecisionProtocol::Decisions
         );
         assert_eq!(
@@ -1787,20 +1789,53 @@ mod tests {
 
     #[test]
     fn infer_tier_covers_known_families_and_defaults() {
-        assert_eq!(infer_tier("claude-rust", Some("claude-haiku-test")), Some(ModelTier::Fast));
-        assert_eq!(infer_tier("claude-rust", Some("claude-sonnet")), Some(ModelTier::Balanced));
-        assert_eq!(infer_tier("claude-rust", Some("claude-opus-5-5")), Some(ModelTier::Deep));
+        assert_eq!(
+            infer_tier("claude-rust", Some("claude-haiku-test")),
+            Some(ModelTier::Fast)
+        );
+        assert_eq!(
+            infer_tier("claude-rust", Some("claude-sonnet")),
+            Some(ModelTier::Balanced)
+        );
+        assert_eq!(
+            infer_tier("claude-rust", Some("claude-opus-5-5")),
+            Some(ModelTier::Deep)
+        );
 
-        assert_eq!(infer_tier("antigravity", Some("gemini-4-hydrogen")), Some(ModelTier::Fast));
-        assert_eq!(infer_tier("antigravity", Some("gemini-4-neon")), Some(ModelTier::Balanced));
-        assert_eq!(infer_tier("antigravity", Some("gemini-4-argon")), Some(ModelTier::Deep));
+        assert_eq!(
+            infer_tier("antigravity", Some("gemini-4-hydrogen")),
+            Some(ModelTier::Fast)
+        );
+        assert_eq!(
+            infer_tier("antigravity", Some("gemini-4-neon")),
+            Some(ModelTier::Balanced)
+        );
+        assert_eq!(
+            infer_tier("antigravity", Some("gemini-4-argon")),
+            Some(ModelTier::Deep)
+        );
 
-        assert_eq!(infer_tier("codex-rust", Some("gpt-5-mini")), Some(ModelTier::Fast));
-        assert_eq!(infer_tier("codex-rust", Some("gpt-5-pro")), Some(ModelTier::Deep));
-        assert_eq!(infer_tier("codex-rust", Some("gpt-6.1-sol")), Some(ModelTier::Balanced));
+        assert_eq!(
+            infer_tier("codex-rust", Some("gpt-5-mini")),
+            Some(ModelTier::Fast)
+        );
+        assert_eq!(
+            infer_tier("codex-rust", Some("gpt-5-pro")),
+            Some(ModelTier::Deep)
+        );
+        assert_eq!(
+            infer_tier("codex-rust", Some("gpt-6.1-sol")),
+            Some(ModelTier::Balanced)
+        );
 
-        assert_eq!(infer_tier("demo", Some("demo/quick")), Some(ModelTier::Fast));
-        assert_eq!(infer_tier("demo", Some("demo/steady")), Some(ModelTier::Deep));
+        assert_eq!(
+            infer_tier("demo", Some("demo/quick")),
+            Some(ModelTier::Fast)
+        );
+        assert_eq!(
+            infer_tier("demo", Some("demo/steady")),
+            Some(ModelTier::Deep)
+        );
 
         assert_eq!(infer_tier("claude-rust", None), Some(ModelTier::Balanced));
         assert_eq!(infer_tier("codex-rust", None), Some(ModelTier::Balanced));

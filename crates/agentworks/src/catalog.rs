@@ -244,16 +244,18 @@ impl Catalog {
         slug: Option<&str>,
         tasks_enabled: Option<bool>,
     ) -> Result<Project, String> {
-        if let Some(slug) = slug {
-            if !valid_slug(slug)
+        if let Some(slug) = slug
+            && (!valid_slug(slug)
                 || self
                     .data
                     .projects
                     .iter()
-                    .any(|p| Some(p.id.as_str()) != id && p.slug == slug)
-            {
-                return Err("Use a unique uppercase project slug (2-20 letters/digits, starting with a letter)".into());
-            }
+                    .any(|p| Some(p.id.as_str()) != id && p.slug == slug))
+        {
+            return Err(
+                "Use a unique uppercase project slug (2-20 letters/digits, starting with a letter)"
+                    .into(),
+            );
         }
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
@@ -564,11 +566,11 @@ impl Catalog {
     }
     pub fn attach_location(&mut self, project_id: &str, location_id: &str) -> io::Result<()> {
         let mut data = self.data.clone();
-        if let Some(project) = data.projects.iter_mut().find(|p| p.id == project_id) {
-            if !project.location_ids.iter().any(|id| id == location_id) {
-                project.location_ids.push(location_id.into());
-                self.save(data)?;
-            }
+        if let Some(project) = data.projects.iter_mut().find(|p| p.id == project_id)
+            && !project.location_ids.iter().any(|id| id == location_id)
+        {
+            project.location_ids.push(location_id.into());
+            self.save(data)?;
         }
         Ok(())
     }
@@ -1128,7 +1130,7 @@ mod tests {
             .iter()
             .find(|p| p.id == project.id)
             .unwrap();
-        assert_eq!(saved.location_ids, [location.id.clone()]);
+        assert_eq!(saved.location_ids, std::slice::from_ref(&location.id));
         // Other projects are never changed by setting one project's directory.
         assert!(
             catalog
@@ -1619,7 +1621,7 @@ fn unique_slug(data: &CatalogData, name: &str) -> String {
         .take(12)
         .collect();
     if base.is_empty() || !base.as_bytes()[0].is_ascii_uppercase() {
-        base.insert_str(0, "P");
+        base.insert(0, 'P');
     }
     if base.len() < 2 {
         base.push('X');

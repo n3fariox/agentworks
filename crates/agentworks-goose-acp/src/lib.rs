@@ -458,6 +458,34 @@ pub async fn run() -> Result<()> {
     result
 }
 
+/// Run sign-in in an isolated child, so Goose's global configuration is host-local.
+pub async fn login(kind: &str) -> Result<()> {
+    match kind {
+        "claude-code" => {
+            let command = std::env::var_os("CLAUDE_CODE_EXECUTABLE")
+                .or_else(|| std::env::var_os("CLAUDE_CODE_COMMAND"))
+                .unwrap_or_else(|| "claude".into());
+            let mut child = tokio::process::Command::new(command);
+            child.args(["auth", "login"]).env_remove("CLAUDECODE");
+            for key in [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+            ] {
+                child.env_remove(key);
+            }
+            if !child.status().await.map_err(failure)?.success() {
+                return Err(failure("Claude Code login did not complete"));
+            }
+        }
+        _ => return Err(failure("Unknown subscription provider")),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,32 +577,4 @@ mod tests {
         ambiguous.messages_mut()[3].id = Some("a1".into());
         assert!(fork_conversation(ambiguous, &json!({"version":1,"messageId":"a1"})).is_err());
     }
-}
-
-/// Run sign-in in an isolated child, so Goose's global configuration is host-local.
-pub async fn login(kind: &str) -> Result<()> {
-    match kind {
-        "claude-code" => {
-            let command = std::env::var_os("CLAUDE_CODE_EXECUTABLE")
-                .or_else(|| std::env::var_os("CLAUDE_CODE_COMMAND"))
-                .unwrap_or_else(|| "claude".into());
-            let mut child = tokio::process::Command::new(command);
-            child.args(["auth", "login"]).env_remove("CLAUDECODE");
-            for key in [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-            ] {
-                child.env_remove(key);
-            }
-            if !child.status().await.map_err(failure)?.success() {
-                return Err(failure("Claude Code login did not complete"));
-            }
-        }
-        _ => return Err(failure("Unknown subscription provider")),
-    }
-    Ok(())
 }

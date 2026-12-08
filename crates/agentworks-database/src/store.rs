@@ -1071,6 +1071,45 @@ fn run_status(data: &SessionData) -> &str {
         })
 }
 
+impl Store {
+    pub fn tool_body_events(
+        &self,
+        id: &str,
+        low: u64,
+        high: u64,
+        needle: &str,
+        limit: usize,
+        mut matches: impl FnMut(&Value) -> bool,
+    ) -> rusqlite::Result<Vec<Value>> {
+        let mut query=self.connection.prepare("SELECT payload FROM events WHERE session_id=?1 AND seq BETWEEN ?2 AND ?3 AND instr(payload, ?4) > 0 ORDER BY seq")?;
+        let rows = query.query_map(params![id, low as i64, high as i64, needle], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let Ok(event) = serde_json::from_str::<Value>(&row?) else {
+                continue;
+            };
+            if matches(&event) {
+                events.push(event);
+                if events.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Store {
+    /// Fixture-only access for corruption, migration and storage-failure tests.
+    /// Production builds do not expose a SQLite connection.
+    pub fn test_connection(&self) -> &Connection {
+        &self.connection
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1575,44 +1614,5 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(path.with_extension("sqlite3.lock")).unwrap();
-    }
-}
-
-impl Store {
-    pub fn tool_body_events(
-        &self,
-        id: &str,
-        low: u64,
-        high: u64,
-        needle: &str,
-        limit: usize,
-        mut matches: impl FnMut(&Value) -> bool,
-    ) -> rusqlite::Result<Vec<Value>> {
-        let mut query=self.connection.prepare("SELECT payload FROM events WHERE session_id=?1 AND seq BETWEEN ?2 AND ?3 AND instr(payload, ?4) > 0 ORDER BY seq")?;
-        let rows = query.query_map(params![id, low as i64, high as i64, needle], |r| {
-            r.get::<_, String>(0)
-        })?;
-        let mut events = Vec::new();
-        for row in rows {
-            let Ok(event) = serde_json::from_str::<Value>(&row?) else {
-                continue;
-            };
-            if matches(&event) {
-                events.push(event);
-                if events.len() >= limit {
-                    break;
-                }
-            }
-        }
-        Ok(events)
-    }
-}
-
-#[cfg(feature = "test-support")]
-impl Store {
-    /// Fixture-only access for corruption, migration and storage-failure tests.
-    /// Production builds do not expose a SQLite connection.
-    pub fn test_connection(&self) -> &Connection {
-        &self.connection
     }
 }

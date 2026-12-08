@@ -132,10 +132,10 @@ pub async fn discover_models(
                     let (created, capabilities) =
                         discovery_config(&connection, &provider, cwd, api_key).await?;
                     let config = parse_model_config(&created, free_only);
-                    if capabilities["sessionCapabilities"]["close"].is_object() {
-                        if let Some(id) = created["sessionId"].as_str() {
-                            let _ = close_session(&connection, id, &capabilities).await;
-                        }
+                    if capabilities["sessionCapabilities"]["close"].is_object()
+                        && let Some(id) = created["sessionId"].as_str()
+                    {
+                        let _ = close_session(&connection, id, &capabilities).await;
                     }
                     Ok(config.unwrap_or(json!({"options":[]})))
                 },

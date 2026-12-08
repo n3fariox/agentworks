@@ -425,10 +425,10 @@ pub async fn get(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
     snapshot(&app, &id)
 }
 fn snapshot(app: &App, id: &str) -> ApiResult {
-    let s = session(&app, &id)?;
+    let s = session(app, id)?;
     let held = hold_reason(app, &s);
     let store = app.store.lock().unwrap();
-    let p = load(&store.inbox(), &id)?;
+    let p = load(&store.inbox(), id)?;
     let pending = store.inbox().pending(id).map_err(error)?;
     let rows = store.inbox().deliveries(id).map_err(error)?;
     Ok(Json(

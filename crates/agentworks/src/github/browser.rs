@@ -354,7 +354,7 @@ async fn pull_snapshot(
             .clamp(60, 3600)
             * 1000;
         let key = account_key(connection);
-        let live = octobot::live_interval(&app, &connection.host, &connection.login).is_some();
+        let live = octobot::live_interval(app, &connection.host, &connection.login).is_some();
         let fresh = |hub: &HubState| {
             let listed = hub.browser.get(&key).into_iter().flat_map(|(_, v)| {
                 v["rows"].as_array().into_iter().flatten().map(|row| {
@@ -367,7 +367,7 @@ async fn pull_snapshot(
                         .map_or(&row["pr"], |(_, pr)| pr)
                 })
             });
-            fresh_for(&app, &connection.host, &connection.login, listed)
+            fresh_for(app, &connection.host, &connection.login, listed)
         };
         let ttl = fresh(&hub);
         let (error, retry_at) = refresh_membership(
@@ -491,7 +491,7 @@ async fn pull_snapshot(
     }
     Ok(
         json!({"hosts":hosts.into_values().collect::<Vec<_>>(),"defaultIntervalMs":DEFAULT_POLL_MS,"credentialHost":"local",
-            "octobot":octobot::alerts(&app),"octobotEnabled":config.octobot.iter().any(|s| s.enabled)}),
+            "octobot":octobot::alerts(app),"octobotEnabled":config.octobot.iter().any(|s| s.enabled)}),
     )
 }
 

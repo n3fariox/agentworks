@@ -62,10 +62,10 @@ pub(super) fn skill_input(input: &mut Vec<Value>, skills: &[Value]) {
                 .find(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '-' | '_' | '.' | ':'))
                 .unwrap_or(rest.len());
             let name = &rest[..end];
-            if let Some(skill) = skills.iter().find(|s| s["name"] == name) {
-                if selected.insert(name.to_owned()) {
-                    extra.push(json!({"type":"skill","name":name,"path":skill["path"]}));
-                }
+            if let Some(skill) = skills.iter().find(|s| s["name"] == name)
+                && selected.insert(name.to_owned())
+            {
+                extra.push(json!({"type":"skill","name":name,"path":skill["path"]}));
             }
         }
     }

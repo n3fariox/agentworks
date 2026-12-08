@@ -87,22 +87,22 @@ pub fn report(app: &App, s: &Session, req: Report) -> mail::Result<Value> {
     let project = mail::project(s);
     let title = s.display_title();
     let mut store = app.store.lock().unwrap();
-    use agentworks_database::mail::CompletionOutcome;
+    use agentworks_database::mail::{CompletionOutcome, CompletionReport};
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
     let request = req.request_id.clone();
     let outcome = store
-        .report_completion(
-            &s.id,
-            &title,
-            project.as_deref(),
-            &request,
-            &payload,
-            serde_json::to_value(req).map_err(error)?,
+        .report_completion(CompletionReport {
+            author: &s.id,
+            title: &title,
+            project: project.as_deref(),
+            request: &request,
+            payload: &payload,
+            report: serde_json::to_value(req).map_err(error)?,
             created,
-        )
+        })
         .map_err(error)?;
     let report = match outcome {
         CompletionOutcome::Saved(report) => report,

@@ -101,8 +101,7 @@ pub async fn read_file(
     let loc = location(&app, &id)?;
     let cwd = loc.path.to_string_lossy().into_owned();
     if loc.host_id != "local" {
-        let (mime, bytes) =
-            hosts::read_file(&app, &loc.host_id, &cwd, &req.path, false).await?;
+        let (mime, bytes) = hosts::read_file(&app, &loc.host_id, &cwd, &req.path, false).await?;
         return Ok(file_response(mime, bytes, req.download));
     }
     checked_cwd(&app, &cwd)?;
@@ -116,8 +115,8 @@ pub async fn read_file(
     Ok(file_response(data.mime, data.bytes, req.download))
 }
 pub fn file_response(mime: &'static str, bytes: Vec<u8>, download: Option<bool>) -> Response {
-    let attachment = download == Some(true)
-        || matches!(mime, "application/pdf" | "application/octet-stream");
+    let attachment =
+        download == Some(true) || matches!(mime, "application/pdf" | "application/octet-stream");
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
         header::CONTENT_TYPE,

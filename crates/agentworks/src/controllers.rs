@@ -157,15 +157,15 @@ pub async fn create(
     {
         let mut store = app.store.lock().unwrap();
         if !store
-            .create_controller(
-                &id,
-                &name,
-                &project,
-                &grants,
-                &crate::sha256::hex(token.as_bytes()),
+            .create_controller(agentworks_database::controllers::NewController {
+                id: &id,
+                name: &name,
+                project: &project,
+                grants: &grants,
+                digest: &crate::sha256::hex(token.as_bytes()),
                 created,
-                MAX_LIVE_PER_PROJECT,
-            )
+                limit: MAX_LIVE_PER_PROJECT,
+            })
             .map_err(db_error)?
         {
             return Err(fail(

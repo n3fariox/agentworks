@@ -95,28 +95,47 @@ pub enum Revocation {
     AlreadyRevoked,
     Revoked,
 }
+/// Parameters for creating a project controller record.
+pub struct NewController<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub project: &'a str,
+    pub grants: &'a str,
+    pub digest: &'a str,
+    pub created: i64,
+    pub limit: i64,
+}
+
 impl Store {
-    pub fn create_controller(
-        &mut self,
-        id: &str,
-        name: &str,
-        project: &str,
-        grants: &str,
-        digest: &str,
-        created: i64,
-        limit: i64,
-    ) -> Result<bool> {
+    pub fn create_controller(&mut self, controller: NewController<'_>) -> Result<bool> {
         let tx = self.connection.transaction()?;
         let live: i64 = tx.query_row(
             "SELECT count(*) FROM agent_controllers WHERE project_id=?1 AND revoked IS NULL",
-            [project],
+            [controller.project],
             |r| r.get(0),
         )?;
-        if live >= limit {
+        if live >= controller.limit {
             return Ok(false);
         }
-        tx.execute("INSERT INTO agent_controllers(id,name,project_id,grants,token_hash,created) VALUES (?1,?2,?3,?4,?5,?6)",params![id,name,project,grants,digest,created])?;
-        tx.execute("INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES ('human','controller_created',?1,?2,?3)",params![format!("controller:{id}"),grants,created])?;
+        tx.execute(
+            "INSERT INTO agent_controllers(id,name,project_id,grants,token_hash,created) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                controller.id,
+                controller.name,
+                controller.project,
+                controller.grants,
+                controller.digest,
+                controller.created
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_audit(actor,action,target,outcome,created) VALUES ('human','controller_created',?1,?2,?3)",
+            params![
+                format!("controller:{}", controller.id),
+                controller.grants,
+                controller.created
+            ],
+        )?;
         tx.commit()?;
         Ok(true)
     }

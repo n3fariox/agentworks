@@ -214,7 +214,9 @@ fn profile_agent(
                 agentworks_runtime::model_providers::configure_opencode(config, connection)?
             }
             _ => {
-                return Err("Model profiles require Goose, OpenCode or the Agentworks harness".into());
+                return Err(
+                    "Model profiles require Goose, OpenCode or the Agentworks harness".into(),
+                );
             }
         }
     } else {
@@ -258,10 +260,11 @@ async fn open_session(
     connection: &ConnectionTo<Agent>,
     s: &Session,
 ) -> Result<(Value, bool), agent_client_protocol::Error> {
-    if {
+    let res = {
         let data = s.data.lock().unwrap();
         data.provider_history_deleted || data.provider_history_delete_pending
-    } {
+    };
+    if res {
         return Err(agent_client_protocol::Error::invalid_params().data(
             "Provider-history deletion was requested; inspect or retry deletion before continuing",
         ));
@@ -312,23 +315,23 @@ async fn open_initialized(
     s.emit("attachment_policy", crate::attachments::session_policy(s));
     let mut system_prompt = role_prompt(s, &init)?;
     let mut open_meta = opening_metadata(&s.provider, &s.data.lock().unwrap(), &init);
-    if s.provider == "antigravity" && agentworks_runtime::antigravity::supports_system_prompt(&init)
+    if s.provider == "antigravity"
+        && agentworks_runtime::antigravity::supports_system_prompt(&init)
+        && let Some(prompt) = system_prompt.take()
     {
-        if let Some(prompt) = system_prompt.take() {
-            let text = prompt
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            open_meta.insert(
-                "antigravity".into(),
-                json!({"systemPrompt":{"append":text}}),
-            );
-        }
+        let text = prompt
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        open_meta.insert(
+            "antigravity".into(),
+            json!({"systemPrompt":{"append":text}}),
+        );
     }
     let saved = s.data.lock().unwrap().provider_session_id.clone();
     let Some(id) = saved else {
@@ -343,7 +346,7 @@ async fn open_initialized(
                 .as_deref()
                 .is_none_or(|p| p == s.provider)
             && lineage.source_message_id.is_some()
-            && lineage.source_session_id.is_some()
+            && let Some(source_session_id) = lineage.source_session_id
             && init["agentCapabilities"]["sessionCapabilities"]["fork"].is_object()
         {
             {
@@ -363,7 +366,7 @@ async fn open_initialized(
                 json!({"air":{"fork":{"version":1,"messageId":lineage.source_message_id}}});
             let response = connection
                 .send_request(
-                    ForkSessionRequest::new(lineage.source_session_id.unwrap(), s.cwd())
+                    ForkSessionRequest::new(source_session_id, s.cwd())
                         .mcp_servers(crate::mcp::configuration(s))
                         .additional_directories(crate::relocation::additional(s, &init))
                         .system_prompt(system_prompt.clone())
@@ -678,7 +681,11 @@ pub async fn run(
             .vars
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
-            .chain(labels.iter().map(|(name, value)| (name.as_str(), value.as_str())))
+            .chain(
+                labels
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            )
             .collect();
         s.startup("Starting the agent on the host");
         let (lines, guard) = live.spawn_session(
@@ -798,11 +805,9 @@ pub async fn run(
         .connect_with(transport,move |connection:ConnectionTo<Agent>|async move {
             let (created,model_discovery)=tokio::time::timeout(Duration::from_secs(75),open_session(&connection,&s))
                 .await.map_err(|_|agent_client_protocol::Error::internal_error().data("Session initialization timed out"))??;
-            if import_pending && s.provider=="opencode" {
-                if let Some(model)=created["configOptions"].as_array().and_then(|options|options.iter().find(|o|o["category"]=="model" || o["id"]=="model")).and_then(|o|o["currentValue"].as_str()) {
-                    if !is_free_model(model) {return Err(agent_client_protocol::Error::internal_error().data("This OpenCode session uses a paid model. Agentworks currently supports free OpenCode models only; no model was changed."));}
-                }
-            }
+            if import_pending && s.provider=="opencode"
+                && let Some(model)=created["configOptions"].as_array().and_then(|options|options.iter().find(|o|o["category"]=="model" || o["id"]=="model")).and_then(|o|o["currentValue"].as_str())
+                    && !is_free_model(model) {return Err(agent_client_protocol::Error::internal_error().data("This OpenCode session uses a paid model. Agentworks currently supports free OpenCode models only; no model was changed."));}
             if import_pending {
                 let (updates,_,overflow)=std::mem::take(&mut *history.lock().unwrap());
                 if overflow {return Err(agent_client_protocol::Error::internal_error().data("Conversation history exceeds the 32 MB import limit; no partial history was imported"));}
@@ -884,8 +889,8 @@ pub async fn run(
                     let connection=&connection;let provider_id=&provider_id;let s=&s;
                     async move {
                     let config=s.data.lock().unwrap().session_config.clone();
-                    let selected=crate::session_config::select(&connection,&provider_id,&config,&config_id,json!(mode),crate::session_config::legacy_mode(&config)).await?;
-                    crate::session_config::publish(&s,&selected);
+                    let selected=crate::session_config::select(connection,provider_id,&config,&config_id,json!(mode),crate::session_config::legacy_mode(&config)).await?;
+                    crate::session_config::publish(s,&selected);
                     Ok(s.data.lock().unwrap().session_config.clone())
                 }}).await?;
             }
@@ -989,14 +994,14 @@ pub async fn run(
                                         (_,Some(_))=>crate::input_queue::Outcome::TimedOut,
                                         (Err(_),None)=>crate::input_queue::Outcome::Error,
                                         (Ok(_),None) if cancelled=>crate::input_queue::Outcome::Cancelled,
-                                        (Ok(r),None) if serde_json::to_value(&r.stop_reason).ok()==Some(json!("end_turn"))=>crate::input_queue::Outcome::Success,
+                                        (Ok(r),None) if serde_json::to_value(r.stop_reason).ok()==Some(json!("end_turn"))=>crate::input_queue::Outcome::Success,
                                         (Ok(_),None)=>crate::input_queue::Outcome::Cancelled,
                                     };
                                     match (result,timed_out) {
                                         // A timed-out turn is a deliberate cancellation: never schedule quota continuation.
                                         (Ok(result),Some(kind))=>{crate::limit_resume::finish(&s,Some(&json!("cancelled")),None);s.emit("turn_end",json!({"stopReason":result.stop_reason,"timedOut":kind}));},
                                         (Err(error),Some(kind))=>{crate::limit_resume::finish(&s,Some(&json!("cancelled")),None);s.emit("error",json!({"message":safe_error(&error.to_string()),"timedOut":kind}));},
-                                        (Ok(result),None)=>{crate::limit_resume::finish(&s, Some(&serde_json::to_value(&result.stop_reason).unwrap_or(Value::Null)), None);s.emit("turn_end",json!({"stopReason":result.stop_reason}));},
+                                        (Ok(result),None)=>{crate::limit_resume::finish(&s, Some(&serde_json::to_value(result.stop_reason).unwrap_or(Value::Null)), None);s.emit("turn_end",json!({"stopReason":result.stop_reason}));},
                                         (Err(error),None)=>{let raw=serde_json::to_value(&error).unwrap_or(Value::Null);crate::limit_resume::enrich_codex(&s,&raw).await;crate::limit_resume::finish(&s,None,Some(&raw));s.emit("error",json!({"message":safe_error(&error.to_string())}));},
                                     }
                                     crate::account_quota::refresh_session(&s);
@@ -1079,7 +1084,11 @@ mod tests {
         use super::{goose_launch_environment as env, set_goose_tool_labels};
         let var = |value: &str| Some(("AGENTWORKS_GOOSE_TOOL_LABELS".to_owned(), value.to_owned()));
         set_goose_tool_labels(false);
-        assert_eq!(env("goose", false), var("0"), "local starts clear inherited opt-ins");
+        assert_eq!(
+            env("goose", false),
+            var("0"),
+            "local starts clear inherited opt-ins"
+        );
         assert_eq!(env("goose", true), None);
         assert_eq!(env("claude", false), None);
         set_goose_tool_labels(true);
@@ -1464,7 +1473,7 @@ pub async fn delete_provider_history(
             DynConnectTo::new(profile_agent(
                 &s.provider,
                 host_profile,
-                session_connection(&s)?,
+                session_connection(s)?,
                 Some(&s.id),
                 Default::default(),
                 &[],
@@ -1475,7 +1484,7 @@ pub async fn delete_provider_history(
         let host = crate::hosts::registry()
             .and_then(|hosts| hosts.live(&s.host_id))
             .ok_or("The remote host is not connected; no history was deleted")?;
-        let connection = session_connection(&s)?;
+        let connection = session_connection(s)?;
         let (lines, guard) = host.spawn_profile(
             &s.provider,
             &s.cwd().to_string_lossy(),

@@ -3,6 +3,10 @@ use crate::{Result, Store, inbox::Transaction};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+/// Persisted automation review action row: `(action_key, payload, status, target)`.
+pub type ReviewActionRow<T> = (String, T, String, Option<String>);
+
 pub struct Reviews<'a>(&'a Connection);
 impl Transaction<'_> {
     pub fn reviews(&self) -> Reviews<'_> {
@@ -96,10 +100,7 @@ impl Store {
             |r| r.get(0),
         )
     }
-    pub fn review_actions<T: DeserializeOwned>(
-        &self,
-        id: &str,
-    ) -> Result<Vec<(String, T, String, Option<String>)>> {
+    pub fn review_actions<T: DeserializeOwned>(&self, id: &str) -> Result<Vec<ReviewActionRow<T>>> {
         self.connection.prepare("SELECT action_key,payload,status,target FROM automation_event_actions WHERE event_id=?1 ORDER BY rowid")?.query_map([id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?)))?
             .map(|r|{let(k,p,s,t)=r?;Ok((k,serde_json::from_str(&p)?,s,t))}).collect()
     }

@@ -1059,9 +1059,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let input_scheduler = tokio::spawn(input_queue::scheduler(app.clone()));
     tokio::spawn(automations::scheduler(app.clone()));
     tokio::spawn(github_tracking::scheduler(app.clone()));
-    agentworks_runtime::model_providers::install_key_store(Box::new(
-        model_providers::VaultKeys(app.clone()),
-    ));
+    agentworks_runtime::model_providers::install_key_store(Box::new(model_providers::VaultKeys(
+        app.clone(),
+    )));
     model_providers::migrate_keys(&app);
     github::octobot::sync(&app);
     tokio::spawn(idle_sleep::scheduler(app.clone()));
@@ -1377,13 +1377,19 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/mcp-servers.js",
             get(|| async {
-                ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../../../web/mcp-servers.js"))
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/mcp-servers.js"),
+                )
             }),
         )
         .route(
             "/info-tips.js",
             get(|| async {
-                ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../../../web/info-tips.js"))
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/info-tips.js"),
+                )
             }),
         )
         .route(
@@ -1590,7 +1596,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/status", get(status))
         .route("/api/activity", get(activity))
         .route("/api/settings", get(get_settings).put(save_settings))
-        .route("/api/mcp/servers", get(mcp_upstreams::get).put(mcp_upstreams::save))
+        .route(
+            "/api/mcp/servers",
+            get(mcp_upstreams::get).put(mcp_upstreams::save),
+        )
         .route("/api/mcp/preview", post(mcp_upstreams::preview))
         .route("/api/roles", get(roles::get_roles).post(roles::create))
         .route(
@@ -1615,14 +1624,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/secrets/status", get(secrets::get_status))
         .route("/api/secrets/unlock", post(secrets::unlock))
         .route("/api/secrets/lock", post(secrets::lock_now))
-        .route("/api/secrets/password", axum::routing::put(secrets::set_password))
+        .route(
+            "/api/secrets/password",
+            axum::routing::put(secrets::set_password),
+        )
         .route("/api/secrets/rotate", post(secrets::rotate_key))
         .route("/api/secrets/passkeys", post(secrets::add_passkey))
         .route(
             "/api/secrets/passkeys/{id}",
             axum::routing::delete(secrets::remove_passkey),
         )
-        .route("/api/secrets/lock-timeout", axum::routing::put(secrets::set_lock_timeout))
+        .route(
+            "/api/secrets/lock-timeout",
+            axum::routing::put(secrets::set_lock_timeout),
+        )
         .route(
             "/api/secrets/{id}",
             axum::routing::put(secrets::update).delete(secrets::delete),
@@ -3548,10 +3563,18 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
     if req.model.as_ref().is_some_and(|m| m.len() > 256) {
         return Err(fail(StatusCode::BAD_REQUEST, "Model ID is too long"));
     }
-    if req.prompt.as_ref().is_some_and(|p| p.chars().count() > 100_000) {
+    if req
+        .prompt
+        .as_ref()
+        .is_some_and(|p| p.chars().count() > 100_000)
+    {
         return Err(fail(StatusCode::BAD_REQUEST, "Initial prompt is too long"));
     }
-    if req.description.as_ref().is_some_and(|d| d.chars().count() > 8192) {
+    if req
+        .description
+        .as_ref()
+        .is_some_and(|d| d.chars().count() > 8192)
+    {
         return Err(fail(StatusCode::BAD_REQUEST, "Description is too long"));
     }
     if req.queued_prompt.is_none()
@@ -3946,8 +3969,8 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
     let limit = active_limit(app);
     {
         let mut sessions = app.sessions.lock().unwrap();
-        if let Some(id) = &req.external_id {
-            if let Some(existing) = sessions.values().find(|s| {
+        if let Some(id) = &req.external_id
+            && let Some(existing) = sessions.values().find(|s| {
                 if cli_provider(&s.provider) != cli_provider(&req.provider)
                     || s.host_id != remote_host.as_deref().unwrap_or("local")
                 {
@@ -3956,15 +3979,15 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
                 let data = s.data.lock().unwrap();
                 data.opencode_host == req.external_host
                     && data.provider_session_id.as_ref() == Some(id)
-            }) {
-                if existing.cwd() != s.cwd() {
-                    return Err(fail(
-                        StatusCode::CONFLICT,
-                        "This harness session is already registered with a different directory",
-                    ));
-                }
-                return Ok(Json(existing.meta()));
+            })
+        {
+            if existing.cwd() != s.cwd() {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "This harness session is already registered with a different directory",
+                ));
             }
+            return Ok(Json(existing.meta()));
         }
         if sessions
             .values()
@@ -4171,10 +4194,11 @@ async fn resume_locked(app: &App, s: &Arc<Session>) -> ApiResult {
             "This session's worktree was removed on archive; unarchive it to recreate the worktree",
         ));
     }
-    if {
+    let res = {
         let data = s.data.lock().unwrap();
         data.provider_history_deleted || data.provider_history_delete_pending
-    } {
+    };
+    if res {
         return Err(fail(
             StatusCode::CONFLICT,
             "Provider-history deletion was requested; inspect or retry deletion before continuing",
@@ -4794,8 +4818,7 @@ async fn file(
     let s = session(&app, &id)?;
     let cwd = s.cwd().to_string_lossy().into_owned();
     if s.host_id != "local" {
-        let (mime, bytes) =
-            hosts::read_file(&app, &s.host_id, &cwd, &req.path, true).await?;
+        let (mime, bytes) = hosts::read_file(&app, &s.host_id, &cwd, &req.path, true).await?;
         return Ok(workspace::file_response(mime, bytes, req.download));
     }
     checked_cwd(&app, &cwd)?;
@@ -4806,7 +4829,11 @@ async fn file(
     })
     .await
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "File read failed"))??;
-    Ok(workspace::file_response(data.mime, data.bytes, req.download))
+    Ok(workspace::file_response(
+        data.mime,
+        data.bytes,
+        req.download,
+    ))
 }
 
 #[derive(Deserialize)]

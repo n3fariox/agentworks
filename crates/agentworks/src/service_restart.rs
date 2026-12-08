@@ -288,7 +288,7 @@ pub async fn request(app: &App, actor: &str, req: Request) -> Result<Value, (Sta
                 "Restart requestId is bound to another payload",
             ));
         }
-        return Ok(serde_json::from_str(&record).map_err(db)?);
+        return serde_json::from_str(&record).map_err(db);
     }
     if req.request_id.is_empty()
         || req.request_id.len() > 100
@@ -668,31 +668,6 @@ async fn tick(app: &App) -> Result<(), (StatusCode, String)> {
     }
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn direct_server_refuses_supervision() {
-        let m = Manager {
-            instance: "fixture".into(),
-            blocked: AtomicBool::new(false),
-            ready: AtomicBool::new(false),
-            fault: Mutex::new(None),
-            control: None,
-            releases: None,
-            supervised: false,
-        };
-        assert!(!m.supported());
-        assert!(m.release(Some("/bin/sh")).is_err());
-    }
-    #[test]
-    fn old_grants_deny_restart() {
-        let a: communication::Access =
-            serde_json::from_str(r#"{"communicate":true,"startSessions":true}"#).unwrap();
-        assert!(!a.restart_service);
-        assert!(!communication::Access::default().restart_service);
-    }
-}
 
 // Private MCP bridge already owns communication; only the actor's own request can be cancelled.
 pub async fn cancel_own(app: &App, actor: &str, id: &str) -> Result<Value, (StatusCode, String)> {
@@ -750,5 +725,30 @@ async fn validate_protocol(path: &std::path::Path) -> Result<(), String> {
     match result {
         Ok(r) => r.map_err(String::from),
         Err(_) => Err("Release metadata deadline exceeded".into()),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn direct_server_refuses_supervision() {
+        let m = Manager {
+            instance: "fixture".into(),
+            blocked: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            fault: Mutex::new(None),
+            control: None,
+            releases: None,
+            supervised: false,
+        };
+        assert!(!m.supported());
+        assert!(m.release(Some("/bin/sh")).is_err());
+    }
+    #[test]
+    fn old_grants_deny_restart() {
+        let a: communication::Access =
+            serde_json::from_str(r#"{"communicate":true,"startSessions":true}"#).unwrap();
+        assert!(!a.restart_service);
+        assert!(!communication::Access::default().restart_service);
     }
 }

@@ -626,10 +626,10 @@ impl Live {
                             return;
                         }
                         let metrics = self.metrics.lock().unwrap();
-                        if let Some((id, tx)) = metrics.as_ref() {
-                            if value["subscription"].as_u64() == Some(*id) {
-                                tx.send_replace(value["sample"].clone());
-                            }
+                        if let Some((id, tx)) = metrics.as_ref()
+                            && value["subscription"].as_u64() == Some(*id)
+                        {
+                            tx.send_replace(value["sample"].clone());
                         }
                     }
                     Some("terminalFrame") => {
@@ -1001,8 +1001,7 @@ impl Live {
         if model_provider.is_some() && provider == "opencode" {
             if self.worker["opencodeModelProviders"] != true {
                 return Err(
-                    "Update this host's worker to use model provider profiles with OpenCode"
-                        .into(),
+                    "Update this host's worker to use model provider profiles with OpenCode".into(),
                 );
             }
         } else if model_provider.is_some() && self.worker["sharedModelProviders"] != true {

@@ -123,15 +123,15 @@ pub async fn open(
         ));
     }
     if !request.restart || archived {
-        if !terminals.contains_key(&id) {
-            if let Some(frame) = session.store.lock().unwrap().terminal(&id).map_err(|_| {
+        if !terminals.contains_key(&id)
+            && let Some(frame) = session.store.lock().unwrap().terminal(&id).map_err(|_| {
                 fail(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Could not load saved terminal history",
                 )
-            })? {
-                terminals.insert(id.clone(), saved_handle(frame));
-            }
+            })?
+        {
+            terminals.insert(id.clone(), saved_handle(frame));
         }
         if terminals.contains_key(&id) {
             return Ok(Json(
@@ -347,11 +347,9 @@ async fn socket(ws: WebSocket, handle: Arc<Handle>, session: Option<Arc<Session>
                             // The final frame may arrive before the previous
                             // redraw is acknowledged. Always accept flow-control
                             // messages, but never forward input to an exited PTY.
-                            _ => if !frames.borrow().exited && !handle.stopped.load(Ordering::Acquire) && !session.as_ref().is_some_and(|session| session.data.lock().unwrap().lifecycle.archived) {
-                                if let Ok(input) = serde_json::from_value::<Input>(value) {
-                                    if handle.input.try_send(input).is_err() {return;}
-                                }
-                            }
+                            _ => if !frames.borrow().exited && !handle.stopped.load(Ordering::Acquire) && !session.as_ref().is_some_and(|session| session.data.lock().unwrap().lifecycle.archived)
+                                && let Ok(input) = serde_json::from_value::<Input>(value)
+                                    && handle.input.try_send(input).is_err() {return;}
                         }
                     }
                     None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,

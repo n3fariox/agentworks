@@ -13,87 +13,6 @@ pub(crate) struct Subagents {
     client: Arc<OnceLock<ConnectionTo<Client>>>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use goose::config::GooseMode;
-    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
-
-    #[test]
-    fn child_tools_and_messages_preserve_standard_acp_content_and_ids() {
-        let request = Message::assistant()
-            .with_id("child-message")
-            .with_tool_request(
-                "shell-1",
-                Ok(CallToolRequestParams::new("developer__shell")),
-            );
-        let updates = message_updates(&request);
-        assert_eq!(updates[0]["sessionUpdate"], "tool_call");
-        assert_eq!(updates[0]["toolCallId"], "shell-1");
-        assert_eq!(updates[0]["_meta"]["goose"]["messageId"], "child-message");
-        let response = Message::user().with_tool_response(
-            "shell-1",
-            Ok(CallToolResult::success(vec![ContentBlock::text(
-                "CHILD_TOOL_OUTPUT",
-            )])),
-        );
-        let updates = message_updates(&response);
-        assert_eq!(updates[0]["sessionUpdate"], "tool_call_update");
-        assert_eq!(updates[0]["status"], "completed");
-        assert!(updates[0].to_string().contains("CHILD_TOOL_OUTPUT"));
-        let text = message_updates(&Message::assistant().with_text("child reply"));
-        assert_eq!(text[0]["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(text[0]["content"]["text"], "child reply");
-    }
-
-    #[tokio::test]
-    async fn native_resume_retains_ownership_and_terminal_states() {
-        let path = std::env::temp_dir().join(format!(
-            "goose-child-state-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let sessions = SessionManager::new(path.clone());
-        let child = sessions
-            .create_session(
-                path.clone(),
-                "Researcher".into(),
-                SessionType::SubAgent,
-                GooseMode::Auto,
-            )
-            .await
-            .unwrap();
-        sessions
-            .update(&child.id)
-            .parent_session_id(Some("root".into()))
-            .apply()
-            .await
-            .unwrap();
-        for reason in ["end_turn", "error", "cancelled", "running"] {
-            sessions
-                .set_extension_value(&child.id, STATE_KEY, "1", json!(reason))
-                .await
-                .unwrap();
-            let loaded = sessions.get_session(&child.id, true).await.unwrap();
-            let expected = if reason == "running" {
-                "cancelled"
-            } else {
-                reason
-            };
-            assert_eq!(replay_state(&loaded), terminal(expected));
-            let announcement = lifecycle(&loaded, replay_state(&loaded));
-            assert_eq!(announcement["sessionId"], child.id);
-            assert_eq!(announcement["title"], "Researcher");
-            assert_eq!(loaded.parent_session_id.as_deref(), Some("root"));
-        }
-        drop(sessions);
-        std::fs::remove_dir_all(path).unwrap();
-    }
-}
-
 fn lifecycle(child: &Session, state: Value) -> Value {
     json!({"sessionUpdate":"subagent_update", "sessionId":child.id,
         "title":child.name, "description":child.recipe.as_ref().and_then(|r| r.prompt.as_deref()),
@@ -209,5 +128,86 @@ impl Subagents {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goose::config::GooseMode;
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+
+    #[test]
+    fn child_tools_and_messages_preserve_standard_acp_content_and_ids() {
+        let request = Message::assistant()
+            .with_id("child-message")
+            .with_tool_request(
+                "shell-1",
+                Ok(CallToolRequestParams::new("developer__shell")),
+            );
+        let updates = message_updates(&request);
+        assert_eq!(updates[0]["sessionUpdate"], "tool_call");
+        assert_eq!(updates[0]["toolCallId"], "shell-1");
+        assert_eq!(updates[0]["_meta"]["goose"]["messageId"], "child-message");
+        let response = Message::user().with_tool_response(
+            "shell-1",
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                "CHILD_TOOL_OUTPUT",
+            )])),
+        );
+        let updates = message_updates(&response);
+        assert_eq!(updates[0]["sessionUpdate"], "tool_call_update");
+        assert_eq!(updates[0]["status"], "completed");
+        assert!(updates[0].to_string().contains("CHILD_TOOL_OUTPUT"));
+        let text = message_updates(&Message::assistant().with_text("child reply"));
+        assert_eq!(text[0]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(text[0]["content"]["text"], "child reply");
+    }
+
+    #[tokio::test]
+    async fn native_resume_retains_ownership_and_terminal_states() {
+        let path = std::env::temp_dir().join(format!(
+            "goose-child-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sessions = SessionManager::new(path.clone());
+        let child = sessions
+            .create_session(
+                path.clone(),
+                "Researcher".into(),
+                SessionType::SubAgent,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        sessions
+            .update(&child.id)
+            .parent_session_id(Some("root".into()))
+            .apply()
+            .await
+            .unwrap();
+        for reason in ["end_turn", "error", "cancelled", "running"] {
+            sessions
+                .set_extension_value(&child.id, STATE_KEY, "1", json!(reason))
+                .await
+                .unwrap();
+            let loaded = sessions.get_session(&child.id, true).await.unwrap();
+            let expected = if reason == "running" {
+                "cancelled"
+            } else {
+                reason
+            };
+            assert_eq!(replay_state(&loaded), terminal(expected));
+            let announcement = lifecycle(&loaded, replay_state(&loaded));
+            assert_eq!(announcement["sessionId"], child.id);
+            assert_eq!(announcement["title"], "Researcher");
+            assert_eq!(loaded.parent_session_id.as_deref(), Some("root"));
+        }
+        drop(sessions);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

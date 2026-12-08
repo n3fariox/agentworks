@@ -805,30 +805,30 @@ impl Bridge {
                             s.active.take()
                         });
                         if let Some(active) = active {
-                            if !active.compaction {
-                                if let Some(sample) = active.throughput.sample(&p["turn"]["id"]) {
-                                    let mut event = self.sessions.lock().unwrap()[id].usage.clone();
-                                    if event.is_object() {
-                                        if !event["_meta"].is_object() {
-                                            event["_meta"] = json!({});
-                                        }
-                                        event["_meta"]["_agentworks/throughput"] = sample;
-                                        update(&cx, id, event)?;
+                            if !active.compaction
+                                && let Some(sample) = active.throughput.sample(&p["turn"]["id"])
+                            {
+                                let mut event = self.sessions.lock().unwrap()[id].usage.clone();
+                                if event.is_object() {
+                                    if !event["_meta"].is_object() {
+                                        event["_meta"] = json!({});
                                     }
+                                    event["_meta"]["_agentworks/throughput"] = sample;
+                                    update(&cx, id, event)?;
                                 }
                             }
                             let _ = active.done.send(Ok(p["turn"].clone()));
                         }
                     } else if self.sessions.lock().unwrap().contains_key(id) {
-                        if method == "thread/settings/updated" {
-                            if let Some(s) = self.sessions.lock().unwrap().get_mut(id) {
-                                s.settings.as_object_mut().unwrap().extend(
-                                    session_settings(&p["threadSettings"])
-                                        .as_object()
-                                        .unwrap()
-                                        .clone(),
-                                );
-                            }
+                        if method == "thread/settings/updated"
+                            && let Some(s) = self.sessions.lock().unwrap().get_mut(id)
+                        {
+                            s.settings.as_object_mut().unwrap().extend(
+                                session_settings(&p["threadSettings"])
+                                    .as_object()
+                                    .unwrap()
+                                    .clone(),
+                            );
                         }
                         if let Some(mut event) =
                             event_update(method, p, self.compaction.load(Ordering::Relaxed))
@@ -871,15 +871,15 @@ impl Bridge {
                         }
                     }
                 }
-            } else if let Some(id) = v["id"].as_u64() {
-                if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
-                    let result = if let Some(e) = v.get("error") {
-                        Err(Error::internal_error().data(e.clone()))
-                    } else {
-                        Ok(v["result"].clone())
-                    };
-                    let _ = tx.send(result);
-                }
+            } else if let Some(id) = v["id"].as_u64()
+                && let Some(tx) = self.pending.lock().unwrap().remove(&id)
+            {
+                let result = if let Some(e) = v.get("error") {
+                    Err(Error::internal_error().data(e.clone()))
+                } else {
+                    Ok(v["result"].clone())
+                };
+                let _ = tx.send(result);
             }
         }
         Err(failure("Codex app-server exited"))

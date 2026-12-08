@@ -616,7 +616,10 @@ pub fn opencode_safe(text: &str) -> bool {
 
 /// Runs OpenCode against a managed OpenAI-compatible profile only. Its built-in
 /// providers (including the free models) are disabled for this process.
-pub fn configure_opencode(config: AcpAgentConfig, connection: Connection) -> Result<AcpAgentConfig> {
+pub fn configure_opencode(
+    config: AcpAgentConfig,
+    connection: Connection,
+) -> Result<AcpAgentConfig> {
     let p = &connection.profile;
     if p.kind != "openai-compatible" {
         return Err("OpenCode can use OpenAI-compatible model providers only".into());
@@ -625,7 +628,9 @@ pub fn configure_opencode(config: AcpAgentConfig, connection: Connection) -> Res
         return Err("OpenCode sessions cannot change their model provider".into());
     }
     if !opencode_safe(&p.base_url) || !opencode_safe(&p.default_model) {
-        return Err("This provider's URL or default model contains characters OpenCode cannot use".into());
+        return Err(
+            "This provider's URL or default model contains characters OpenCode cannot use".into(),
+        );
     }
     let mut models: BTreeSet<&str> = connection
         .models
@@ -636,9 +641,15 @@ pub fn configure_opencode(config: AcpAgentConfig, connection: Connection) -> Res
     if !p.default_model.is_empty() {
         models.insert(&p.default_model);
     }
-    let name: String = p.name.chars().filter(|c| !matches!(c, '{' | '}') && !c.is_control()).collect();
-    let listed: serde_json::Map<String, Value> =
-        models.iter().map(|m| ((*m).to_owned(), json!({"name": m}))).collect();
+    let name: String = p
+        .name
+        .chars()
+        .filter(|c| !matches!(c, '{' | '}') && !c.is_control())
+        .collect();
+    let listed: serde_json::Map<String, Value> = models
+        .iter()
+        .map(|m| ((*m).to_owned(), json!({"name": m})))
+        .collect();
     let mut generated = json!({
         "$schema": "https://opencode.ai/config.json",
         "enabled_providers": [OPENCODE_PROVIDER],
@@ -656,6 +667,35 @@ pub fn configure_opencode(config: AcpAgentConfig, connection: Connection) -> Res
     Ok(config
         .env("OPENCODE_CONFIG_CONTENT", generated.to_string())
         .env(OPENCODE_KEY_ENV, connection.api_key.unwrap_or_default()))
+}
+
+/// Auth tokens belong to the execution host, never the shared credential payload.
+pub fn auth_root(id: &str) -> Result<PathBuf> {
+    uuid::Uuid::parse_str(id).map_err(|_| "Invalid model provider ID")?;
+    Ok(directory().join("goose").join(id))
+}
+
+pub fn login_terminal(kind: &str, id: &str) -> Result<crate::terminal::Handle> {
+    if kind != "claude-code" {
+        return Err("This provider does not use subscription sign-in".into());
+    }
+    let root = auth_root(id)?;
+    let executable = std::env::current_exe().map_err(|_| "Could not locate Agentworks")?;
+    // webbrowser splits BROWSER on whitespace. procfs keeps Linux executable
+    // paths usable even when the installation directory contains spaces.
+    #[cfg(target_os = "linux")]
+    let browser_executable = format!("/proc/{}/exe", std::process::id());
+    #[cfg(not(target_os = "linux"))]
+    let browser_executable = executable.to_string_lossy().into_owned();
+    let mut command = std::process::Command::new(&executable);
+    command
+        .args(["goose-login", kind])
+        .env("GOOSE_PATH_ROOT", root)
+        .env(
+            "BROWSER",
+            format!("{browser_executable} goose-browser-url %s"),
+        );
+    crate::terminal::spawn_command(std::env::temp_dir(), command)
 }
 
 #[cfg(test)]
@@ -714,7 +754,6 @@ mod tests {
         );
     }
 
-
     fn opencode_connection(models: &[&str]) -> Connection {
         serde_json::from_value(json!({"profile": {"id":uuid::Uuid::new_v4().to_string(),"name":"Fixture {env:HOME}","baseUrl":"http://127.0.0.1:9/v1","defaultModel":"default-model"},
             "api_key":"fixture-key","models":models})).unwrap()
@@ -729,14 +768,26 @@ mod tests {
         let env = config.environment();
         assert_eq!(env[OPENCODE_KEY_ENV], "fixture-key");
         let text = &env["OPENCODE_CONFIG_CONTENT"];
-        assert!(!text.contains("fixture-key") && !text.contains("{file:") && !text.contains("{env:HOME"));
+        assert!(
+            !text.contains("fixture-key")
+                && !text.contains("{file:")
+                && !text.contains("{env:HOME")
+        );
         let generated: Value = serde_json::from_str(text).unwrap();
         assert_eq!(generated["enabled_providers"], json!([OPENCODE_PROVIDER]));
         assert_eq!(generated["model"], "agentworks/default-model");
         let provider = &generated["provider"][OPENCODE_PROVIDER];
-        assert_eq!(provider["options"]["apiKey"], format!("{{env:{OPENCODE_KEY_ENV}}}"));
+        assert_eq!(
+            provider["options"]["apiKey"],
+            format!("{{env:{OPENCODE_KEY_ENV}}}")
+        );
         assert_eq!(provider["options"]["baseURL"], "http://127.0.0.1:9/v1");
-        let mut listed: Vec<_> = provider["models"].as_object().unwrap().keys().cloned().collect();
+        let mut listed: Vec<_> = provider["models"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
         listed.sort();
         assert_eq!(listed, ["chosen", "default-model"]);
         assert_eq!(opencode_endpoint_model("agentworks/chosen"), Some("chosen"));
@@ -840,33 +891,4 @@ mod tests {
             "1"
         );
     }
-}
-
-/// Auth tokens belong to the execution host, never the shared credential payload.
-pub fn auth_root(id: &str) -> Result<PathBuf> {
-    uuid::Uuid::parse_str(id).map_err(|_| "Invalid model provider ID")?;
-    Ok(directory().join("goose").join(id))
-}
-
-pub fn login_terminal(kind: &str, id: &str) -> Result<crate::terminal::Handle> {
-    if kind != "claude-code" {
-        return Err("This provider does not use subscription sign-in".into());
-    }
-    let root = auth_root(id)?;
-    let executable = std::env::current_exe().map_err(|_| "Could not locate Agentworks")?;
-    // webbrowser splits BROWSER on whitespace. procfs keeps Linux executable
-    // paths usable even when the installation directory contains spaces.
-    #[cfg(target_os = "linux")]
-    let browser_executable = format!("/proc/{}/exe", std::process::id());
-    #[cfg(not(target_os = "linux"))]
-    let browser_executable = executable.to_string_lossy().into_owned();
-    let mut command = std::process::Command::new(&executable);
-    command
-        .args(["goose-login", kind])
-        .env("GOOSE_PATH_ROOT", root)
-        .env(
-            "BROWSER",
-            format!("{browser_executable} goose-browser-url %s"),
-        );
-    crate::terminal::spawn_command(std::env::temp_dir(), command)
 }

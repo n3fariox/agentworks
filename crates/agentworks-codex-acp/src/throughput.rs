@@ -29,16 +29,16 @@ impl Meter {
     }
 
     pub(super) fn observe(&mut self, method: &str, p: &Value) {
-        if method == "thread/tokenUsage/updated" {
-            if let Some(total) = p["tokenUsage"]["total"]["outputTokens"].as_u64() {
-                // A loaded thread has no baseline until its first fresh response.
-                if self.before.is_none() {
-                    self.before = p["tokenUsage"]["last"]["outputTokens"]
-                        .as_u64()
-                        .and_then(|last| total.checked_sub(last));
-                }
-                self.after = Some(total);
+        if method == "thread/tokenUsage/updated"
+            && let Some(total) = p["tokenUsage"]["total"]["outputTokens"].as_u64()
+        {
+            // A loaded thread has no baseline until its first fresh response.
+            if self.before.is_none() {
+                self.before = p["tokenUsage"]["last"]["outputTokens"]
+                    .as_u64()
+                    .and_then(|last| total.checked_sub(last));
             }
+            self.after = Some(total);
         }
         let item = &p["item"];
         // Compaction can reset counters or add hidden output. Skip this turn
@@ -68,10 +68,12 @@ impl Meter {
             if self.tools.insert(id.into()) && self.paused.is_none() {
                 self.paused = Some(Instant::now());
             }
-        } else if method == "item/completed" && self.tools.remove(id) && self.tools.is_empty() {
-            if let Some(start) = self.paused.take() {
-                self.tool_time += start.elapsed();
-            }
+        } else if method == "item/completed"
+            && self.tools.remove(id)
+            && self.tools.is_empty()
+            && let Some(start) = self.paused.take()
+        {
+            self.tool_time += start.elapsed();
         }
     }
 

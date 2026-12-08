@@ -208,7 +208,7 @@ pub(super) fn apply(
     input: &mut Input,
     source: &str,
 ) -> Result<(), (StatusCode, String)> {
-    let descriptor = descriptor(app, &name, source)?;
+    let descriptor = descriptor(app, name, source)?;
     let settings: Settings =
         serde_json::from_value(descriptor["settings"].clone()).map_err(storage)?;
     input.name = settings

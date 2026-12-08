@@ -156,15 +156,14 @@ fn remember_prs(hub: &mut HubState, repo: &Repository, login: &str, snapshot: &V
         .filter(|p| p["kind"] == "pullRequest")
     {
         let key = pr_key(repo, login, &pr["number"]);
-        if let Some((_, old)) = hub.prs.get_mut(&key) {
-            if old["fetchedAt"].as_u64().unwrap_or_default()
+        if let Some((_, old)) = hub.prs.get_mut(&key)
+            && old["fetchedAt"].as_u64().unwrap_or_default()
                 >= pr["fetchedAt"].as_u64().unwrap_or_default()
-            {
-                if old["fetchedAt"] == pr["fetchedAt"] {
-                    *old = pr.clone();
-                }
-                continue;
+        {
+            if old["fetchedAt"] == pr["fetchedAt"] {
+                *old = pr.clone();
             }
+            continue;
         }
         hub.prs.insert(key, (Instant::now(), pr.clone()));
     }
@@ -204,12 +203,12 @@ pub(crate) async fn pooled_prs(
 fn overlay_prs(hub: &HubState, repo: &Repository, login: &str, snapshot: &mut Value, ttl: u64) {
     if let Some(resources) = snapshot["resources"].as_array_mut() {
         for pr in resources.iter_mut().filter(|p| p["kind"] == "pullRequest") {
-            if let Some((at, latest)) = hub.prs.get(&pr_key(repo, login, &pr["number"])) {
-                if at.elapsed().as_millis() < ttl as u128 {
-                    let explicit = pr["explicit"].clone();
-                    *pr = latest.clone();
-                    pr["explicit"] = explicit;
-                }
+            if let Some((at, latest)) = hub.prs.get(&pr_key(repo, login, &pr["number"]))
+                && at.elapsed().as_millis() < ttl as u128
+            {
+                let explicit = pr["explicit"].clone();
+                *pr = latest.clone();
+                pr["explicit"] = explicit;
             }
         }
     }
@@ -358,10 +357,10 @@ fn accounts(value: &Value) -> Vec<Account> {
     result
 }
 async fn discover(hub: &mut HubState, refresh: bool) -> Result<Vec<Account>, String> {
-    if let Some((at, result)) = &hub.discovery {
-        if at.elapsed() < Duration::from_secs(if refresh { 5 } else { 60 }) {
-            return result.clone();
-        }
+    if let Some((at, result)) = &hub.discovery
+        && at.elapsed() < Duration::from_secs(if refresh { 5 } else { 60 })
+    {
+        return result.clone();
     }
     let result = match gh(&["auth", "status", "--json", "hosts"]).await {
         Ok(text) => serde_json::from_str::<Value>(&text)
@@ -794,30 +793,30 @@ pub async fn context(
         connection.host,
         connection.login.to_ascii_lowercase()
     );
-    if let Some((until, message)) = hub.failures.get(&connection_key) {
-        if *until > now() {
-            view["status"] = json!("unavailable");
-            view["message"] = json!(message);
-            view["retryAt"] = json!(until);
-            return Ok(Json(view));
-        }
+    if let Some((until, message)) = hub.failures.get(&connection_key)
+        && *until > now()
+    {
+        view["status"] = json!("unavailable");
+        view["message"] = json!(message);
+        view["retryAt"] = json!(until);
+        return Ok(Json(view));
     }
-    if !hub.failures.contains_key(&connection_key) {
-        if let Some((at, cached)) = hub.snapshots.get(&key) {
-            let mut snapshot = cached.clone();
-            let pool_ttl = fresh_for(&app, &repo.host, &connection.login, []);
-            overlay_prs(&hub, &repo, &connection.login, &mut snapshot, pool_ttl);
-            let fresh = fresh_for(&app, &repo.host, &connection.login, snapshot_prs(&snapshot));
-            let max_age = if query.refresh { 10_000 } else { fresh };
-            if at.elapsed() < Duration::from_millis(max_age)
-                && snapshot_deadline(&snapshot, fresh) > now()
-            {
-                checkout_snapshot(&mut snapshot, context["commit"].as_str());
-                view["pollIntervalMs"] = json!(fresh);
-                view["snapshot"] = snapshot;
-                view["status"] = json!("ready");
-                return Ok(Json(view));
-            }
+    if !hub.failures.contains_key(&connection_key)
+        && let Some((at, cached)) = hub.snapshots.get(&key)
+    {
+        let mut snapshot = cached.clone();
+        let pool_ttl = fresh_for(&app, &repo.host, &connection.login, []);
+        overlay_prs(&hub, &repo, &connection.login, &mut snapshot, pool_ttl);
+        let fresh = fresh_for(&app, &repo.host, &connection.login, snapshot_prs(&snapshot));
+        let max_age = if query.refresh { 10_000 } else { fresh };
+        if at.elapsed() < Duration::from_millis(max_age)
+            && snapshot_deadline(&snapshot, fresh) > now()
+        {
+            checkout_snapshot(&mut snapshot, context["commit"].as_str());
+            view["pollIntervalMs"] = json!(fresh);
+            view["snapshot"] = snapshot;
+            view["status"] = json!("ready");
+            return Ok(Json(view));
         }
     }
     let fetched = tokio::time::timeout(Duration::from_secs(50), async {
@@ -978,18 +977,16 @@ async fn fetch_snapshot_cached(
             existing["explicit"] = json!(true);
             continue;
         }
-        if link.kind == "pullRequest" {
-            if let Some((hub, login, ttl)) = cache {
-                if let Some((at, pr)) = hub.prs.get(&pr_key(repo, login, &json!(link.number))) {
-                    if at.elapsed().as_millis() < ttl as u128 {
-                        let mut pr = pr.clone();
-                        pr["explicit"] = json!(true);
-                        pr["headMatches"] = json!(sha.is_some_and(|sha| pr["headSha"] == sha));
-                        resources.push(pr);
-                        continue;
-                    }
-                }
-            }
+        if link.kind == "pullRequest"
+            && let Some((hub, login, ttl)) = cache
+            && let Some((at, pr)) = hub.prs.get(&pr_key(repo, login, &json!(link.number)))
+            && at.elapsed().as_millis() < ttl as u128
+        {
+            let mut pr = pr.clone();
+            pr["explicit"] = json!(true);
+            pr["headMatches"] = json!(sha.is_some_and(|sha| pr["headSha"] == sha));
+            resources.push(pr);
+            continue;
         }
         let query = format!(
             r#"query($owner:String!,$name:String!,$number:Int!) {{ repository(owner:$owner,name:$name) {{ id nameWithOwner url issueOrPullRequest(number:$number) {{ ... on Issue {{ id number title url state }} ... on PullRequest {{ {PR_FIELDS} }} }} }} }}"#
@@ -1071,6 +1068,58 @@ fn normalize(resource: &Value, kind: &str, explicit: bool, sha: Option<&str>) ->
         "headMatches":sha.is_some_and(|sha| resource["headRefOid"] == sha),"reviewDecision":resource["reviewDecision"],"reviewSummary":review_summary(resource),
         "headBranch":resource["headRefName"],"headRepository":resource["headRepository"]["nameWithOwner"],"author":resource["author"]["login"],"updatedAt":resource["updatedAt"],"createdAt":resource["createdAt"],
         "checks":if rollup.is_null() { json!({"state":"UNKNOWN","items":[],"complete":false}) } else { json!({"state":rollup["state"],"items":rollup["contexts"]["nodes"],"complete":rollup["contexts"]["pageInfo"]["hasNextPage"] == false}) }})
+}
+
+#[cfg(test)]
+impl Hub {
+    pub(crate) async fn with_cache_locked<T>(
+        &self,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let _guard = self.state.lock().await;
+        work.await
+    }
+    pub(crate) async fn seed_browser(&self, host: &str, account: &str, rows: Value) {
+        self.state.lock().await.browser.insert(
+            format!("{host}:{}", account.to_ascii_lowercase()),
+            (
+                Instant::now(),
+                json!({"rows":rows,"complete":true,"fetchedAt":now()}),
+            ),
+        );
+    }
+    /// Holds every read for this account back, as a rate limit would.
+    pub(crate) async fn seed_failure(&self, account: &str, message: &str) {
+        self.state
+            .lock()
+            .await
+            .failures
+            .insert(account.into(), (u64::MAX, message.into()));
+    }
+    pub(crate) async fn clear_pool(&self) {
+        self.state.lock().await.prs.clear();
+    }
+    pub(crate) async fn seed_pool_pr(&self, login: &str, pr: Value) {
+        let repo = Repository {
+            host: "github.com".into(),
+            owner: "team".into(),
+            name: "repo".into(),
+        };
+        remember_prs(
+            &mut *self.state.lock().await,
+            &repo,
+            login,
+            &json!({"resources":[pr]}),
+        );
+    }
+    pub(crate) async fn seed_pr_snapshot(&self, branch: &str, snapshot: Value) {
+        let key = json!(["github.com/team/repo", "fixture", branch, []]).to_string();
+        self.state
+            .lock()
+            .await
+            .snapshots
+            .insert(key, (Instant::now(), snapshot));
+    }
 }
 
 #[cfg(test)]
@@ -1347,57 +1396,5 @@ mod tests {
         assert!(failure.retry_at >= now() + 119_000);
         assert!(!failure.message.contains("do not expose"));
         server.abort();
-    }
-}
-
-#[cfg(test)]
-impl Hub {
-    pub(crate) async fn with_cache_locked<T>(
-        &self,
-        work: impl std::future::Future<Output = T>,
-    ) -> T {
-        let _guard = self.state.lock().await;
-        work.await
-    }
-    pub(crate) async fn seed_browser(&self, host: &str, account: &str, rows: Value) {
-        self.state.lock().await.browser.insert(
-            format!("{host}:{}", account.to_ascii_lowercase()),
-            (
-                Instant::now(),
-                json!({"rows":rows,"complete":true,"fetchedAt":now()}),
-            ),
-        );
-    }
-    /// Holds every read for this account back, as a rate limit would.
-    pub(crate) async fn seed_failure(&self, account: &str, message: &str) {
-        self.state
-            .lock()
-            .await
-            .failures
-            .insert(account.into(), (u64::MAX, message.into()));
-    }
-    pub(crate) async fn clear_pool(&self) {
-        self.state.lock().await.prs.clear();
-    }
-    pub(crate) async fn seed_pool_pr(&self, login: &str, pr: Value) {
-        let repo = Repository {
-            host: "github.com".into(),
-            owner: "team".into(),
-            name: "repo".into(),
-        };
-        remember_prs(
-            &mut *self.state.lock().await,
-            &repo,
-            login,
-            &json!({"resources":[pr]}),
-        );
-    }
-    pub(crate) async fn seed_pr_snapshot(&self, branch: &str, snapshot: Value) {
-        let key = json!(["github.com/team/repo", "fixture", branch, []]).to_string();
-        self.state
-            .lock()
-            .await
-            .snapshots
-            .insert(key, (Instant::now(), snapshot));
     }
 }

@@ -85,15 +85,15 @@ pub async fn forward(
     if operation == "tools/list" && value.get("error").is_none() && !value["tools"].is_array() {
         return unavailable();
     }
-    if operation == "tools/list" {
-        if let Some(tools) = value["tools"].as_array_mut() {
-            // run_with_secrets executes in the facade on this host, so its call never crosses.
-            tools.retain(|tool| {
-                tool["name"].as_str().is_some_and(|name| {
-                    allowed(name) || name == "run_with_secrets" || name.starts_with("upstream__")
-                })
-            });
-        }
+    if operation == "tools/list"
+        && let Some(tools) = value["tools"].as_array_mut()
+    {
+        // run_with_secrets executes in the facade on this host, so its call never crosses.
+        tools.retain(|tool| {
+            tool["name"].as_str().is_some_and(|name| {
+                allowed(name) || name == "run_with_secrets" || name.starts_with("upstream__")
+            })
+        });
     }
     value
 }
@@ -159,15 +159,15 @@ impl WorkerBridge {
         })
     }
     pub fn reply(&self, value: &Value) {
-        if let Some(id) = value["request"].as_u64() {
-            if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
-                let result = value
-                    .get("result")
-                    .filter(|v| v.is_object())
-                    .cloned()
-                    .unwrap_or_else(unavailable);
-                let _ = tx.send(result);
-            }
+        if let Some(id) = value["request"].as_u64()
+            && let Some(tx) = self.pending.lock().unwrap().remove(&id)
+        {
+            let result = value
+                .get("result")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(unavailable);
+            let _ = tx.send(result);
         }
     }
 }

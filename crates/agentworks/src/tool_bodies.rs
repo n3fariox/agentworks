@@ -48,7 +48,7 @@ pub async fn tool_body(
                 } else {
                     0
                 };
-                let high = found.last().unwrap_or(first)["seq"]
+                let high = found.next_back().unwrap_or(first)["seq"]
                     .as_u64()
                     .unwrap_or(data.seq);
                 (low, high)

@@ -360,10 +360,10 @@ pub fn safe_error(message: &str) -> String {
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
     ] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.is_empty() {
-                safe = safe.replace(&value, "[redacted]");
-            }
+        if let Ok(value) = std::env::var(key)
+            && !value.is_empty()
+        {
+            safe = safe.replace(&value, "[redacted]");
         }
     }
     safe.chars().take(2500).collect()

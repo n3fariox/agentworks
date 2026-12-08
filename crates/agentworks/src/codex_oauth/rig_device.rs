@@ -20,10 +20,10 @@ fn issuer_url(url: &str) -> String {
         .map(|path| format!("{}{path}", credentials::issuer()))
         .unwrap_or_else(|| url.to_owned())
 }
-fn rewrite<T>(mut request: Request<T>) -> http_client::Result<Request<T>> {
+fn rewrite<T>(mut request: Request<T>) -> Result<Request<T>, Box<http_client::Error>> {
     *request.uri_mut() = issuer_url(&request.uri().to_string())
         .parse()
-        .map_err(|error| http_client::Error::Instance(Box::new(error)))?;
+        .map_err(|error| Box::new(http_client::Error::Instance(Box::new(error))))?;
     Ok(request)
 }
 impl HttpClientExt for Transport {
@@ -37,7 +37,7 @@ impl HttpClientExt for Transport {
     {
         let request = rewrite(request.map(Into::<Bytes>::into));
         let client = self.0.clone();
-        async move { client.send(request?).await }
+        async move { client.send(request.map_err(|e| *e)?).await }
     }
     fn send_multipart<U>(
         &self,
@@ -48,7 +48,7 @@ impl HttpClientExt for Transport {
     {
         let request = rewrite(request);
         let client = self.0.clone();
-        async move { client.send_multipart(request?).await }
+        async move { client.send_multipart(request.map_err(|e| *e)?).await }
     }
     fn send_streaming<T>(
         &self,
@@ -59,7 +59,7 @@ impl HttpClientExt for Transport {
     {
         let request = rewrite(request);
         let client = self.0.clone();
-        async move { client.send_streaming(request?).await }
+        async move { client.send_streaming(request.map_err(|e| *e)?).await }
     }
 }
 fn auth_error(error: rig_core::providers::chatgpt::auth::AuthError) -> String {

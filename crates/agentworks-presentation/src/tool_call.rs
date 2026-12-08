@@ -59,7 +59,8 @@ impl ToolCall {
         };
         let mut input = Map::new();
         for (name, value) in raw.into_iter().flatten() {
-            if input.len() >= 24 || matches!(name.as_str(), "command" | "description" | "toolSummary")
+            if input.len() >= 24
+                || matches!(name.as_str(), "command" | "description" | "toolSummary")
             {
                 continue;
             }

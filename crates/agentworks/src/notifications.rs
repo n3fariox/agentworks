@@ -654,8 +654,7 @@ mod tests {
 
     #[test]
     fn new_turn_ended_dismisses_previous_turn_ended_for_same_session() {
-        let root =
-            std::env::temp_dir().join(format!("turn-end-dismiss-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("turn-end-dismiss-{}", uuid::Uuid::new_v4()));
         let catalog = Arc::new(Mutex::new(
             Catalog::open(root.join("catalog.json")).unwrap(),
         ));
@@ -705,7 +704,10 @@ mod tests {
         assert_eq!(s2_turns[0].seq, 1);
 
         // s1's approval is still present
-        assert!(list.iter().any(|a| a.session_id == "s1" && a.event == "approval"));
+        assert!(
+            list.iter()
+                .any(|a| a.session_id == "s1" && a.event == "approval")
+        );
 
         std::fs::remove_dir_all(root).unwrap();
     }
