@@ -167,7 +167,9 @@ Antigravity's ACP server is part of the installed `agy` executable. Agentworks l
 Two opt-in harnesses run [Hermes Agent](https://hermes-agent.nousresearch.com/docs) through its own `hermes acp` server. Both are off by default: switch them on in **Settings** to offer them in the new-session picker. Both are local only, so remote workers neither offer nor start them. Agentworks finds `hermes` on PATH, or at `AGENTWORKS_HERMES_PATH`.
 
 - **Hermes · System** (`hermes`) uses your own Hermes home (`HERMES_HOME`, or `~/.hermes`) untouched. Sessions share your Hermes memory, skills, sign-in and session list, and Agentworks never writes that home's config.
-- **Hermes · Managed** (`hermes-managed`) uses a home Agentworks owns at `<runtime root>/.agentworks/hermes`. Before each launch, Agentworks sets `auth.adopt_external_logins: false` and `gateway.unmanaged_idle_exit_seconds: 60` there with `hermes config set` if they are missing, and leaves the rest of the file alone. Sign it in once: `HERMES_HOME=<runtime root>/.agentworks/hermes hermes auth add openai-codex --no-browser`, or another provider.
+- **Hermes · Managed** (`hermes-managed`) uses a home Agentworks owns at `<runtime root>/.agentworks/hermes`. Before each launch, Agentworks sets `auth.adopt_external_logins: false` and `gateway.unmanaged_idle_exit_seconds: 60` there with `hermes config set` if they are missing, and leaves the rest of the file alone. Sign it in once from **Settings → Harnesses → Hermes · Managed → Sign in**, which runs `hermes auth add <provider> --no-browser` in that home in a terminal on the page, or from a shell with `HERMES_HOME=<runtime root>/.agentworks/hermes hermes auth add openai-codex --no-browser`.
+
+Each Hermes section in Settings shows the home it uses, which providers it is signed in to (from `hermes auth list`), and whether it borrows the Claude and Codex CLI logins. Checking never creates the managed home.
 
 Hermes can't be pip-installed: its packaging refuses wheel builds outside Nix. Use the shell installer, Docker or Nix from the [installation guide](https://hermes-agent.nousresearch.com/docs/getting-started/installation).
 

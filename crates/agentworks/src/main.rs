@@ -1168,6 +1168,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         )
         .route(
+            "/hermes-settings.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/hermes-settings.js"),
+                )
+            }),
+        )
+        .route(
             "/background-jobs.js",
             get(|| async {
                 (
@@ -1886,6 +1895,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/api/model-providers/{id}/auth/events",
             get(terminal::provider_auth_events),
+        )
+        .route("/api/hermes/{id}/status", get(terminal::hermes_status))
+        .route(
+            "/api/hermes/{id}/auth",
+            post(terminal::open_hermes_auth).delete(terminal::stop_hermes_auth),
+        )
+        .route(
+            "/api/hermes/{id}/auth/events",
+            get(terminal::hermes_auth_events),
         )
         .route(
             "/api/model-providers/{id}/codex-auth",

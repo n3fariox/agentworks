@@ -1,6 +1,7 @@
 import {createBackgroundJobs,jobResultLines} from './background-jobs.js';
 import {createSubagents} from './subagents.js';
 import {setupTerminal} from './terminal.js';
+import {setupHermesSettings} from './hermes-settings.js';
 import {hostEnrollment} from './host-enrollment.js';
 import {appUrl, socketUrl, localState as localStorage, sessionState as sessionStorage} from './hosting.js';
 import {setupInboxDelivery} from './inbox-delivery.js';
@@ -217,11 +218,11 @@ function providerNote() {
   const p=config.providers.find(p=>p.id===value);
   if(remote){
     const available=remote.status==='connected'&&remote.worker?.providers?.includes(p.id);
-    $('provider-note').textContent=available?`Uses ${labels[p.id]} and its provider configuration on ${remote.name}.`:`${labels[p.id]} is unavailable on ${remote.name}.`;
+    $('provider-note').textContent=available?`Uses ${labels[p.id]} and its provider configuration on ${remote.name}.`:p.localOnly?`${labels[p.id]} runs only on this server. Choose a local folder.`:`${labels[p.id]} is unavailable on ${remote.name}.`;
     $('create-submit').disabled=!available||!remote.roots?.length||(['goose','harness'].includes(p.id)&&$('create-model-provider').disabled)||creating||worktrees.blocked()||!!(forkSource?.role&&!p.roles);
     createChanged();return;
   }
-  $('provider-note').textContent=p.id==='hermes'?(p.installed?'Native ACP using your own Hermes home (memory, skills and sign-in). Runs on this server only.':'Install Hermes Agent on this server or set AGENTWORKS_HERMES_PATH.'):p.id==='hermes-managed'?(p.installed?'Native ACP in a Hermes home Agentworks owns, separate from yours. Sign in once with HERMES_HOME=.agentworks/hermes hermes auth add. Runs on this server only.':'Install Hermes Agent on this server or set AGENTWORKS_HERMES_PATH.'):p.id==='demo'?'Local test agent. No model calls, API key, or file changes.':p.id==='goose'?'Uses the model provider configured for Goose on this host.':p.id==='harness'?'Experimental Agentworks harness (Rig). Choose a ChatGPT or OpenAI-compatible model provider, or use API keys from this host’s environment.':p.id==='antigravity'?(p.installed?'Official ACP using your Antigravity sign-in. Sign in with agy on this host first.':'Install Antigravity CLI on this host or set AGENTWORKS_ANTIGRAVITY_PATH.'):p.id==='opencode'?(p.installed?'Native ACP. Choose an advertised free model, or an OpenAI-compatible model provider under Model & role.':'Install OpenCode on this host or set AGENTWORKS_OPENCODE_PATH.'):!p.installed?(p.id==='codex-rust'?'Install native Codex on this host or set CODEX_PATH.':'Install native Claude Code on this host or set CLAUDE_CODE_EXECUTABLE.'):p.authMode==='existing'?'Uses the existing agent sign-in on this host. If it has expired, sign in with the CLI and try again.':!p.keyPresent?`Set ${['claude','claude-rust'].includes(p.id)?'ANTHROPIC_API_KEY':'OPENAI_API_KEY or CODEX_API_KEY'} before starting the server.`:'API key available on the host. Messages use your provider account.';
+  $('provider-note').textContent=p.id==='hermes'?(p.installed?'Native ACP using your own Hermes home (memory, skills and sign-in). Runs on this server only.':'Install Hermes Agent on this server or set AGENTWORKS_HERMES_PATH.'):p.id==='hermes-managed'?(p.installed?'Native ACP in a Hermes home Agentworks owns, separate from yours. Sign it in from Settings → Harnesses. Runs on this server only.':'Install Hermes Agent on this server or set AGENTWORKS_HERMES_PATH.'):p.id==='demo'?'Local test agent. No model calls, API key, or file changes.':p.id==='goose'?'Uses the model provider configured for Goose on this host.':p.id==='harness'?'Experimental Agentworks harness (Rig). Choose a ChatGPT or OpenAI-compatible model provider, or use API keys from this host’s environment.':p.id==='antigravity'?(p.installed?'Official ACP using your Antigravity sign-in. Sign in with agy on this host first.':'Install Antigravity CLI on this host or set AGENTWORKS_ANTIGRAVITY_PATH.'):p.id==='opencode'?(p.installed?'Native ACP. Choose an advertised free model, or an OpenAI-compatible model provider under Model & role.':'Install OpenCode on this host or set AGENTWORKS_OPENCODE_PATH.'):!p.installed?(p.id==='codex-rust'?'Install native Codex on this host or set CODEX_PATH.':'Install native Claude Code on this host or set CLAUDE_CODE_EXECUTABLE.'):p.authMode==='existing'?'Uses the existing agent sign-in on this host. If it has expired, sign in with the CLI and try again.':!p.keyPresent?`Set ${['claude','claude-rust'].includes(p.id)?'ANTHROPIC_API_KEY':'OPENAI_API_KEY or CODEX_API_KEY'} before starting the server.`:'API key available on the host. Messages use your provider account.';
   $('create-submit').disabled=!p.installed||(p.authMode==='api_key'&&!p.keyPresent)||(['goose','harness'].includes(p.id)&&$('create-model-provider').disabled)||creating||worktrees.blocked()||!!(forkSource?.role&&!p.roles);
   createChanged();
 }
@@ -2110,6 +2111,7 @@ async function openSettings(){
       power.onclick=()=>{setShown(power.getAttribute('aria-checked')!=='true');syncRoutingProviders();};
       heading.append(title,state,power);section.append(heading,body);setShown(!providerHidden(provider,settings));
       if(provider.localOnly)body.append(el('p','field-note','Runs on this server only; remote hosts do not offer it.'));
+      hermesSettings.render(provider,body);
       if(provider.id!=='demo'){
         const id='default-model-'+provider.id,label=el('label','','Default model');label.htmlFor=id;
         const input=el('input');input.id=id;input.dataset.provider=provider.id;input.value=settings.defaultModels[provider.id]||'';input.placeholder='Harness default';input.maxLength=256;
@@ -2234,6 +2236,7 @@ workspace=createWorkspace({api,toast,labels,uuid,imageViewer,modelCatalog,
   openPanel:tab=>sidePanel?.open(tab),
   appendDraft(text){if(!active)return;const current=$('prompt').value;$('prompt').value=current?current+'\n\n'+text:text;drafts[active.id]=$('prompt').value;sessionStorage.setItem('agentworks-drafts',JSON.stringify(drafts));promptResize.size();renderComposer();},
 });
+const hermesSettings=setupHermesSettings({$,el,api,socketUrl});
 const sessionTerminal=setupTerminal({$,api,getActive:()=>active,socketUrl,onSelect:view=>{subagents.select(view);updateControls();scheduleDraw();}});
 const hostTerminal=setupTerminal({$:id=>$(id==='session-terminal'?'host-terminal-view':id.replace(/^terminal-/,'host-terminal-')),api,getActive:()=>terminalHost,socketUrl,tabs:false,endpoint:id=>`/api/hosts/${id}/terminal`});
 $('host-terminal-back').onclick=()=>{workspace.showView('sessions');sidebar();if(phone())showBrowser();};
