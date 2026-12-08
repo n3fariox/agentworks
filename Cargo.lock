@@ -257,6 +257,7 @@ dependencies = [
  "agent-client-protocol 3.4.0",
  "futures",
  "libc",
+ "process-wrap",
  "reqwest",
  "rig-core",
  "rig-reqwest",

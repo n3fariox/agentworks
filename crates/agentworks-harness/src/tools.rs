@@ -4,19 +4,17 @@ use crate::{
     provider::ToolSpec,
     tasks::{self, State, Tasks},
 };
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const SHELL: &str = "shell";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -179,40 +177,28 @@ impl Tools {
     }
 
     async fn shell(&self, command: &str, timeout: Duration) -> Output {
-        let mut command = shell_command(command);
-        command
-            .current_dir(&self.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        // Its own process group, so cancelling kills what the shell started too.
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let mut tree = match Tree::spawn(command, &self.cwd) {
+            Ok(tree) => tree,
             Err(error) => {
                 return Output::error(format!("could not start {}: {error}", shell_name()));
             }
         };
-        let mut group = Group(child.id());
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
+        let stdout = tree.child.stdout().take().expect("stdout is piped");
+        let stderr = tree.child.stderr().take().expect("stderr is piped");
         let run = async {
             let (mut out, mut err) = (Capture::new(CAPTURE_EDGE), Capture::new(CAPTURE_EDGE));
             let (read_out, read_err, status) = tokio::join!(
                 drain(stdout, |bytes| out.push(bytes)),
                 drain(stderr, |bytes| err.push(bytes)),
-                child.wait()
+                tree.child.wait()
             );
             read_out.and(read_err)?;
             Ok::<_, std::io::Error>((status?, out.text(), err.text()))
         };
         let finished = tokio::time::timeout(timeout, run).await;
-        if matches!(finished, Ok(Ok(_))) {
-            group.0 = None;
-        }
-        drop(group);
+        // Kills the whole tree unless the command ended by itself.
+        tree.finished = matches!(finished, Ok(Ok(_)));
+        drop(tree);
         match finished {
             Err(_) => Output::error(format!(
                 "timed out after {}s and was killed",
@@ -390,17 +376,8 @@ async fn run_logged(cwd: PathBuf, command: String, output: PathBuf, limit: u64) 
             );
         }
     };
-    let mut process = shell_command(&command);
-    process
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    process.process_group(0);
-    let mut child = match process.spawn() {
-        Ok(child) => child,
+    let mut tree = match Tree::spawn(&command, &cwd) {
+        Ok(tree) => tree,
         Err(error) => {
             return (
                 State::Failed,
@@ -408,16 +385,15 @@ async fn run_logged(cwd: PathBuf, command: String, output: PathBuf, limit: u64) 
             );
         }
     };
-    let mut group = Group(child.id());
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let stderr = child.stderr.take().expect("stderr is piped");
+    let stdout = tree.child.stdout().take().expect("stdout is piped");
+    let stderr = tree.child.stderr().take().expect("stderr is piped");
     let log = Mutex::new(Log::new(file, limit));
     let (read_out, read_err, status) = tokio::join!(
         drain(stdout, |bytes| log.lock().unwrap().push(bytes)),
         drain(stderr, |bytes| log.lock().unwrap().push(bytes)),
-        child.wait()
+        tree.child.wait()
     );
-    group.0 = None;
+    tree.finished = true;
     let log = log.into_inner().unwrap();
     let text = |status: String| {
         let mut text = format!("{status}\n{}", truncate_middle(&log.end(), 2_000));
@@ -445,43 +421,57 @@ async fn run_logged(cwd: PathBuf, command: String, output: PathBuf, limit: u64) 
     }
 }
 
-/// A command's process group, killed when dropped unless it finished:
-/// on cancellation (the future is dropped) and on timeout.
-// TODO(windows): put the child in a job object; `kill_on_drop` only ends the
-// shell itself there.
-struct Group(Option<u32>);
+/// A shell command and everything it starts: a process group on Unix, a
+/// job object on Windows. Dropped before it finished by itself (cancelled,
+/// timed out, stopped), it kills the whole tree.
+struct Tree {
+    child: Box<dyn ChildWrapper>,
+    finished: bool,
+}
 
-impl Drop for Group {
-    fn drop(&mut self) {
+impl Tree {
+    fn spawn(command: &str, cwd: &Path) -> std::io::Result<Self> {
+        let (program, args) = shell_argv(command);
+        let mut wrapped = CommandWrap::with_new(program, |process| {
+            process
+                .args(args)
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        });
+        wrapped.wrap(KillOnDrop);
         #[cfg(unix)]
-        if let Some(pid) = self.0.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-            // SAFETY: killpg only sends a signal; the group is the one the
-            // child leads, created by `process_group(0)` at spawn.
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-            }
+        wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+        #[cfg(windows)]
+        wrapped.wrap(process_wrap::tokio::JobObject);
+        Ok(Self {
+            child: wrapped.spawn()?,
+            finished: false,
+        })
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if !self.finished {
+            // The group's or the job's kill, not just the shell's.
+            let _ = self.child.start_kill();
         }
     }
 }
 
-#[cfg(windows)]
-fn shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        command,
-    ]);
-    cmd
-}
-
-#[cfg(not(windows))]
-fn shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("bash");
-    cmd.args(["-c", command]);
-    cmd
+/// The shell and its arguments for running `command`.
+fn shell_argv(command: &str) -> (&'static str, Vec<&str>) {
+    if cfg!(windows) {
+        let flags = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"];
+        (
+            "powershell.exe",
+            flags.into_iter().chain([command]).collect(),
+        )
+    } else {
+        ("bash", vec!["-c", command])
+    }
 }
 
 fn shell_name() -> &'static str {
@@ -507,6 +497,33 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    /// The command for this platform's shell: bash, or PowerShell on Windows.
+    fn sh<'a>(unix: &'a str, windows: &'a str) -> &'a str {
+        if cfg!(windows) { windows } else { unix }
+    }
+
+    /// Output with Windows line endings made Unix ones.
+    fn lines(text: &str) -> String {
+        text.replace("\r\n", "\n")
+    }
+
+    /// Whether process `pid` still exists.
+    fn alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            // SAFETY: signal 0 only checks that the process exists.
+            unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        }
+        #[cfg(windows)]
+        {
+            let listed = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&listed.stdout).contains(&pid.to_string())
+        }
+    }
+
     #[test]
     fn truncates_the_middle() {
         let text = "a".repeat(10) + &"b".repeat(10);
@@ -515,23 +532,26 @@ mod tests {
         assert_eq!(truncate_middle("short", 8), "short");
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn shell_reports_status_and_streams() {
         let tools = Tools::new(std::env::temp_dir());
         let ok = tools
-            .call("c", SHELL, &json!({"command": "echo out; echo err >&2"}))
+            .call(
+                "c",
+                SHELL,
+                &json!({"command": sh("echo out; echo err >&2", "Write-Output out; [Console]::Error.WriteLine('err')")}),
+            )
             .await;
-        assert!(!ok.is_error);
-        assert!(ok.text.contains("exit status: 0"));
-        assert!(ok.text.contains("stdout:\nout\n"));
-        assert!(ok.text.contains("stderr:\nerr\n"));
+        assert!(!ok.is_error, "{}", ok.text);
+        let text = lines(&ok.text);
+        assert!(text.contains("exit status: 0"));
+        assert!(text.contains("stdout:\nout\n"), "{text}");
+        assert!(text.contains("stderr:\nerr\n"), "{text}");
         let failed = tools.call("c", SHELL, &json!({"command": "exit 3"})).await;
         assert!(failed.is_error);
         assert!(failed.text.contains("exit status: 3"));
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn shell_times_out() {
         let tools = Tools::new(std::env::temp_dir());
@@ -539,20 +559,22 @@ mod tests {
             .call(
                 "c",
                 SHELL,
-                &json!({"command": "sleep 5", "timeout_secs": 1}),
+                &json!({"command": sh("sleep 5", "Start-Sleep 5"), "timeout_secs": 1}),
             )
             .await;
         assert!(out.is_error);
         assert!(out.text.contains("timed out after 1s"));
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn cancelling_kills_what_the_shell_started() {
         let dir = std::env::temp_dir().join(format!("aw-harness-group-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tools = Tools::new(&dir);
-        let call = json!({"command": "sleep 30 & echo $! > pid; wait"});
+        let call = json!({"command": sh(
+            "sleep 30 & echo $! > pid; wait",
+            "$p = Start-Process ping -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Set-Content pid $p.Id; Wait-Process -Id $p.Id",
+        )});
         let run = tools.call("c", SHELL, &call);
         let pid_file = dir.join("pid");
         let cancelled = async {
@@ -564,20 +586,20 @@ mod tests {
             _ = run => panic!("the command should still be running"),
             () = cancelled => {}
         }
-        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        let pid: u32 = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let mut alive = true;
-        for _ in 0..50 {
-            // SAFETY: signal 0 only checks that the process exists.
-            alive = unsafe { libc::kill(pid, 0) } == 0;
-            if !alive {
+        let mut still = true;
+        for _ in 0..100 {
+            still = alive(pid);
+            if !still {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        let alive = still;
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
             !alive,
@@ -597,7 +619,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn the_largest_timeout_does_not_panic() {
         let tools = Tools::new(std::env::temp_dir());
@@ -629,12 +650,18 @@ mod tests {
         assert_eq!(end.text(), "\n[... 6 bytes cut ...]\n6789");
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn noisy_commands_come_back_bounded() {
         let tools = Tools::new(std::env::temp_dir());
         let out = tools
-            .call("c", SHELL, &json!({"command": "head -c 3000000 /dev/zero | tr '\\0' a; echo; echo end-marker"}))
+            .call(
+                "c",
+                SHELL,
+                &json!({"command": sh(
+                    "head -c 3000000 /dev/zero | tr '\\0' a; echo; echo end-marker",
+                    "Write-Output ('a' * 3000000); Write-Output end-marker",
+                )}),
+            )
             .await;
         assert!(
             out.text.chars().count() <= MAX_OUTPUT_CHARS + 100,
@@ -646,7 +673,6 @@ mod tests {
         assert!(out.text.contains("end-marker"));
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn background_logs_are_capped_and_drained() {
         let dir = std::env::temp_dir().join(format!("aw-harness-log-{}", std::process::id()));
@@ -654,7 +680,11 @@ mod tests {
         let log = dir.join("t1.log");
         let (state, result) = run_logged(
             dir.clone(),
-            "head -c 100000 /dev/zero | tr '\\0' b; echo; echo finished-ok".into(),
+            sh(
+                "head -c 100000 /dev/zero | tr '\\0' b; echo; echo finished-ok",
+                "Write-Output ('b' * 100000); Write-Output finished-ok",
+            )
+            .into(),
             log.clone(),
             1000,
         )
@@ -664,7 +694,7 @@ mod tests {
         assert!(result.contains("only the first 1000 bytes"));
         let written = std::fs::read_to_string(&log).unwrap();
         assert!(written.len() < 1100, "{}", written.len());
-        assert!(written.ends_with("later output was discarded]\n"));
+        assert!(lines(&written).ends_with("later output was discarded]\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
