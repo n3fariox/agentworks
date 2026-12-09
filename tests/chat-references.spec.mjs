@@ -97,19 +97,20 @@ test('file references: absolute, encoded and spaced paths, line navigation, exte
  const response=await page.request.get(`/api/sessions/${session.id}/file?path=${encodeURIComponent('../'.repeat(15)+'etc/passwd')}`);expect(response.status()).toBe(403);
 });
 
-for(const view of ['files','side','phone-side'])test(`file browser images open the shared zoom viewer (${view})`,async({page})=>{
+for(const format of ['png','svg'])for(const view of ['files','side','phone-side'])test(`file browser ${format} images open the shared zoom viewer (${view})`,async({page})=>{
  const mobile=view==='phone-side';
  await page.setViewportSize(mobile?{width:390,height:844}:{width:1100,height:800});
  const png=await page.evaluate(()=>{const c=document.createElement('canvas');c.width=2000;c.height=1400;return c.toDataURL('image/png').split(',')[1];});
- await writeFile(join(fixture,'browser image.png'),Buffer.from(png,'base64'));
+ const name=`browser image.${format}`;
+ await writeFile(join(fixture,name),format==='svg'?'<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1400"><rect width="2000" height="1400" fill="white"/><text x="20" y="50">Vector diagram</text></svg>':Buffer.from(png,'base64'));
  await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),session.id);await page.goto('/');
  await expect(page.locator('#session-state')).toHaveText('Ready');
  if(view==='files')await page.locator('#nav-files').click();
  else{if(mobile)await page.locator('#session-more').click();await page.locator('#session-files').click();}
  const entries=page.locator(view==='files'?'#file-entries':'#side-file-entries');
- await entries.locator('button[data-path="browser image.png"]').click();
+ await entries.locator(`button[data-path="${name}"]`).click();
  const preview=page.locator(view==='files'?'#workspace-file-detail':'#workspace-preview');
- const inline=preview.getByRole('button',{name:'Enlarge image: browser image.png',exact:true});
+ const inline=preview.getByRole('button',{name:`Enlarge image: ${name}`,exact:true});
  await expect(inline).toBeVisible();
  await preview.getByRole('button',{name:'Enlarge image',exact:true}).click();
  const viewer=page.getByRole('dialog',{name:'Image viewer'}),output=viewer.locator('output');
@@ -126,6 +127,36 @@ for(const view of ['files','side','phone-side'])test(`file browser images open t
  await page.keyboard.press('Escape');await expect(inline).toBeFocused();
  await inline.click();await expect(viewer).toBeVisible();await page.keyboard.press('Escape');
  await expect(preview.getByRole('link',{name:'Download'})).toBeVisible();
+});
+
+test('linked and embedded large SVG diagrams render and zoom smoothly from fit',async({page})=>{
+ await page.setViewportSize({width:1100,height:800});
+ await writeFile(join(fixture,'huge diagram.svg'),'<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="80000"><rect width="100000" height="80000" fill="white"/><text x="200" y="500" font-size="200">Large vector diagram</text></svg>');
+ await writeFile(join(fixture,'diagram.md'),'![Nested diagram](<huge diagram.svg>)');
+ const response=await page.request.get(`/api/sessions/${session.id}/file?path=${encodeURIComponent('huge diagram.svg')}`);
+ expect(response.headers()['content-type']).toBe('image/svg+xml');
+ expect(response.headers()['content-security-policy']).toContain("sandbox; default-src 'none'");
+ await send(page,'[Diagram](<huge diagram.svg>) [Notes](diagram.md)\n\n![Inline diagram](<huge diagram.svg>)');
+ const chat=page.locator('.message.assistant');
+ await chat.getByRole('link',{name:'Diagram',exact:true}).click();
+ const preview=page.locator('#workspace-preview');
+ await preview.getByRole('button',{name:'Enlarge image',exact:true}).click();
+ const viewer=page.getByRole('dialog',{name:'Image viewer'}),image=viewer.locator('img');
+ await expect(image).toHaveJSProperty('naturalWidth',100000);
+ const initialWidth=await image.evaluate(n=>parseFloat(n.style.width));
+ await viewer.getByRole('button',{name:'Zoom in'}).click();
+ expect(await image.evaluate(n=>parseFloat(n.style.width))).toBeCloseTo(initialWidth*1.25,1);
+ await viewer.getByRole('button',{name:'Actual size'}).click();
+ for(let i=0;i<20;i++)await viewer.getByRole('button',{name:'Zoom in'}).click();
+ await expect(viewer.locator('output')).toHaveText('6400%');
+ await viewer.getByRole('button',{name:'Fit image'}).click();
+ expect(await image.evaluate(n=>parseFloat(n.style.width))).toBeCloseTo(initialWidth);
+ await page.keyboard.press('Escape');await page.locator('#side-close').click();
+ await chat.getByRole('button',{name:'Enlarge image: Inline diagram',exact:true}).click();
+ await expect(viewer).toBeVisible();await page.keyboard.press('Escape');
+ await chat.getByRole('link',{name:'Notes',exact:true}).click();
+ await preview.getByRole('button',{name:'Enlarge image: Nested diagram',exact:true}).click();
+ await expect(viewer).toBeVisible();await expect(image).toHaveJSProperty('naturalWidth',100000);
 });
 
 test('inline image viewer: fit, actual size, keyboard/wheel zoom, pan, focus and chat restoration',async({page})=>{
