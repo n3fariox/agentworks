@@ -724,21 +724,21 @@ pub async fn run(
     let incoming_protocol = protocol.clone();
     Client.builder().without_acp_version_guard()
         .on_receive_notification(async move |mut notification:Notification,_cx| {
-            let mut raw = serde_json::to_value(&notification)?;
-            incoming_protocol.update(&mut raw);
+            let raw = serde_json::to_value(&notification)?;
+            for raw in incoming_protocol.updates(raw) {
             notification = serde_json::from_value(raw)?;
-            let Some((update,is_child))=notify_sessions.lock().unwrap().route(notification) else {return Ok(());};
+            let Some((update,is_child))=notify_sessions.lock().unwrap().route(notification) else {continue;};
             if !is_child && update["sessionUpdate"]=="available_commands_update" {
                 notify_s.set_commands(update["availableCommands"].clone());
                 // The normalized commands event and snapshot already carry this list.
                 // Keeping the raw announcement duplicates a potentially large,
                 // invisible payload in the transcript window.
-                return Ok(());
+                continue;
             } else if !is_child && matches!(update["sessionUpdate"].as_str(), Some("config_option_update"|"current_mode_update")) {
                 crate::session_config::publish(&notify_s, &update);
                 // publish sends the normalized controls; the raw update has no
                 // transcript content and need not be persisted a second time.
-                return Ok(());
+                continue;
             }
             if import_pending && notify_replaying.load(Ordering::SeqCst) {
                 let mut staged=notify_history.lock().unwrap();staged.1+=update.to_string().len();
@@ -765,6 +765,7 @@ pub async fn run(
                 if !is_child {crate::limit_resume::observe(&notify_s, &update);crate::native_rename::observe(&notify_s, &update);}
                 crate::timeouts::observe(&notify_s.id,&update,crate::timeouts::now_ms());
                 notify_s.emit("acp",update);
+            }
             }
             Ok(())
         },agent_client_protocol::on_receive_notification!())

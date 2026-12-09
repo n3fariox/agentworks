@@ -5,7 +5,7 @@ use agent_client_protocol::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Deref,
     sync::{
         Arc, Mutex,
@@ -22,6 +22,8 @@ struct ProtocolState {
     active: Mutex<HashSet<String>>,
     states: Mutex<HashMap<String, String>>,
     replays: Mutex<HashMap<String, ReplayBuffer>>,
+    background: Mutex<HashMap<String, BTreeMap<String, Value>>>,
+    terminals: Mutex<HashMap<String, BTreeMap<String, Value>>>,
     replay_changed: tokio::sync::Notify,
 }
 struct ReplayBuffer {
@@ -82,12 +84,32 @@ impl AgentConnection {
         self.protocol.version() == 2
     }
     pub fn send_notification<N: JsonRpcNotification>(&self, notification: N) -> Result<(), Error> {
-        let mut message = notification.to_untyped_message()?;
+        let message = notification.to_untyped_message()?;
+        if self.is_v2() && message.method == "session/update" {
+            for update in wire::terminal_updates(&message.params["update"]) {
+                self.send_update(UntypedMessage {
+                    method: message.method.clone(),
+                    params: json!({"sessionId":message.params["sessionId"], "update":update}),
+                })?;
+            }
+        }
+        self.send_update(message)
+    }
+    fn send_update(&self, mut message: UntypedMessage) -> Result<(), Error> {
         if self.is_v2() && message.method == "session/update" {
             let Some(update) = wire::agent_update(message.params["update"].take()) else {
                 return Ok(());
             };
             message.params["update"] = update;
+            if message.params["update"]["sessionUpdate"] == "state_update" {
+                let background = self.protocol.0.background.lock().unwrap();
+                message.params["update"]["background"] = json!(
+                    background
+                        .get(message.params["sessionId"].as_str().unwrap_or(""))
+                        .map(|items| items.values().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                );
+            }
             if self.replay_owner.is_none()
                 && message.params["update"]["sessionUpdate"] == "state_update"
                 && let Some(id) = message.params["sessionId"].as_str()
@@ -131,9 +153,31 @@ impl AgentConnection {
             }
             // Hold the gate through enqueueing so a live update cannot overtake
             // the replay marker and buffered updates during finish().
+            if self.replay_owner.is_none() {
+                self.record_terminal(&message);
+            }
             return self.raw.send_notification(message);
         }
         self.raw.send_notification(message)
+    }
+    fn record_terminal(&self, message: &UntypedMessage) {
+        let u = &message.params["update"];
+        let (Some(session), Some(id)) = (
+            message.params["sessionId"].as_str(),
+            u["terminalId"].as_str(),
+        ) else {
+            return;
+        };
+        let mut terminals = self.protocol.0.terminals.lock().unwrap();
+        let stored = terminals
+            .entry(session.into())
+            .or_default()
+            .entry(id.into())
+            .or_insert_with(|| json!({"sessionUpdate":"terminal_update","terminalId":id,"command":null,"cwd":null,"output":null,"exitStatus":null,"capabilities":null,"_meta":null}));
+        wire::terminal_snapshot(stored, u);
+    }
+    pub fn is_replay(&self) -> bool {
+        self.replay_owner.is_some()
     }
     pub fn send_request<R: JsonRpcRequest>(&self, request: R) -> Request<R::Response> {
         let this = self.clone();
@@ -214,6 +258,22 @@ impl AgentConnection {
             finished: false,
         })
     }
+    /// Announce entities before adding them; end them before removing them.
+    pub fn background(&self, session: &str, key: &str, item: Option<Value>) -> Result<(), Error> {
+        if !self.is_v2() || self.replay_owner.is_some() {
+            return Ok(());
+        }
+        {
+            let mut background = self.protocol.0.background.lock().unwrap();
+            let items = background.entry(session.into()).or_default();
+            if let Some(item) = item {
+                items.insert(key.into(), item);
+            } else {
+                items.remove(key);
+            }
+        }
+        self.state(session, &self.current_state(session), None)
+    }
     pub fn state(&self, id: &str, state: &str, stop: Option<&str>) -> Result<(), Error> {
         if !self.is_v2() {
             return Ok(());
@@ -255,9 +315,22 @@ impl Replay {
             if complete {
                 for session in replay.sessions {
                     self.connection.raw.send_notification(UntypedMessage {method:"session/update".into(),params:json!({"sessionId":session,"update":{"sessionUpdate":"replay_complete"}})})?;
+                    // History is isolated from current terminal buffers. Restore the
+                    // pre-gate snapshot before applying buffered live chunks once.
+                    let terminals = self.connection.protocol.0.terminals.lock().unwrap();
+                    if let Some(terminals) = terminals.get(&session) {
+                        for terminal in terminals.values() {
+                            self.connection.raw.send_notification(UntypedMessage {method:"session/update".into(),params:json!({"sessionId":session,"update":{"sessionUpdate":"terminal_update","terminalId":terminal["terminalId"],"_meta":null}})})?;
+                            self.connection.raw.send_notification(UntypedMessage {
+                                method: "session/update".into(),
+                                params: json!({"sessionId":session,"update":terminal}),
+                            })?;
+                        }
+                    }
                 }
             }
             for message in replay.pending {
+                self.connection.record_terminal(&message);
                 self.connection.raw.send_notification(message)?;
             }
         }

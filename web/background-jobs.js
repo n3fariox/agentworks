@@ -84,7 +84,7 @@ export function createBackgroundJobs({root,api,getActive,isConnected,onChange=()
       list.append(row.node);row.name.textContent=job.name||'Background job';row.state.textContent=label(job.state);
       row.description.textContent=job.summary||job.description||'';row.description.hidden=!row.description.textContent;
       row.detail.textContent=[job.parentSessionId?'Subagent job':'',job.outputFilePath?`Output: ${job.outputFilePath}`:'',job.progress?progressText(job.progress)||JSON.stringify(job.progress):''].filter(Boolean).join(' · ');row.detail.hidden=!row.detail.textContent;
-      row.button.hidden=!job.canStop||terminal(job.state);row.button.disabled=!supported||!isConnected()||job.state!=='running'||pending.has(id);
+      row.button.hidden=!job.canStop||terminal(job.state);row.button.disabled=!supported||!isConnected()||!['running','paused'].includes(job.state)||pending.has(id);
       row.button.textContent=pending.has(id)?'Stopping…':'Stop';row.button.setAttribute('aria-label',`Stop ${job.name||'background job'}`);row.error.textContent=errors.get(id)||'';
       row.button.onclick=async()=>{
         const session=getActive()?.id,version=revision;if(!session||pending.has(id))return;

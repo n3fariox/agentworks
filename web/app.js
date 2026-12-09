@@ -1069,6 +1069,9 @@ function applyToolUpdate(tool,update,seq,observedAt=null){
     if(typeof value?.terminal_id==='string')write('terminal:'+value.terminal_id,value.data,delta);
   }
   const exit=meta?.terminal_exit;
+  if(update.acpProtocolVersion===2&&Object.hasOwn(meta||{},'terminal_exit')&&exit===null){
+    delete output.exit;delete output.exitObservedAt;for(const stream of output.streams.values())delete stream.exit;
+  }
   if(typeof exit?.terminal_id==='string'){
     output.exit={...exit};if(observedAt!==null)output.exitObservedAt??=observedAt;
     const stream=output.streams.get('terminal:'+exit.terminal_id);if(stream)stream.exit={...exit};

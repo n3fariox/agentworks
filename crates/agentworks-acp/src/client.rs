@@ -17,7 +17,9 @@ pub struct ClientProtocol(Arc<Inner>);
 struct Inner {
     v2: AtomicBool,
     prefer_v2: AtomicBool,
+    legacy_async_tasks: AtomicBool,
     sessions: Mutex<HashMap<String, watch::Sender<Foreground>>>,
+    entities: Mutex<crate::entities::Entities>,
 }
 #[derive(Clone, Default)]
 struct Foreground {
@@ -41,6 +43,15 @@ impl ClientProtocol {
             .entry(id.into())
             .or_insert_with(|| watch::channel(Foreground::default()).0)
             .subscribe()
+    }
+    /// Retain the wire event and add application views for standard v2 entities.
+    pub fn updates(&self, mut params: Value) -> Vec<Value> {
+        self.update(&mut params);
+        if self.is_v2() {
+            self.0.entities.lock().unwrap().project(params)
+        } else {
+            vec![params]
+        }
     }
     /// Observe in dispatch order, before forwarding to application handlers.
     /// Repeated idle snapshots (including background changes) are not completions.
@@ -128,6 +139,10 @@ impl ClientConnection {
                 match response["protocolVersion"].as_u64() {
                     Some(2) if preferred => {
                         this.protocol.0.v2.store(true, Ordering::SeqCst);
+                        this.protocol.0.legacy_async_tasks.store(
+                            response["_meta"]["agentworks"]["asyncTasks"] == 1,
+                            Ordering::SeqCst,
+                        );
                         response = wire::initialize_response(response);
                     }
                     Some(1) => {
@@ -146,10 +161,37 @@ impl ClientConnection {
                 let value = this.raw.send_request(message).block_task().await?;
                 return R::Response::from_value(&original, value);
             }
+            if original == "_session/async_task/stop" {
+                let owner = message.params["sessionId"]
+                    .as_str()
+                    .ok_or_else(Error::invalid_params)?;
+                let id = message.params["asyncTaskId"]
+                    .as_str()
+                    .ok_or_else(Error::invalid_params)?;
+                let target = this.protocol.0.entities.lock().unwrap().cancel(owner, id);
+                let Some((method, params)) = target else {
+                    if this.protocol.0.legacy_async_tasks.load(Ordering::SeqCst) {
+                        let response = this.raw.send_request(message).block_task().await?;
+                        return R::Response::from_value(&original, response);
+                    }
+                    return R::Response::from_value(&original, json!({"stopped":false}));
+                };
+                this.raw
+                    .send_request(agent_client_protocol::UntypedMessage {
+                        method: method.into(),
+                        params,
+                    })
+                    .block_task()
+                    .await?;
+                return R::Response::from_value(&original, json!({"stopped":true}));
+            }
             match original.as_str() {
                 "session/load" => {
                     message.method = "session/resume".into();
                     message.params["replayFrom"] = json!({"type":"start"});
+                    if let Some(owner) = message.params["sessionId"].as_str() {
+                        this.protocol.0.entities.lock().unwrap().begin_replay(owner);
+                    }
                 }
                 "authenticate" => message.method = "auth/login".into(),
                 "session/set_mode" => {

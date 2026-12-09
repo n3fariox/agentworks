@@ -174,7 +174,7 @@ Interrupted turns are marked in the transcript and are never automatically retri
 
 **Suspend harness**, deliberate service restart, and normal SIGINT/SIGTERM shutdown use `session/close` when advertised. Closing preserves native history for `session/resume`. Unsupported, rejected, disconnected, or timed-out close falls back to terminating and joining the adapter, with no automatic turn retry. Graceful close is bounded to five seconds per adapter; service-wide shutdown closes adapters concurrently before disconnecting remote hosts. Restarting suspends sessions without deleting them.
 
-The bundled adapters currently negotiate ACP v1. ACP v2’s prompt-acceptance and `state_update` completion model requires a separate protocol migration; a successful v1 prompt response remains the turn-completion boundary here.
+Bundled adapters use ACP v1 by default. Claude can opt into ACP v2 Preview in Settings → Harnesses; new and restarted connections apply the saved choice without restarting the service. V2 separates prompt acceptance from foreground completion through `state_update`, and reports terminal/background work as standard entities. The harness pill shows the negotiated version. See [Claude ACP v2 Preview](RUST-CLAUDE-ACP.md#acp-v2-preview).
 
 The first migration can import the old server’s HTTP snapshots from `legacy-sessions.json` beside the database. It imports each session once and renames the file to `legacy-sessions.imported.json`. This is used to preserve the live conversation during this upgrade.
 

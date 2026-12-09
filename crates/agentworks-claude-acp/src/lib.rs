@@ -93,6 +93,8 @@ const HIDDEN_BUILT_IN_COMMANDS: &[&str] = &[
     "focus",
     "reload-plugins",
 ];
+mod v2;
+
 const PAGE: usize = 1000;
 const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TAIL_READ_BYTES: usize = 256 * 1024;
@@ -182,6 +184,8 @@ struct Job {
     /// Ended because background_tasks_changed omitted it; a late terminal event corrects it.
     by_level: bool,
     stopping: bool,
+    /// Stable entity announced for this task on v2.
+    entity: Option<String>,
 }
 fn terminal(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "stopped")
@@ -254,7 +258,7 @@ struct Session {
     next: AtomicU64,
     pending: Mutex<HashMap<String, Reply>>,
     // Dropping an SDK request sends $/cancel_request, withdrawing the client's UI.
-    questions: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    questions: Mutex<HashMap<String, (String, tokio::task::JoinHandle<()>)>>,
     state: Mutex<State>,
     prompts: Arc<AsyncMutex<()>>,
     cancel_epoch: AtomicU64,
@@ -562,7 +566,7 @@ impl Session {
         self.state.lock().unwrap().turn.is_some()
     }
     async fn kill(&self) {
-        for (_, task) in self.questions.lock().unwrap().drain() {
+        for (_, (_, task)) in self.questions.lock().unwrap().drain() {
             task.abort();
         }
         {
@@ -611,7 +615,8 @@ impl Session {
                     self.questions
                         .lock()
                         .unwrap()
-                        .retain(|_, task| !task.is_finished());
+                        .retain(|_, (_, task)| !task.is_finished());
+                    let owner = self.requester(&v["request"]);
                     let task = tokio::spawn(async move {
                         let response = match session.answer(&v["request"], &client, &bridge).await {
                             Ok(r) => json!({"subtype":"success","request_id":id,"response":r}),
@@ -623,11 +628,11 @@ impl Session {
                             .write(json!({"type":"control_response","response":response}))
                             .await;
                     });
-                    self.questions.lock().unwrap().insert(key, task);
+                    self.questions.lock().unwrap().insert(key, (owner, task));
                     Ok(())
                 }
                 Some("control_cancel_request") => {
-                    if let Some(task) = self
+                    if let Some((_, task)) = self
                         .questions
                         .lock()
                         .unwrap()
@@ -648,6 +653,7 @@ impl Session {
             s.closed = true;
             s.turn.take()
         };
+        let _ = self.end_jobs(&cx);
         self.pending.lock().unwrap().clear();
         // Close and delete unregister the session before stopping its CLI, and a CLI
         // that fails while opening is not registered yet: those are ordinary errors.
@@ -1675,15 +1681,47 @@ impl Session {
 
     /// End the prompt: close what never finished and report the latest outcome.
     fn settle(&self, cx: &AgentConnection) -> Result<()> {
-        let (turn, open, agents) = {
+        let (turn, open, agents, detached) = {
             let mut s = self.state.lock().unwrap();
+            let mut detached: HashSet<String> = if cx.is_v2() {
+                s.agents
+                    .values()
+                    .filter(|a| a.background && !a.done)
+                    .filter_map(|a| a.child.clone())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            // Descendants of a detached child remain independent as well.
+            loop {
+                let count = detached.len();
+                for agent in s.agents.values().filter(|a| !a.done) {
+                    if detached.contains(&agent.owner)
+                        && let Some(child) = &agent.child
+                    {
+                        detached.insert(child.clone());
+                    }
+                }
+                if count == detached.len() {
+                    break;
+                }
+            }
             let agents: Vec<String> = s
                 .agents
                 .iter()
-                .filter(|(_, a)| a.background && !a.done)
+                .filter(|(_, a)| a.background && !a.done && !cx.is_v2())
                 .map(|(id, _)| id.clone())
                 .collect();
-            let open: Vec<(String, String)> = std::mem::take(&mut s.open)
+            let (kept, closing): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut s.open).into_iter().partition(|id| {
+                    s.tools
+                        .get(id)
+                        .and_then(|tool| tool["session"].as_str())
+                        .is_some_and(|owner| detached.contains(owner))
+                        || (cx.is_v2() && s.agents.get(id).is_some_and(|a| a.background && !a.done))
+                });
+            s.open = kept;
+            let open: Vec<(String, String)> = closing
                 .into_iter()
                 .map(|t| {
                     let session = s
@@ -1695,7 +1733,7 @@ impl Session {
                     (t, session)
                 })
                 .collect();
-            (s.turn.take(), open, agents)
+            (s.turn.take(), open, agents, detached)
         };
         let cancelled = turn.as_ref().is_some_and(|t| t.cancelled);
         for (tool, session) in open {
@@ -1713,17 +1751,55 @@ impl Session {
         for agent in agents {
             self.agent_card(&agent, "failed", cx)?;
         }
-        let running: Vec<String> = self.state.lock().unwrap().agents.keys().cloned().collect();
+        let running: Vec<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .agents
+            .iter()
+            .filter(|(_, a)| {
+                a.child
+                    .as_ref()
+                    .is_none_or(|child| !detached.contains(child))
+            })
+            .map(|(tool, _)| tool.clone())
+            .collect();
         for agent in running {
             self.end_child(&agent, "cancelled", cx)?;
         }
-        self.state.lock().unwrap().agents.clear();
-        for (_, task) in self.questions.lock().unwrap().drain() {
-            task.abort();
-        }
-        for (_, poll) in self.state.lock().unwrap().fg_polls.drain() {
-            poll.finish();
-        }
+        self.state.lock().unwrap().agents.retain(|_, a| {
+            a.child
+                .as_ref()
+                .is_some_and(|child| detached.contains(child))
+        });
+        self.questions.lock().unwrap().retain(|_, (owner, task)| {
+            if detached.contains(owner) {
+                true
+            } else {
+                task.abort();
+                false
+            }
+        });
+        let mut state = self.state.lock().unwrap();
+        let background_tools: HashSet<String> = state
+            .tools
+            .iter()
+            .filter(|(_, tool)| {
+                tool["session"]
+                    .as_str()
+                    .is_some_and(|owner| detached.contains(owner))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        state.fg_polls.retain(|tool, poll| {
+            if background_tools.contains(tool) {
+                true
+            } else {
+                poll.finish();
+                false
+            }
+        });
+        drop(state);
         if let Some(turn) = turn {
             let outcome = match turn.outcome {
                 _ if cancelled => Ok(json!({"stopReason":"cancelled"})),
@@ -1761,6 +1837,10 @@ impl Session {
                 return Ok(());
             };
             let updates = change(job);
+            if cx.is_v2() {
+                job.publish_v2(task, &updates, cx)?;
+                return Ok(());
+            }
             (job.owner.clone(), updates)
         };
         for event in updates {
@@ -1925,6 +2005,16 @@ impl Session {
         level: bool,
         cx: &AgentConnection,
     ) -> Result<()> {
+        if cx.is_v2() {
+            let output = self
+                .state
+                .lock()
+                .unwrap()
+                .jobs
+                .get(task)
+                .and_then(|j| j.output.clone());
+            self.finish_task_streams(task, output.as_deref(), cx)?;
+        }
         self.with_job(task, cx, |job| {
             if terminal(&job.state) && (level || !job.by_level) {
                 return vec![];
@@ -1961,6 +2051,21 @@ impl Session {
             .collect();
         for task in active_tails {
             self.finish_task_streams(&task, None, cx)?;
+        }
+        if cx.is_v2() {
+            let children = self
+                .state
+                .lock()
+                .unwrap()
+                .agents
+                .iter()
+                .filter(|(_, a)| a.child.is_some() && !a.ended)
+                .map(|(tool, _)| tool.clone())
+                .collect::<Vec<_>>();
+            for tool in children {
+                self.agent_card(&tool, "failed", cx)?;
+                self.end_child(&tool, "cancelled", cx)?;
+            }
         }
         Ok(())
     }
@@ -2377,6 +2482,20 @@ impl Session {
         };
         update(cx, &owner, announcement)?;
         cx.state(task, "running", None)?;
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .agents
+            .get(tool)
+            .is_some_and(|a| a.background)
+        {
+            cx.background(
+                &owner,
+                &format!("subagent:{task}"),
+                Some(json!({"type":"subagent","sessionId":task})),
+            )?;
+        }
         Ok(true)
     }
     /// Report a native child session idle once; it stays a readable tab.
@@ -2395,6 +2514,7 @@ impl Session {
         match ended {
             Some((owner, child)) => {
                 cx.state(&child, "idle", Some(stop))?;
+                cx.background(&owner, &format!("subagent:{child}"), None)?;
                 update(
                     cx,
                     &owner,
@@ -2497,12 +2617,7 @@ impl Bridge {
         if method != "initialize" && self.protocol.version() == 0 {
             return Err(invalid("Initialize the ACP connection first"));
         }
-        if cx.is_v2()
-            && matches!(
-                method,
-                "session/load" | "session/set_mode" | "authenticate" | "session/fork"
-            )
-        {
+        if cx.is_v2() && matches!(method, "session/load" | "session/set_mode" | "authenticate") {
             return Err(Error::method_not_found());
         }
         match method {
@@ -2517,11 +2632,11 @@ impl Bridge {
                 self.form
                     .store(caps["elicitation"]["form"].is_object(), Ordering::Relaxed);
                 self.terminal_output.store(
-                    caps["_meta"]["terminal_output"] == true && !v2,
+                    v2 || caps["_meta"]["terminal_output"] == true,
                     Ordering::Relaxed,
                 );
                 self.terminal_output_delta.store(
-                    caps["_meta"]["terminal_output_delta"] == true && !v2,
+                    v2 || caps["_meta"]["terminal_output_delta"] == true,
                     Ordering::Relaxed,
                 );
                 self.subagents
@@ -2540,7 +2655,7 @@ impl Bridge {
                 } else {
                     async_tasks
                 };
-                self.async_tasks.store(async_tasks, Ordering::Relaxed);
+                self.async_tasks.store(v2 || async_tasks, Ordering::Relaxed);
                 let mut response = json!({"protocolVersion":1,"agentInfo":{"name":"agentworks-claude-acp","title":"Claude Agent","version":env!("CARGO_PKG_VERSION")},
                     "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true},
                         "sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{},"systemPrompt":{"mode":{"override":{}}}}},
@@ -2551,10 +2666,7 @@ impl Bridge {
                 }
                 if v2 {
                     response = json!({"protocolVersion":2,"info":response["agentInfo"],
-                        "capabilities":{"session":{"prompt":{"image":{},"embeddedContext":{}},"mcp":{"stdio":{},"http":{}},"delete":{},"additionalDirectories":{},"systemPrompt":{"mode":{"override":{}}}}},"authMethods":[]});
-                    if async_tasks {
-                        response["_meta"] = json!({"agentworks":{"asyncTasks":1}});
-                    }
+                        "capabilities":{"session":{"prompt":{"image":{},"embeddedContext":{}},"mcp":{"stdio":{},"http":{}},"delete":{},"fork":{},"additionalDirectories":{},"systemPrompt":{"mode":{"override":{}}}}},"authMethods":[]});
                 }
                 Ok(response)
             }
@@ -2770,6 +2882,9 @@ impl Bridge {
                 }
             }
 
+            "terminal/cancel" | "tool_call/cancel" if cx.is_v2() => {
+                self.cancel_entity(method, &p, cx).await
+            }
             "_session/async_task/stop" => {
                 let s = self.session(&p)?;
                 let task = field(&p, "asyncTaskId")?.to_owned();
@@ -2811,6 +2926,26 @@ impl Bridge {
         let cwd = roots[0].clone();
         if !Path::new(&cwd).is_dir() {
             return Err(invalid("cwd must be an existing directory"));
+        }
+        if method == "session/fork" {
+            if !p["cursorId"].is_null() {
+                return Err(invalid(
+                    "Cursor-based forks are not supported; use an explicit message boundary",
+                ));
+            }
+            let source = field(&p, "sessionId")?;
+            if self.is_subagent(source) {
+                return Err(invalid("Subagent sessions cannot be forked directly"));
+            }
+            if self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(source)
+                .is_some_and(|s| s.busy())
+            {
+                return Err(invalid("Cannot fork an active session"));
+            }
         }
         let requested = p["sessionId"].as_str().map(str::to_owned);
         let (id, resume) = match method {
@@ -2989,7 +3124,7 @@ impl Bridge {
 
 fn session_response(s: &Session) -> Value {
     let st = s.state.lock().unwrap();
-    json!({"sessionId":s.id,"configOptions":config_options(&st),"modes":{"currentModeId":st.mode,"availableModes":modes(st.allow_bypass).iter().map(|(id,name,description)|json!({"id":id,"name":name,"description":description})).collect::<Vec<_>>()}})
+    json!({"sessionId":s.id,"configOptions":config_options(&st),"availableCommands":commands(&st.commands,&st.terminal_commands),"modes":{"currentModeId":st.mode,"availableModes":modes(st.allow_bypass).iter().map(|(id,name,description)|json!({"id":id,"name":name,"description":description})).collect::<Vec<_>>()}})
 }
 fn modes(allow_bypass: bool) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut modes = vec![
@@ -3720,6 +3855,13 @@ fn replay(s: &Session, cx: &AgentConnection, bridge: &Bridge) -> Result<()> {
         };
         replay_history(&history, &gate, bridge)?;
         gate.finish()?;
+        // Replay uses scratch task state. Reassert current control capabilities
+        // and background membership only after historical replay has ended.
+        for (task, job) in &mut s.state.lock().unwrap().jobs {
+            if job.announced {
+                job.publish_v2(task, &[json!({})], cx)?;
+            }
+        }
         return Ok(());
     }
     replay_history(s, cx, bridge)
@@ -4231,6 +4373,7 @@ fn protocol_agent(bridge: Arc<Bridge>, v2: bool) -> impl ConnectTo<Client> {
                         .map(|mut value| {
                             if client.is_v2() {
                                 wire::config(&mut value, true);
+                                wire::commands(&mut value);
                                 if let Some(object) = value.as_object_mut() {
                                     object.remove("modes");
                                 }

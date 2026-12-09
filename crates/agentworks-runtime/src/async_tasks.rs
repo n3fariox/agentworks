@@ -42,6 +42,9 @@ pub struct StopResponse {
 }
 
 pub fn supported(initialize: &Value) -> bool {
+    if initialize["protocolVersion"] == 2 {
+        return true;
+    }
     let air = &initialize["_meta"]["jetbrains"]["air"];
     air["version"].as_u64().is_some_and(|v| v >= 1)
         && air["capabilities"]

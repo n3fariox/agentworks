@@ -153,6 +153,37 @@ test('messages and plans render once through reload with either ACP version',asy
 });
 
 
+test('Claude v2 standard terminals stream and background jobs stop through standard controls',async({page})=>{
+  const initial=await api('/api/settings');
+  async function save(settings){
+    const response=await fetch(base+'/api/settings',{method:'PUT',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify(settings)});
+    expect(response.ok,await response.clone().text()).toBeTruthy();
+  }
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  try{
+    await save({...initial,claudeAcpV2:true});
+    const s=await api('/api/sessions',{provider:'claude-rust',cwd:dir});await state(s.id,'idle');
+    await page.goto(base);await page.evaluate(id=>localStorage.setItem('agentworks-session',id),s.id);await page.reload();
+    await expect(page.locator('#provider-protocol')).toHaveText('v2');
+    await api('/api/sessions/'+s.id+'/prompt',{text:'fg-stream',requestId:'v2-stream'});await state(s.id,'idle');
+    let events=(await api('/api/sessions/'+s.id)).events;
+    expect(events.some(e=>e.kind==='acp'&&e.data.sessionUpdate==='terminal_output_chunk')).toBe(true);
+    expect(events.some(e=>e.kind==='acp'&&e.data._meta?.terminal_output?.data==='line1\nline2\nline3\nline4\n')).toBe(true);
+    await api('/api/sessions/'+s.id+'/prompt',{text:'background',requestId:'v2-background'});await state(s.id,'idle');
+    const panel=page.locator('#background-jobs');await expect(panel).toBeVisible();await panel.locator('summary').click();
+    await expect(panel.locator('.background-job')).toHaveCount(2);
+    const build=panel.locator('.background-job').filter({hasText:'Build'});
+    await expect(build).toContainText('/tmp/x y/tasks/b1.output');
+    await build.getByRole('button',{name:'Stop Build'}).click();await expect(build).toHaveCount(0);
+    await expect(page.locator('#messages')).toContainText('Background job · Build · stopped');
+    events=(await api('/api/sessions/'+s.id)).events;
+    expect(events.some(e=>e.kind==='acp'&&e.data.sessionUpdate==='state_update'&&e.data.background?.some(b=>b.type==='terminal'))).toBe(true);
+    expect(events.some(e=>e.kind==='acp'&&e.data.sessionUpdate?.startsWith('_agentworks/async_task_'))).toBe(false);
+    await page.reload();await expect(panel.locator('.background-job')).toHaveCount(1);
+    expect(errors).toEqual([]);
+  }finally{await save(initial);}
+});
+
 test('Claude ACP toggle applies to new and restarted sessions without restarting the service',async({page})=>{
   const initial=await api('/api/settings'),pid=server.pid;
   async function save(settings){
