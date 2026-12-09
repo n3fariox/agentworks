@@ -2096,7 +2096,14 @@ async fn guard(
     // Script execution remains restricted to bundled same-origin modules.
     // CAD importers use Emscripten bindings that generate JavaScript functions.
     // Allow evaluation only in the dedicated model frame, not in the app.
-    let csp = if model_frame {
+    let csp = if h
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value == "image/svg+xml")
+    {
+        // SVG files may also be navigated to directly. Isolate active content
+        // from the application origin while allowing styles and embedded images.
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    } else if model_frame {
         "default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' blob:; img-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'"
     } else if mermaid_frame {
         "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; font-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'"

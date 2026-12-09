@@ -162,6 +162,7 @@ fn read_bytes(path: &Path) -> Result<FileData, Error> {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "svg" => "image/svg+xml",
         "pdf" => "application/pdf",
         _ if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() => {
             "text/plain; charset=utf-8"
@@ -201,6 +202,7 @@ pub fn safe_mime(mime: &str) -> &'static str {
         "image/jpeg" => "image/jpeg",
         "image/gif" => "image/gif",
         "image/webp" => "image/webp",
+        "image/svg+xml" => "image/svg+xml",
         "application/pdf" => "application/pdf",
         "text/plain; charset=utf-8" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
@@ -221,6 +223,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agentworks-files-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         Temp(canonicalize(dir).unwrap())
+    }
+
+    #[test]
+    fn svg_preview_mime_is_preserved_for_local_and_worker_files() {
+        let t = temp();
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100000 80000\"/>";
+        std::fs::write(t.0.join("diagram.SVG"), svg).unwrap();
+        let data = read_in_location(&[t.0.clone()], &display(&t.0), "diagram.SVG").unwrap();
+        assert_eq!(data.mime, "image/svg+xml");
+        assert_eq!(data.bytes, svg);
+        assert_eq!(safe_mime(data.mime), "image/svg+xml");
+        assert_eq!(safe_mime("text/html"), "application/octet-stream");
     }
 
     #[test]

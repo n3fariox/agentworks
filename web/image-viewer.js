@@ -7,7 +7,10 @@ export function setupImageViewer(messages){
   const pointers=new Map();
   const draw=()=>{image.style.width=image.naturalWidth*scale+'px';image.style.height=image.naturalHeight*scale+'px';image.style.transform=`translate(${x}px, ${y}px)`;output.textContent=Math.round(scale*100)+'%';};
   function zoom(next,cx=viewport.clientWidth/2,cy=viewport.clientHeight/2){
-    next=Math.min(16,Math.max(.05,next));const ratio=next/scale;
+    // Large diagrams can fit below 5%. Keep that fitted scale reachable so
+    // the first zoom gesture never jumps abruptly past the whole diagram.
+    const minimum=Math.min(.05,viewport.clientWidth/image.naturalWidth,viewport.clientHeight/image.naturalHeight);
+    next=Math.min(64,Math.max(minimum,next));const ratio=next/scale;
     x=cx-(cx-x)*ratio;y=cy-(cy-y)*ratio;scale=next;draw();
   }
   function fit(){if(!image.naturalWidth)return;scale=Math.min(1,viewport.clientWidth/image.naturalWidth,viewport.clientHeight/image.naturalHeight);x=(viewport.clientWidth-image.naturalWidth*scale)/2;y=(viewport.clientHeight-image.naturalHeight*scale)/2;draw();}

@@ -147,7 +147,7 @@ export function createWorkspace(hooks){
       const path=localPath(link.getAttribute('href'),base);
       if(path!==null){link.href='#';link.onclick=event=>{event.preventDefault();openFile(file.location,path,side);};}else if(/^file:/i.test(link.getAttribute('href')||''))link.removeAttribute('href');else{link.target='_blank';link.rel='noopener noreferrer';}
     }
-    for(const img of node.querySelectorAll('img')){const path=localPath(img.getAttribute('src'),base);if(path!==null)img.src=fileUrl({...file,path});img.loading='lazy';}
+    for(const img of node.querySelectorAll('img')){const path=localPath(img.getAttribute('src'),base);if(path!==null)img.src=fileUrl({...file,path});img.loading='lazy';hooks.imageViewer.decorate(img);}
   }
   function renderPreview(file,side){
     const area=side?$('workspace-preview'):$('workspace-file-detail');area.replaceChildren();
