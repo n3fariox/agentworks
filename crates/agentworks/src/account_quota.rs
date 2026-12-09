@@ -32,6 +32,8 @@ pub fn family(provider: &str, model_provider: Option<&str>) -> String {
         "claude" | "claude-rust" => "claude".into(),
         "codex" | "codex-rust" => "codex".into(),
         "goose" => format!("goose/{}", model_provider.unwrap_or("default")),
+        // Like Goose, the account behind the harness is its model provider.
+        "harness" => format!("harness/{}", model_provider.unwrap_or("default")),
         other => other.into(),
     }
 }
@@ -357,6 +359,8 @@ mod tests {
         assert_eq!(family("claude-rust", None), family("claude", None));
         assert_eq!(family("codex-rust", Some("x")), "codex");
         assert_eq!(family("goose", Some("work")), "goose/work");
+        assert_eq!(family("harness", Some("work")), "harness/work");
+        assert_eq!(family("harness", None), "harness/default");
         assert_ne!(family("goose", Some("work")), family("goose", None));
     }
 

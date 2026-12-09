@@ -112,6 +112,7 @@ async fn run(args: Args) -> Result<(), String> {
         let mut out = std::io::stdout();
         while let Some(update) = received.recv().await {
             match update {
+                Update::MessageStart { .. } => {}
                 Update::Model(Event::Text(text)) => print!("{text}"),
                 Update::Model(Event::Reasoning(text)) => eprint!("\x1b[2m{text}\x1b[0m"),
                 Update::Model(Event::ToolCall { name }) => eprintln!("\n→ {name}"),

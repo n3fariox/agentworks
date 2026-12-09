@@ -167,7 +167,8 @@ export function antigravityWindows(state,now=Date.now()){
 export function quotaFamily(provider,modelProvider){
   if(provider==='claude'||provider==='claude-rust')return 'claude';
   if(provider==='codex'||provider==='codex-rust')return 'codex';
-  return provider==='goose'?`goose/${modelProvider||'default'}`:provider;
+  // Goose and the Agentworks harness reach models through a provider profile: the account.
+  return provider==='goose'||provider==='harness'?`${provider}/${modelProvider||'default'}`:provider;
 }
 export function quotaKey(hostId,family){return JSON.stringify([hostId||'local',family]);}
 

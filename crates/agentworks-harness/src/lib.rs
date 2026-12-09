@@ -9,5 +9,6 @@ pub mod history;
 pub mod mcp;
 pub mod project;
 pub mod provider;
+pub mod quota;
 pub mod tasks;
 pub mod tools;

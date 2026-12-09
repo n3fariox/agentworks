@@ -16,9 +16,11 @@ use rig_core::{
     },
     driver::DynModel,
     error::ProviderError,
+    http_client::{DynHttpClient, Exchange, HttpMiddleware},
     operation::Completion,
     providers::{openai::OpenAIConfig, registry::ConnectOptions},
     streaming::{Item as StreamItem, PartKind, StreamEvent},
+    wasm_compat::WasmBoxedFuture,
 };
 use serde_json::Value;
 use std::{
@@ -75,6 +77,8 @@ pub struct TurnRequest<'a> {
     pub max_tokens: Option<u64>,
     /// Routes the provider's prompt cache; stable for a session.
     pub cache_key: Option<&'a str>,
+    /// The id the reply gets.
+    pub message_id: &'a str,
 }
 
 /// What streams out of a reply while it is produced.
@@ -232,6 +236,34 @@ pub struct Connection {
     pub account_id: Option<String>,
     /// An OpenAI-compatible or self-hosted endpoint.
     pub base_url: Option<String>,
+    /// Called with every reply's headers, such as ChatGPT's rate limits.
+    pub on_response: Option<ResponseObserver>,
+}
+
+/// Something that reads response headers.
+#[derive(Clone)]
+pub struct ResponseObserver(pub Arc<dyn Fn(&http::HeaderMap) + Send + Sync>);
+
+impl fmt::Debug for ResponseObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ResponseObserver")
+    }
+}
+
+/// Rig HTTP middleware that hands each reply's headers to an observer,
+/// errors (such as a 429's) included, before the body is read.
+struct Observe(ResponseObserver);
+
+impl HttpMiddleware for Observe {
+    fn after_response<'a>(
+        &'a self,
+        _exchange: Exchange<'a>,
+        _status: http::StatusCode,
+        headers: &'a http::HeaderMap,
+    ) -> WasmBoxedFuture<'a, rig_core::http_client::Result<()>> {
+        (self.0.0)(headers);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// A model a session can pick.
@@ -303,7 +335,11 @@ impl RigModel {
     /// `chatgpt/gpt-5.5`, `ollama/llama3`, ...), with keys from the environment
     /// unless `connection` supplies them.
     pub fn connect(reference: &str, connection: &Connection) -> Result<Self, Error> {
-        let mut options = ConnectOptions::new().http(rig_reqwest::ReqwestClient::default());
+        let mut http = DynHttpClient::new(rig_reqwest::ReqwestClient::default());
+        if let Some(observer) = &connection.on_response {
+            http = http.with_middleware(Observe(observer.clone()));
+        }
+        let mut options = ConnectOptions::new().http(http);
         if let Some(key) = &connection.api_key {
             options = options.api_key(key.clone());
         }
@@ -377,6 +413,7 @@ impl ModelPort for RigModel {
         request: &TurnRequest<'_>,
         events: UnboundedSender<Event>,
     ) -> Result<BoxFuture<'static, Result<Reply, Error>>, Error> {
+        let message_id = request.message_id.to_owned();
         let request = build_request(request, self.cache, self.cache_key)?;
         let mut stream = self.model.stream(request).map_err(provider_error)?;
         Ok(Box::pin(async move {
@@ -420,7 +457,11 @@ impl ModelPort for RigModel {
                 None => None,
             };
             Ok(Reply {
-                item: Item::Assistant { parts, native },
+                item: Item::Assistant {
+                    id: message_id,
+                    parts,
+                    native,
+                },
                 usage,
                 finish,
             })
@@ -536,7 +577,7 @@ fn to_messages(system: &str, items: &[Item]) -> Result<Vec<Arc<Message>>, Error>
                 results.push(UserContent::ToolResult(result));
             }
             Item::Session { .. } | Item::Settings { .. } => {}
-            Item::Assistant { parts, native } => {
+            Item::Assistant { parts, native, .. } => {
                 flush(&mut messages, &mut results, &mut texts);
                 messages.push(Arc::new(assistant_message(parts, native.as_ref())?));
             }
@@ -584,6 +625,7 @@ mod tests {
                 text: "list".into(),
             },
             Item::Assistant {
+                id: String::new(),
                 parts: vec![
                     Part::Reasoning { text: "hmm".into() },
                     Part::ToolCall {
@@ -697,6 +739,7 @@ mod tests {
         let items = vec![
             Item::User { text: "hi".into() },
             Item::Assistant {
+                id: String::new(),
                 parts: vec![Part::Text {
                     text: "edited".into(),
                 }],

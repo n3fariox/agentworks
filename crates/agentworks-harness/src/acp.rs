@@ -11,7 +11,8 @@ use crate::{
     history::{History, Item, Part},
     mcp::McpServers,
     project::{Homes, Project},
-    provider::{self, Connection, Effort, Event, Finish, ModelInfo, RigModel},
+    provider::{self, Connection, Effort, Event, Finish, ModelInfo, ResponseObserver, RigModel},
+    quota::Quota,
     tasks::{Event as TaskEvent, Tasks},
     tools::{self, Tools},
 };
@@ -191,6 +192,8 @@ struct Server {
     settings: Settings,
     /// The client takes AIR `asyncTasks` updates.
     async_tasks: AtomicBool,
+    /// ChatGPT subscription limits seen in replies; one account per process.
+    quota: Arc<Mutex<Quota>>,
     models: Vec<ModelInfo>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
@@ -258,6 +261,7 @@ impl Server {
             }
             "session/new" => self.new_session(&params, cx).await,
             "session/load" => self.load_session(&params, cx).await,
+            "session/fork" => self.fork_session(&params, cx).await,
             "session/list" => self.list_sessions(&params),
             "session/prompt" => self.prompt(&params, cx).await,
             "session/set_config_option" => self.set_config_option(&params).await,
@@ -281,7 +285,7 @@ impl Server {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
-                    "sessionCapabilities": {"list": {}, "close": {}, "systemPrompt": {}},
+                    "sessionCapabilities": {"list": {}, "close": {}, "fork": {}, "systemPrompt": {}},
                 },
                 "agentInfo": {"name": "agentworks-harness", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": [],
@@ -396,6 +400,33 @@ impl Server {
         Ok(response)
     }
 
+    /// A new session whose history is the parent's up to and including the
+    /// reply the client names (`_meta.jetbrains.air.fork.messageId`), or all
+    /// of it. The parent is only read.
+    async fn fork_session(&self, params: &Value, cx: &ConnectionTo<Client>) -> Result<Value> {
+        let source = field(params, "sessionId")?;
+        let cwd = absolute_dir(field(params, "cwd")?)?;
+        let path = self.history_path(source)?;
+        if !path.is_file() {
+            return Err(Error::resource_not_found(Some(source.to_owned())));
+        }
+        let parent = History::open(&path).map_err(failure)?;
+        let message = params["_meta"]["jetbrains"]["air"]["fork"]["messageId"].as_str();
+        let items = fork_items(parent.items(), message).ok_or_else(|| {
+            invalid(format!(
+                "Reply {} is not in session {source}",
+                message.unwrap_or_default()
+            ))
+        })?;
+        self.default_model()?;
+        Instructions::parse(&params["systemPrompt"])?;
+        let mut child = History::create_in(&self.sessions_dir(), &cwd).map_err(failure)?;
+        for item in items {
+            child.push(item.clone()).map_err(failure)?;
+        }
+        self.open(child, cwd, params, cx).await
+    }
+
     fn list_sessions(&self, params: &Value) -> Result<Value> {
         let cwd = params["cwd"].as_str().map(PathBuf::from);
         let mut found = Vec::new();
@@ -499,6 +530,10 @@ impl Server {
             if connection.api_key.is_none() {
                 return Err(Error::auth_required().data("Agentworks returned no ChatGPT token"));
             }
+            let quota = self.quota.clone();
+            connection.on_response = Some(ResponseObserver(Arc::new(move |headers| {
+                quota.lock().unwrap().observe(headers);
+            })));
         }
         RigModel::connect(reference, &connection).map_err(failure)
     }
@@ -534,9 +569,17 @@ impl Server {
         let forward = {
             let cx = cx.clone();
             let id = id.clone();
+            let quota = self.quota.clone();
             tokio::spawn(async move {
+                let mut message = None;
                 while let Some(update) = received.recv().await {
-                    for update in live(&update) {
+                    if let Update::MessageStart { id } = &update {
+                        message = Some(id.clone());
+                    }
+                    for mut update in live(&update, message.as_deref()) {
+                        if update["sessionUpdate"] == "usage_update" {
+                            quota.lock().unwrap().attach(&mut update);
+                        }
                         if send_update(&cx, &id, update).is_err() {
                             return;
                         }
@@ -591,6 +634,19 @@ fn send_update(cx: &ConnectionTo<Client>, id: &str, update: Value) -> Result<()>
 const MAX_IMAGES: usize = 8;
 /// The longest base64 image accepted: about 20 MB of image.
 const MAX_IMAGE_BASE64: usize = 27 * 1024 * 1024;
+
+/// The items a fork copies: after the session line, through the reply
+/// `message` (the last with that id), or everything when none is named.
+/// `None` when the reply is not there.
+fn fork_items<'a>(items: &'a [Item], message: Option<&str>) -> Option<&'a [Item]> {
+    let Some(message) = message else {
+        return Some(&items[1..]);
+    };
+    let at = items.iter().rposition(
+        |item| matches!(item, Item::Assistant { id, .. } if !id.is_empty() && id == message),
+    )?;
+    Some(&items[1..=at])
+}
 
 /// The prompt's text and images. Embedded text resources are inlined; links
 /// are passed as references for the model to open.
@@ -759,11 +815,26 @@ fn task_updates(event: &TaskEvent) -> Vec<Value> {
     }
 }
 
-/// A live turn update as ACP session updates.
-fn live(update: &Update) -> Vec<Value> {
+/// A reply's text chunk, named by the reply's id when it has one.
+fn message_chunk(kind: &str, text: &str, message: Option<&str>) -> Value {
+    let mut chunk = text_chunk(kind, text);
+    if let Some(id) = message.filter(|id| !id.is_empty()) {
+        chunk["messageId"] = json!(id);
+    }
+    chunk
+}
+
+/// A live turn update as ACP session updates; `message` is the id of the
+/// reply being streamed.
+fn live(update: &Update, message: Option<&str>) -> Vec<Value> {
     match update {
-        Update::Model(Event::Text(text)) => vec![text_chunk("agent_message_chunk", text)],
-        Update::Model(Event::Reasoning(text)) => vec![text_chunk("agent_thought_chunk", text)],
+        Update::MessageStart { .. } => vec![],
+        Update::Model(Event::Text(text)) => {
+            vec![message_chunk("agent_message_chunk", text, message)]
+        }
+        Update::Model(Event::Reasoning(text)) => {
+            vec![message_chunk("agent_thought_chunk", text, message)]
+        }
         Update::Model(Event::ToolCall { .. }) => vec![],
         Update::ToolStart {
             id,
@@ -807,11 +878,11 @@ fn live(update: &Update) -> Vec<Value> {
 fn replay(item: &Item) -> Vec<Value> {
     match item {
         Item::User { text } => vec![text_chunk("user_message_chunk", text)],
-        Item::Assistant { parts, .. } => parts
+        Item::Assistant { id, parts, .. } => parts
             .iter()
             .map(|part| match part {
-                Part::Text { text } => text_chunk("agent_message_chunk", text),
-                Part::Reasoning { text } => text_chunk("agent_thought_chunk", text),
+                Part::Text { text } => message_chunk("agent_message_chunk", text, Some(id)),
+                Part::Reasoning { text } => message_chunk("agent_thought_chunk", text, Some(id)),
                 Part::ToolCall {
                     id,
                     name,
@@ -879,6 +950,7 @@ pub async fn run_with(settings: Settings) -> Result<()> {
     let server = Arc::new(Server {
         settings,
         async_tasks: AtomicBool::new(false),
+        quota: Arc::default(),
         models,
         sessions: Mutex::default(),
     });
@@ -980,6 +1052,7 @@ mod tests {
             },
             Item::User { text: "hi".into() },
             Item::Assistant {
+                id: String::new(),
                 parts: vec![
                     Part::Reasoning {
                         text: "think".into(),
@@ -1030,12 +1103,12 @@ mod tests {
             cost: Some(0.5),
             ..Default::default()
         });
-        let update = live(&Update::Meter(meter.clone()));
+        let update = live(&Update::Meter(meter.clone()), None);
         assert_eq!(update[0]["used"], 100);
         assert_eq!(update[0]["size"], 1000);
         assert_eq!(update[0]["cost"]["amount"], 0.5);
         meter.record(&provider::Usage::default());
-        let update = live(&Update::Meter(meter));
+        let update = live(&Update::Meter(meter), None);
         assert!(update[0].get("cost").is_none());
     }
 
@@ -1094,9 +1167,57 @@ mod tests {
     }
 
     #[test]
+    fn forks_copy_through_the_named_reply() {
+        let reply = |id: &str, text: &str| Item::Assistant {
+            id: id.into(),
+            parts: vec![Part::Text { text: text.into() }],
+            native: None,
+        };
+        let items = [
+            Item::Session {
+                id: "parent".into(),
+                cwd: None,
+            },
+            Item::User { text: "one".into() },
+            reply("m1", "first"),
+            Item::Note {
+                text: "[meter]".into(),
+            },
+            Item::User { text: "two".into() },
+            reply("m2", "second"),
+        ];
+        let first = fork_items(&items, Some("m1")).unwrap();
+        assert_eq!(first, &items[1..3]);
+        assert_eq!(fork_items(&items, Some("m2")).unwrap(), &items[1..]);
+        assert_eq!(fork_items(&items, None).unwrap(), &items[1..]);
+        assert_eq!(fork_items(&items, Some("missing")), None);
+        // Replies from before ids existed cannot be named.
+        assert_eq!(fork_items(&items, Some("")), None);
+    }
+
+    #[test]
+    fn replies_name_their_chunks() {
+        let item = Item::Assistant {
+            id: "m1".into(),
+            parts: vec![
+                Part::Reasoning { text: "hm".into() },
+                Part::Text { text: "hi".into() },
+            ],
+            native: None,
+        };
+        let updates = replay(&item);
+        assert!(updates.iter().all(|u| u["messageId"] == "m1"));
+        let live_chunk = live(&Update::Model(Event::Text("hi".into())), Some("m2"));
+        assert_eq!(live_chunk[0]["messageId"], "m2");
+        let unnamed = live(&Update::Model(Event::Text("hi".into())), None);
+        assert!(unnamed[0].get("messageId").is_none());
+    }
+
+    #[test]
     fn session_ids_cannot_leave_the_sessions_directory() {
         let server = Server {
             async_tasks: AtomicBool::new(false),
+            quota: Arc::default(),
             settings: Settings {
                 home: PathBuf::from("/h"),
                 managed_chatgpt: false,
