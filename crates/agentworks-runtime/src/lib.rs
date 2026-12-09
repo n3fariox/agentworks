@@ -18,3 +18,4 @@ pub mod subagents;
 pub mod codex_auth;
 
 pub mod antigravity;
+pub mod hermes;

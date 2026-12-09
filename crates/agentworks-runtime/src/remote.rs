@@ -97,7 +97,7 @@ const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// earlier, such as output from the remote shell's startup files, is skipped.
 pub const READY: &str = "agentworks worker ready";
 const MAX_PREAMBLE: usize = 64 * 1024;
-pub const PROVIDERS: [&str; 9] = [
+pub const PROVIDERS: [&str; 11] = [
     "demo",
     "claude",
     "claude-rust",
@@ -107,6 +107,8 @@ pub const PROVIDERS: [&str; 9] = [
     "antigravity",
     "goose",
     "harness",
+    "hermes",
+    "hermes-managed",
 ];
 const PING_EVERY: Duration = Duration::from_secs(15);
 const SILENCE_LIMIT: Duration = Duration::from_secs(45);
@@ -1185,6 +1187,7 @@ fn known_providers(message: &Value) -> Vec<&'static str> {
         .flatten()
         .filter_map(Value::as_str)
         .filter_map(|p| PROVIDERS.iter().copied().find(|known| *known == p))
+        .filter(|p| !crate::provider::local_only(p))
         .collect()
 }
 

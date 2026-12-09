@@ -1171,6 +1171,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         )
         .route(
+            "/hermes-settings.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/hermes-settings.js"),
+                )
+            }),
+        )
+        .route(
             "/background-jobs.js",
             get(|| async {
                 (
@@ -1899,6 +1908,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/model-providers/{id}/auth/events",
             get(terminal::provider_auth_events),
         )
+        .route("/api/hermes/{id}/status", get(terminal::hermes_status))
+        .route(
+            "/api/hermes/{id}/auth",
+            post(terminal::open_hermes_auth).delete(terminal::stop_hermes_auth),
+        )
+        .route(
+            "/api/hermes/{id}/auth/events",
+            get(terminal::hermes_auth_events),
+        )
         .route(
             "/api/model-providers/{id}/codex-auth",
             post(codex_oauth::start)
@@ -2174,15 +2192,20 @@ async fn status(State(app): State<App>) -> Json<Value> {
         {"id":"goose","name":"Goose · embedded","installed":true,"keyPresent":true,"authMode":"configured"},
         {"id":"harness","name":"Agentworks harness (experimental)","installed":true,"keyPresent":true,"authMode":"configured"},
         {"id":"antigravity","name":"Antigravity","installed":installed("antigravity"),"keyPresent":true,"authMode":"existing"},
-        {"id":"opencode","name":"OpenCode","installed":installed("opencode"),"keyPresent":true}
+        {"id":"opencode","name":"OpenCode","installed":installed("opencode"),"keyPresent":true},
+        {"id":"hermes","name":"Hermes · System","installed":installed("hermes"),"keyPresent":true,"authMode":"configured"},
+        {"id":"hermes-managed","name":"Hermes · Managed","installed":installed("hermes-managed"),"keyPresent":true,"authMode":"configured"}
     ]});
     status["features"] = json!({"modelViewer": cfg!(feature = "model-viewer")});
     status["build"] = json!(agentworks_runtime::remote::BUILD);
     let hidden = defaults.hidden_providers.unwrap_or_default();
+    let shown = defaults.shown_providers.unwrap_or_default();
     for p in status["providers"].as_array_mut().unwrap() {
         let id = p["id"].as_str().unwrap_or_default().to_string();
         p["roles"] = json!(roles::supported(&id));
-        p["hidden"] = json!(hidden.contains(&id));
+        p["hidden"] = json!(agentworks_runtime::provider::hidden(&id, &hidden, &shown));
+        p["optIn"] = json!(agentworks_runtime::provider::OPT_IN.contains(&id.as_str()));
+        p["localOnly"] = json!(agentworks_runtime::provider::local_only(&id));
     }
     Json(status)
 }
@@ -2234,7 +2257,7 @@ async fn get_settings(State(app): State<App>) -> Json<Value> {
     let roots = effective_roots(&app);
     let settings = app.catalog.lock().unwrap().data.settings.clone();
     Json(
-        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"gooseToolLabels":settings.goose_tool_labels.unwrap_or(false),"claudeAcpV2":agentworks_runtime::acp::claude_v2_enabled(),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default(),"sessionMcpServers":settings.session_mcp_servers.unwrap_or_default()}),
+        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"gooseToolLabels":settings.goose_tool_labels.unwrap_or(false),"claudeAcpV2":agentworks_runtime::acp::claude_v2_enabled(),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"shownProviders":settings.shown_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default(),"sessionMcpServers":settings.session_mcp_servers.unwrap_or_default()}),
     )
 }
 
@@ -2393,6 +2416,13 @@ async fn save_settings(State(app): State<App>, Json(mut settings): Json<Settings
     }) {
         return Err(fail(StatusCode::BAD_REQUEST, "Unknown harness"));
     }
+    if settings.shown_providers.as_ref().is_some_and(|shown| {
+        shown
+            .iter()
+            .any(|p| !agentworks_runtime::provider::OPT_IN.contains(&p.as_str()))
+    }) {
+        return Err(fail(StatusCode::BAD_REQUEST, "Unknown opt-in harness"));
+    }
     if let Some(routing) = settings.session_routing.as_mut() {
         routing::validate_settings(routing)?;
     }
@@ -2429,6 +2459,10 @@ async fn save_settings(State(app): State<App>, Json(mut settings): Json<Settings
             .hidden_providers
             .take()
             .or(current.hidden_providers.clone());
+        settings.shown_providers = settings
+            .shown_providers
+            .take()
+            .or(current.shown_providers.clone());
         settings.session_routing = settings
             .session_routing
             .take()
@@ -3721,6 +3755,9 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
                 }
                 "opencode" => {
                     "OpenCode is not installed on PATH. Set AGENTWORKS_OPENCODE_PATH if needed."
+                }
+                "hermes" | "hermes-managed" => {
+                    "Hermes is not installed on PATH. Install Hermes Agent or set AGENTWORKS_HERMES_PATH."
                 }
                 "codex" | "codex-rust" => {
                     "Native Codex is not installed on PATH. Install Codex or set CODEX_PATH."

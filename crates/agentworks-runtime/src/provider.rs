@@ -55,7 +55,25 @@ pub fn cli_provider(provider: &str) -> &str {
     match provider {
         "codex-rust" => "codex",
         "claude-rust" => "claude",
+        "hermes-managed" => "hermes",
         _ => provider,
+    }
+}
+
+/// Harnesses that start only on the Agentworks host: remote workers neither
+/// advertise nor spawn them.
+pub const LOCAL_ONLY: [&str; 2] = ["hermes", "hermes-managed"];
+pub fn local_only(provider: &str) -> bool {
+    LOCAL_ONLY.contains(&provider)
+}
+/// Harnesses hidden until enabled in Settings, unlike the rest, which are shown
+/// until hidden.
+pub const OPT_IN: [&str; 2] = ["hermes", "hermes-managed"];
+pub fn hidden(provider: &str, hidden: &[String], shown: &[String]) -> bool {
+    if OPT_IN.contains(&provider) {
+        !shown.iter().any(|p| p == provider)
+    } else {
+        hidden.iter().any(|p| p == provider)
     }
 }
 /// `claude` and `codex` once named the npm adapters. Sessions saved with them keep
@@ -119,6 +137,69 @@ pub fn antigravity_path() -> Option<PathBuf> {
     }
     find_executable(Path::new("agy"), std::env::var_os("PATH").as_deref())
 }
+pub fn hermes_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("AGENTWORKS_HERMES_PATH") {
+        return Some(PathBuf::from(path)).filter(|p| p.is_file());
+    }
+    find_executable(Path::new("hermes"), std::env::var_os("PATH").as_deref())
+}
+/// The Hermes home Agentworks owns for `hermes-managed`. `hermes` uses the
+/// user's own home (`HERMES_HOME` or `~/.hermes`) untouched.
+pub fn managed_hermes_home() -> PathBuf {
+    let home = runtime_root().join(".agentworks/hermes");
+    if home.is_absolute() {
+        home
+    } else {
+        std::env::current_dir()
+            .expect("working directory")
+            .join(home)
+    }
+}
+/// Settings Agentworks keeps in the managed Hermes home. Borrowing would let
+/// Hermes refresh the Claude and Codex CLI logins, whose refresh tokens rotate,
+/// and log out the sessions Agentworks runs on them. The idle exit stops the
+/// home's auto-started gateway daemon soon after its last session ends.
+const MANAGED_HERMES_SETTINGS: [(&str, &str, &str); 2] = [
+    (
+        "auth.adopt_external_logins",
+        "false",
+        "adopt_external_logins: false",
+    ),
+    (
+        "gateway.unmanaged_idle_exit_seconds",
+        "60",
+        "unmanaged_idle_exit_seconds:",
+    ),
+];
+/// Applies [`MANAGED_HERMES_SETTINGS`] through `hermes config set`, which keeps
+/// the rest of the file. Settings already present (an idle exit the user tuned
+/// included) cost no process.
+fn prepare_managed_hermes() -> std::io::Result<()> {
+    let home = managed_hermes_home();
+    std::fs::create_dir_all(&home)?;
+    let config = std::fs::read_to_string(home.join("config.yaml")).unwrap_or_default();
+    let program = hermes_path().unwrap_or_else(|| "hermes".into());
+    for (key, value, present) in MANAGED_HERMES_SETTINGS {
+        if config
+            .lines()
+            .any(|line| line.trim_start().starts_with(present))
+        {
+            continue;
+        }
+        let output = std::process::Command::new(&program)
+            .args(["config", "set", key, value])
+            .env("HERMES_HOME", &home)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!(
+                "Could not set {key} in the managed Hermes home: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    }
+    Ok(())
+}
 pub fn installed(provider: &str) -> bool {
     if matches!(cli_provider(provider), "codex" | "claude") {
         if acp_override().is_some() {
@@ -141,6 +222,7 @@ pub fn installed(provider: &str) -> bool {
         "goose" => cfg!(feature = "goose"),
         "opencode" => opencode_path().is_some(),
         "antigravity" => antigravity_path().is_some(),
+        "hermes" | "hermes-managed" => hermes_path().is_some(),
         _ => false,
     }
 }
@@ -170,6 +252,7 @@ pub const SERVICE_ENVIRONMENT: &[&str] = &[
     "AGENTWORKS_RESTART_REQUEST",
     "AGENTWORKS_OPENCODE_PATH",
     "AGENTWORKS_ANTIGRAVITY_PATH",
+    "AGENTWORKS_HERMES_PATH",
     "AGENTWORKS_MCP_ENDPOINT",
     "AGENTWORKS_MCP_ENDPOINT_FILE",
     "AGENTWORKS_MCP_TOKEN",
@@ -241,6 +324,16 @@ pub fn agent_config(provider: &str, api_key_mode: bool, host_profile: bool) -> A
             .arg("acp")
             .env("GEMINI_API_KEY", "")
             .env("GOOGLE_API_KEY", "")
+    } else if cli_provider(provider) == "hermes" {
+        // Hermes owns provider authentication. The system entry keeps the user's
+        // home, and with it their Hermes memory, skills and sessions.
+        let config =
+            AcpAgentConfig::new(hermes_path().unwrap_or_else(|| "hermes".into())).arg("acp");
+        if provider == "hermes-managed" {
+            config.env("HERMES_HOME", managed_hermes_home().to_string_lossy())
+        } else {
+            config
+        }
     } else if provider == "opencode" {
         let home = runtime_root().join(".agentworks/opencode");
         let mut config =
@@ -307,7 +400,13 @@ pub fn prepare(provider: &str) -> std::io::Result<()> {
         for dir in ["data", "cache", "state", "config"] {
             std::fs::create_dir_all(runtime_root().join(".agentworks/opencode").join(dir))?;
         }
-    } else if !matches!(provider, "demo" | "goose" | "harness" | "antigravity") && use_api_key() {
+    } else if provider == "hermes-managed" {
+        prepare_managed_hermes()?;
+    } else if !matches!(
+        provider,
+        "demo" | "goose" | "harness" | "antigravity" | "hermes"
+    ) && use_api_key()
+    {
         std::fs::create_dir_all(
             runtime_root()
                 .join(".agentworks")
@@ -436,12 +535,47 @@ mod tests {
         }
     }
     #[test]
+    fn hermes_system_keeps_the_user_home_and_managed_uses_its_own() {
+        let system = agent_config("hermes", false, false);
+        assert_eq!(system.arguments(), &["acp"]);
+        assert!(!system.environment().contains_key("HERMES_HOME"));
+        assert!(
+            system
+                .removed_environment()
+                .contains("AGENTWORKS_HERMES_PATH")
+        );
+        let managed = agent_config("hermes-managed", true, false);
+        assert_eq!(managed.arguments(), &["acp"]);
+        assert_eq!(
+            managed.environment().get("HERMES_HOME").map(PathBuf::from),
+            Some(managed_hermes_home())
+        );
+        assert!(managed_hermes_home().ends_with(".agentworks/hermes"));
+        assert_eq!(cli_provider("hermes-managed"), "hermes");
+    }
+    #[test]
+    fn hermes_is_local_only_and_opt_in() {
+        for provider in ["hermes", "hermes-managed"] {
+            assert!(local_only(provider));
+            assert!(hidden(provider, &[], &[]));
+            assert!(!hidden(provider, &[], &[provider.into()]));
+            // The opt-out list does not reveal or hide an opt-in harness.
+            assert!(hidden(provider, &[provider.into()], &[]));
+        }
+        assert!(!local_only("opencode"));
+        assert!(!hidden("opencode", &[], &[]));
+        assert!(hidden("opencode", &["opencode".into()], &[]));
+        assert!(!hidden("opencode", &[], &["opencode".into()]));
+    }
+    #[test]
     fn every_harness_withholds_service_configuration() {
         for provider in [
             "demo",
             "goose",
             "opencode",
             "antigravity",
+            "hermes",
+            "hermes-managed",
             "claude",
             "codex-rust",
         ] {

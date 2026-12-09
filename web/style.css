@@ -572,15 +572,21 @@ dialog.image-viewer{width:96vw;max-width:96vw;height:92dvh;max-height:92dvh;padd
 .directory-current{min-width:0;overflow-wrap:anywhere;color:var(--muted);font-size:12px}
 @media(max-width:600px){.directory-field{flex-wrap:wrap}.directory-field input{flex-basis:100%;order:-1}}
 
-#provider-auth-terminal{position:relative;margin-top:20px;padding:12px;border:1px solid var(--border);border-radius:8px;min-width:0}
-#provider-auth-surface{height:320px;position:relative;overflow:hidden;background:#101218;margin-top:12px}
-#provider-auth-surface.terminal-readonly{overflow:auto}
-#provider-auth-cell-measure{position:absolute;visibility:hidden;pointer-events:none;font:14px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace}
+#provider-auth-terminal,#hermes-auth-terminal{position:relative;margin-top:20px;padding:12px;border:1px solid var(--border);border-radius:8px;min-width:0}
+#provider-auth-surface,#hermes-auth-surface{height:320px;position:relative;overflow:hidden;background:#101218;margin-top:12px}
+#provider-auth-surface.terminal-readonly,#hermes-auth-surface.terminal-readonly{overflow:auto}
+#provider-auth-cell-measure,#hermes-auth-cell-measure{position:absolute;visibility:hidden;pointer-events:none;font:14px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace}
 
 #codex-oauth{margin-top:20px;padding:12px;border:1px solid var(--border);border-radius:8px}#codex-oauth a{margin-right:16px}
 
 .model-provider-auth-status[data-signed-in="true"]{color:var(--green)}
 .model-provider-auth-status[data-signed-in="false"]{color:#ddb878}
+/* Hermes harness status: one compact line per fact, sign-in controls on one row. */
+.hermes-status{margin:4px 0 0;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.hermes-status [data-ok="true"]{color:var(--green)}
+.hermes-status [data-ok="false"]{color:#ddb878}
+.hermes-signin{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.hermes-signin select{flex:1 1 180px;min-width:0}
 
 /* Syntax palettes are independent of the application chrome and diff status colors. */
 body[data-code-theme=monokai]{--syntax-keyword:#f92672;--syntax-string:#e6db74;--syntax-number:#ae81ff;--syntax-comment:#a6a28c;--syntax-bg:#272822;--syntax-text:#f8f8f2}

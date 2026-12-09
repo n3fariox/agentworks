@@ -659,6 +659,13 @@ pub async fn run(
             tracing::info!(elapsed_ms = ms(step), "Read the login environment");
             login
         };
+        if s.provider == "hermes-managed" {
+            s.startup("Preparing the managed Hermes home");
+            tokio::task::spawn_blocking(|| agentworks_runtime::provider::prepare("hermes-managed"))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+        }
         s.startup("Starting the agent");
         let mut vars = secrets.vars.clone();
         vars.extend(

@@ -285,6 +285,26 @@ mod tests {
     }
 
     #[test]
+    fn hermes_mcp_tool_names_become_server_and_tool() {
+        let mut t = tracker();
+        let call = json!({"sessionUpdate":"tool_call","toolCallId":"a",
+            "title":"mcp__editor_agentworks_b2502912__send_message","rawInput":{"to":"orchestrator"}});
+        assert_eq!(
+            t.update("s", "hermes", "/p", 1, &call, None).unwrap()["data"]["header"],
+            "agentworks · send_message"
+        );
+        // Server names keep their own underscores; other titles are untouched.
+        let nested = json!({"sessionUpdate":"tool_call","toolCallId":"b",
+            "title":"mcp__editor_my_server_0a1b2c3d__probe_ping","rawInput":{}});
+        assert_eq!(
+            t.update("s", "hermes", "/p", 2, &nested, None).unwrap()["data"]["header"],
+            "my_server · probe_ping"
+        );
+        let plain = json!({"sessionUpdate":"tool_call","toolCallId":"c","title":"mcp__agentworks__send_message","rawInput":{}});
+        assert!(t.update("s", "claude", "/p", 3, &plain, None).is_none());
+    }
+
+    #[test]
     fn goose_generated_labels_replace_command_headers() {
         let mut t = tracker();
         let command = "cd /p && cargo test --workspace";

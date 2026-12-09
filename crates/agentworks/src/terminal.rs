@@ -450,3 +450,94 @@ pub async fn provider_auth_events(
         None => (StatusCode::NOT_FOUND, "Start sign-in first").into_response(),
     }
 }
+
+/// Hermes harnesses run only on this server, so their status and sign-in are local.
+fn hermes_harness(id: &str) -> std::result::Result<(), (StatusCode, String)> {
+    if matches!(id, "hermes" | "hermes-managed") {
+        Ok(())
+    } else {
+        Err(fail(StatusCode::NOT_FOUND, "Not a Hermes harness"))
+    }
+}
+/// One sign-in terminal per harness and Hermes provider.
+fn hermes_auth_key(id: &str, provider: &str) -> String {
+    format!("hermes-auth:{id}:{provider}")
+}
+pub async fn hermes_status(Path(id): Path<String>) -> crate::ApiResult {
+    hermes_harness(&id)?;
+    let status = tokio::task::spawn_blocking(move || agentworks_runtime::hermes::status(&id))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(status))
+}
+#[derive(Deserialize)]
+pub struct HermesAuthQuery {
+    provider: String,
+}
+pub async fn open_hermes_auth(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<HermesAuthQuery>,
+    Json(request): Json<OpenRequest>,
+) -> crate::ApiResult {
+    let _run = app.run_lock.lock().await;
+    hermes_harness(&id)?;
+    let key = hermes_auth_key(&id, &query.provider);
+    if STOPPING.load(Ordering::Acquire) {
+        return Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The service is stopping",
+        ));
+    }
+    // A running sign-in is reattached; a finished one is replaced, so Sign in
+    // always leads somewhere live instead of to an old transcript.
+    if let Some(handle) = registry().lock().unwrap().get(&key)
+        && !handle.frames.borrow().exited
+    {
+        if request.restart {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "Sign-in is still running. Stop it before restarting.",
+            ));
+        }
+        return Ok(Json(serde_json::json!({"available":true})));
+    }
+    crate::service_restart::allow_start(&app)?;
+    // Preparing the managed home runs `hermes config set`; keep it off the runtime.
+    let handle = tokio::task::spawn_blocking(move || {
+        agentworks_runtime::hermes::login_terminal(&id, &query.provider)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    registry().lock().unwrap().insert(key, Arc::new(handle));
+    Ok(Json(serde_json::json!({"available":true})))
+}
+pub async fn stop_hermes_auth(
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<HermesAuthQuery>,
+) -> crate::ApiResult {
+    hermes_harness(&id)?;
+    stop(&hermes_auth_key(&id, &query.provider), true).await;
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+pub async fn hermes_auth_events(
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<HermesAuthQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(e) = hermes_harness(&id) {
+        return e.into_response();
+    }
+    let handle = registry()
+        .lock()
+        .unwrap()
+        .get(&hermes_auth_key(&id, &query.provider))
+        .cloned();
+    match handle {
+        Some(handle) => ws
+            .max_message_size(32 * 1024)
+            .on_upgrade(move |ws| socket(ws, handle, None)),
+        None => (StatusCode::NOT_FOUND, "Start sign-in first").into_response(),
+    }
+}

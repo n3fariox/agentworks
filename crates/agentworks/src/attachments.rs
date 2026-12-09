@@ -37,6 +37,8 @@ const IMAGE_PROVIDERS: &[&str] = &[
     "codex-rust",
     "demo",
     "harness",
+    "hermes",
+    "hermes-managed",
 ];
 const TEXT_PROVIDERS: &[&str] = &[
     "claude",

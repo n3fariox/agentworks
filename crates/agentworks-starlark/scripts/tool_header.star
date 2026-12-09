@@ -1,7 +1,8 @@
 # Built-in tool card headers. Shipped with Agentworks and seeded into the
 # scripts table. Claude describes each shell command in `description` and
 # Antigravity each tool call in `toolSummary` (both arrive as `description`); Codex
-# sends only the command, which is reduced to its first meaningful step.
+# sends only the command, which is reduced to its first meaningful step. Hermes
+# titles MCP calls `mcp__editor_<server>_<hash>__<tool>`, shown as `<server> · <tool>`.
 # Returning None keeps the harness title. Raw tool data is never changed.
 load("@agentworks//tool.star", "ToolCall", "ToolContext")
 
@@ -17,6 +18,15 @@ _ENV = "(?s)^(?:[A-Za-z_][A-Za-z0-9_]*=(?:\\$\\([^)]*\\)|\"(?:[^\"\\\\]|\\\\.)*\
 
 # Wrappers that only change how the real command runs.
 _WRAPPER = "(?s)^(?:(?:sudo|env|nohup|time|exec|command|nice)\\s+|timeout\\s+\\S+\\s+|mise\\s+exec\\s+(?:\\S+\\s+)*?--\\s+|(?:ba|z)?sh\\s+-l?c\\s+)(.*)$"
+
+# Hermes's name for a tool from an ACP-provided MCP server. Groups: server, tool.
+_HERMES_MCP = "^mcp__editor_(.+)_[0-9a-f]{6,16}__(.+)$"
+
+def _mcp_title(title: str) -> str:
+    match = regex_match(_HERMES_MCP, title)
+    if match == None:
+        return title
+    return match[0] + " · " + match[1]
 
 def _unquote(text: str) -> str:
     text = text.strip()
@@ -79,7 +89,7 @@ def tool_header(ctx: ToolContext, tool: ToolCall) -> str | None:
     elif tool.command:
         header = _command(tool.command)
     if header == None:
-        header = _shorten(tool.title)
+        header = _shorten(_mcp_title(tool.title))
     if ctx.cwd:
         header = header.replace(ctx.cwd + "/", "")
     return header if header and header != tool.title else None

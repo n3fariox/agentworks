@@ -105,6 +105,10 @@ pub struct Settings {
     /// Harnesses left out of the new-session picker; their sessions still run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_providers: Option<Vec<String>>,
+    /// Opt-in harnesses (`provider::OPT_IN`) offered in the new-session picker;
+    /// the rest stay hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_providers: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_routing: Option<crate::routing::Settings>,
     /// Minutes without use before password-protected secrets lock; 0 never.
@@ -1405,6 +1409,7 @@ mod tests {
                 idle_sleep_minutes: Some(0),
                 git: None,
                 hidden_providers: None,
+                shown_providers: None,
                 session_routing: None,
                 secrets_lock_minutes: Some(15),
             })
