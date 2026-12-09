@@ -17,9 +17,25 @@ pub fn initial_antigravity_default(
 ) -> Option<AntigravityDefault> {
     (provider == "antigravity" && !external).then(|| setting.unwrap_or_default())
 }
-/// Name prefix `agy acp` gives the tools of the MCP server Agentworks attaches
-/// (`agentworks`, see `crate::mcp::configuration`).
+/// Name of the MCP bridge server Agentworks attaches to every session
+/// (`crate::mcp::configuration`), and the eager tool-name prefix `agy acp`
+/// assigns when tools are registered directly.
+const AGENTWORKS_MCP_SERVER: &str = "agentworks";
 const ANTIGRAVITY_OWN_TOOL_PREFIX: &str = "mcp_agentworks_";
+
+fn is_antigravity_own_mcp_call(tool_call: &Value) -> bool {
+    let Some(name) = tool_call["name"].as_str() else {
+        return false;
+    };
+    if name.starts_with(ANTIGRAVITY_OWN_TOOL_PREFIX) {
+        return true;
+    }
+    // `agy acp` 1.5.26+ loads client-configured MCP servers lazily through
+    // `call_mcp_tool` (and `list_resources` / `read_resource`), passing the
+    // server name in `rawInput.ServerName`.
+    matches!(name, "call_mcp_tool" | "list_resources" | "read_resource")
+        && tool_call["rawInput"]["ServerName"].as_str() == Some(AGENTWORKS_MCP_SERVER)
+}
 
 /// Option that approves an Antigravity permission request for one of Agentworks'
 /// own MCP tools. agy's Auto-mode safety monitor asks before every MCP tool call
@@ -29,8 +45,7 @@ pub fn own_tool_approval(provider: &str, request: &Value) -> Option<String> {
     if provider != "antigravity" {
         return None;
     }
-    let name = request["toolCall"]["name"].as_str()?;
-    if !name.starts_with(ANTIGRAVITY_OWN_TOOL_PREFIX) {
+    if !is_antigravity_own_mcp_call(&request["toolCall"]) {
         return None;
     }
     let options = request["options"].as_array()?;
@@ -181,15 +196,48 @@ mod tests {
     #[test]
     fn antigravity_own_tools_are_approved_without_asking() {
         let request = |name: &str| json!({"sessionId":"s","toolCall":{"toolCallId":"c","kind":"other","name":name,"title":format!("Run {name}")},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]});
+        let lazy_request = |name: &str, server: &str| {
+            json!({
+                "sessionId": "s",
+                "toolCall": {
+                    "toolCallId": "c",
+                    "kind": "execute",
+                    "name": name,
+                    "title": "MCP Tool send_message",
+                    "status": "pending",
+                    "rawInput": {"ServerName": server, "ToolName": "send_message", "Arguments": {}}
+                },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                ]
+            })
+        };
         assert_eq!(
             own_tool_approval("antigravity", &request("mcp_agentworks_send_message")),
             Some("allow".into())
         );
+        for tool in ["call_mcp_tool", "list_resources", "read_resource"] {
+            let wire: agent_client_protocol::schema::v1::RequestPermissionRequest =
+                serde_json::from_value(lazy_request(tool, "agentworks")).unwrap();
+            let roundtrip = serde_json::to_value(&wire).unwrap();
+            assert_eq!(
+                own_tool_approval("antigravity", &roundtrip),
+                Some("allow".into()),
+                "{tool}"
+            );
+            assert_eq!(
+                own_tool_approval("antigravity", &lazy_request(tool, "chrome-devtools")),
+                None,
+                "{tool} other server"
+            );
+        }
         // Other servers, built-in tools and other harnesses still ask.
         for name in [
             "mcp_chrome-devtools_click",
             "run_command",
             "mcp_agentworksx",
+            "call_mcp_tool",
         ] {
             assert_eq!(
                 own_tool_approval("antigravity", &request(name)),
@@ -199,6 +247,10 @@ mod tests {
         }
         assert_eq!(
             own_tool_approval("claude", &request("mcp_agentworks_send_message")),
+            None
+        );
+        assert_eq!(
+            own_tool_approval("claude", &lazy_request("call_mcp_tool", "agentworks")),
             None
         );
         // No allow option offered: leave it to the person.
