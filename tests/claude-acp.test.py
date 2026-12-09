@@ -69,6 +69,16 @@ def harness():
     def result(subtype="success", is_error=False, value="", output=20, **extra):
         send(type="result", subtype=subtype, is_error=is_error, result=value, total_cost_usd=0.5, duration_api_ms=2000, usage=dict(output_tokens=output), modelUsage={"claude-opus-test": dict(contextWindow=1000)}, uuid="result-1", **extra)
 
+    def mcp_status():
+        if Path("mcp-multi").exists():
+            return [
+                dict(name="broken", status="failed", error="spawn ENOENT"),
+                dict(name="corp", status="needs-auth"),
+            ]
+        if Path("mcp-fail").exists():
+            return [dict(name="broken", status="failed", error="spawn ENOENT")]
+        return None
+
     def serve(v):
         nonlocal mode
         if v is None:
@@ -80,8 +90,9 @@ def harness():
             r = v["request"]
             if r["subtype"] == "initialize":
                 init = dict(models=MODELS, commands=[dict(name="usage", description="Show usage", argumentHint="", builtin=True), dict(name="clear", description="Clear", argumentHint="", builtin=True), dict(name="doctor", description="Doctor", argumentHint="", builtin=True), dict(name="cost", description="Cost", argumentHint="", builtin=True), dict(name="todos", description="User todos", argumentHint="", builtin=False), dict(name="review", description="Review", argumentHint="[pr]", builtin=True)], current_permission_mode=mode)
-                if Path("mcp-fail").exists():
-                    init["mcp_servers"] = [dict(name="broken", status="failed", error="spawn ENOENT")]
+                servers = mcp_status()
+                if servers is not None:
+                    init["mcp_servers"] = servers
                 ok(v["request_id"], init)
             elif r["subtype"] == "get_task_output":
                 tid = r["task_id"]
@@ -131,6 +142,19 @@ def harness():
         return True
 
     def turn(prompt, content):
+        if prompt == "mcp-recover":
+            send(type="system", subtype="init", mcp_servers=[dict(name="broken", status="connected")])
+            text("msg-rec", "recovered")
+            result()
+            return
+        if prompt == "mcp-rebreak":
+            send(type="system", subtype="init", mcp_servers=[dict(name="broken", status="failed", error="crashed")])
+            text("msg-reb", "rebroken")
+            result()
+            return
+        servers = mcp_status()
+        if servers is not None:
+            send(type="system", subtype="init", mcp_servers=servers)
         if prompt == "hello":
             text("msg-1", "hello world")
             result()
@@ -347,6 +371,12 @@ def subagent_history(config, cwd, session="33333333-3333-4333-8333-333333333333"
 
 class BridgeFixture(unittest.TestCase):
     def setUp(self):
+        self._start_bridge(dict(elicitation=dict(form={}), session=dict(compaction={}), _meta=dict(terminal_output=True, terminal_output_delta=True)))
+
+    def setUp_bridge_with_notices(self):
+        self._start_bridge(dict(elicitation=dict(form={}), session=dict(compaction={}, notices={}), _meta=dict(terminal_output=True, terminal_output_delta=True)))
+
+    def _start_bridge(self, v1_caps):
         root = Path(__file__).resolve().parents[1]
         binary = os.environ.get("CLAUDE_ACP_TEST_BIN", str(root / "target/debug/agentworks-claude-acp"))
         self.config = tempfile.TemporaryDirectory()
@@ -371,7 +401,7 @@ class BridgeFixture(unittest.TestCase):
             self.assertEqual(init["protocolVersion"], 2)
             self.assertIn("session", init["capabilities"])
         else:
-            init = self.call("initialize", dict(protocolVersion=1, clientCapabilities=dict(elicitation=dict(form={}), session=dict(compaction={}), _meta=dict(terminal_output=True, terminal_output_delta=True))))
+            init = self.call("initialize", dict(protocolVersion=1, clientCapabilities=v1_caps))
             caps = init["agentCapabilities"]
             self.assertTrue(caps["loadSession"])
             self.assertTrue(all(k in caps["sessionCapabilities"] for k in ["resume", "fork", "list", "close", "delete"]))
@@ -846,6 +876,28 @@ class BridgeTests(BridgeFixture):
         seen_args = json.loads("".join(v["params"]["update"]["content"]["text"] for v in self.seen[start:] if v.get("method") == "session/update" and v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"))["args"]
         mcp = json.loads(seen_args[seen_args.index("--mcp-config") + 1])["mcpServers"]
         self.assertEqual(list(mcp.keys()), ["kept"])
+        self.prompt("hello")
+        warnings = [u for u in self.updates("agent_message_chunk") if "MCP server" in u["content"]["text"]]
+        self.assertEqual(len(warnings), 1)
+
+    def test_v1_notices_capability_formats_and_deduplicates_mcp_warnings(self):
+        self.close()
+        self.setUp_bridge_with_notices()
+        cwd = tempfile.mkdtemp(dir=self.config.name)
+        (Path(cwd) / "mcp-multi").touch()
+        result = self.call("session/new", dict(cwd=cwd, mcpServers=[]))
+        self.id = result["sessionId"]
+        notices = self.updates("notice")
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["severity"], "warning")
+        self.assertEqual(notices[0]["title"], "2 MCP servers unavailable (1 needs authentication, 1 failed)")
+        self.assertIn("broken (failed: spawn ENOENT)", notices[0]["description"])
+        self.assertIn("corp (needs-auth)", notices[0]["description"])
+        self.assertEqual(self.updates("agent_message_chunk"), [])
+        self.prompt("hello")
+        self.prompt("hello")
+        self.assertEqual(len(self.updates("notice")), 1)
+        self.assertEqual(self.answer_text(), "hello worldhello world")
 
     def test_permission_mode_clamping_and_cli_reported_mode(self):
         cwd = tempfile.mkdtemp(dir=self.config.name)
@@ -1125,6 +1177,30 @@ class V2Tests(BridgeFixture):
         self.assertIsInstance(accepted["messageId"], str)
         self.assertEqual(idle["stopReason"], "error")
         self.assertEqual(idle["error"]["data"]["errorKind"], "rate_limit")
+
+    def test_failed_mcp_emits_formatted_notice_once_per_failure(self):
+        Path(self.cwd, "mcp-fail").touch()
+        self.session()
+        notices = self.updates("notice")
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["severity"], "warning")
+        self.assertEqual(notices[0]["title"], 'MCP server "broken" failed to start')
+        self.assertEqual(notices[0]["description"], "spawn ENOENT")
+        self.assertEqual(self.updates("agent_message_chunk"), [])
+        def run_turn(text):
+            start = len(self.seen)
+            self.prompt(text)
+            idle = lambda v: v.get("method") == "session/update" and v["params"].get("sessionId") == self.id and v["params"]["update"].get("sessionUpdate") == "state_update" and v["params"]["update"].get("state") == "idle"
+            if not any(idle(v) for v in self.seen[start:]):
+                self.until(idle)
+        run_turn("hello")
+        run_turn("hello")
+        self.assertEqual(len(self.updates("notice")), 1)
+        run_turn("mcp-recover")
+        run_turn("mcp-rebreak")
+        notices = self.updates("notice")
+        self.assertEqual(len(notices), 2)
+        self.assertEqual(notices[1]["description"], "crashed")
 
 
 if __name__ == "__main__":

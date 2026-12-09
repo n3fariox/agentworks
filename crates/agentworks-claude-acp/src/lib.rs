@@ -139,6 +139,8 @@ struct State {
     bg_tails: HashMap<String, BgTail>,
     /// Task IDs that already ended, so late tool results do not leave terminals open.
     ended_tasks: HashSet<String>,
+    /// Failed/unauthenticated MCP servers already reported in this session (name -> detail).
+    warned_mcp: HashMap<String, String>,
     /// The compaction Claude reports as running.
     compacting: Option<String>,
     /// The finished compaction whose summary is the next user message.
@@ -273,6 +275,8 @@ struct Bridge {
     async_tasks: AtomicBool,
     /// The client shows ACP compaction updates.
     compaction: AtomicBool,
+    /// The client shows ACP notice updates.
+    notices: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// A session's CLI exited on its own; the bridge then ends so the client sees it.
     exited: tokio::sync::Notify,
@@ -957,26 +961,37 @@ impl Session {
             json!({"sessionUpdate":"config_option_update","configOptions":options}),
         )
     }
-    fn warn_failed_mcp(&self, servers: &Value, cx: &AgentConnection) -> Result<()> {
-        let Some(servers) = servers.as_array() else {
-            return Ok(());
+    fn warn_failed_mcp(
+        &self,
+        servers: &Value,
+        cx: &AgentConnection,
+        bridge: &Bridge,
+    ) -> Result<()> {
+        let newly_failed = {
+            let mut s = self.state.lock().unwrap();
+            collect_mcp_warnings(&mut s.warned_mcp, servers)
         };
-        let mut lines = vec![];
-        for server in servers {
-            let status = server["status"].as_str().unwrap_or("");
-            if !matches!(status, "failed" | "needs-auth" | "error") {
-                continue;
-            }
-            let name = server["name"].as_str().unwrap_or("unknown");
-            let detail = nonblank(&server["error"])
-                .map(|e| format!("{status}: {e}"))
-                .unwrap_or_else(|| status.to_owned());
-            eprintln!("agentworks-claude-acp: MCP server '{name}' {detail}");
-            lines.push(format!(
-                "Warning: MCP server `{name}` failed to start ({detail}).\n"
-            ));
+        if newly_failed.is_empty() {
+            return Ok(());
         }
-        if !lines.is_empty() {
+        for failure in &newly_failed {
+            eprintln!(
+                "agentworks-claude-acp: MCP server '{}' {}",
+                failure.name, failure.detail
+            );
+        }
+        if bridge.notices.load(Ordering::Relaxed) {
+            update(cx, &self.id, mcp_notice_update(&newly_failed))?;
+        } else {
+            let lines: Vec<String> = newly_failed
+                .iter()
+                .map(|f| {
+                    format!(
+                        "Warning: MCP server `{}` failed to start ({}).\n",
+                        f.name, f.detail
+                    )
+                })
+                .collect();
             update(
                 cx,
                 &self.id,
@@ -1336,7 +1351,7 @@ impl Session {
                             )?;
                         }
                     }
-                    self.warn_failed_mcp(&v["mcp_servers"], cx)?;
+                    self.warn_failed_mcp(&v["mcp_servers"], cx, bridge)?;
                 }
                 Some("status") => {
                     if let Some(mode) = v["permissionMode"].as_str() {
@@ -2645,6 +2660,10 @@ impl Bridge {
                     v2 || caps["session"]["compaction"].is_object(),
                     Ordering::Relaxed,
                 );
+                self.notices.store(
+                    v2 || caps["session"]["notices"].is_object(),
+                    Ordering::Relaxed,
+                );
                 let air = &caps["_meta"]["jetbrains"]["air"];
                 let async_tasks = air["version"].as_u64().is_some_and(|v| v >= 1)
                     && air["capabilities"]
@@ -3106,7 +3125,7 @@ impl Bridge {
         if method == "session/resume" {
             cx.state(&id, "idle", None)?;
         }
-        session.warn_failed_mcp(&init["mcp_servers"], cx)?;
+        session.warn_failed_mcp(&init["mcp_servers"], cx, self)?;
         let available = {
             let mut st = session.state.lock().unwrap();
             st.commands = init["commands"].as_array().cloned().unwrap_or_default();
@@ -4318,6 +4337,7 @@ pub async fn run() -> Result<()> {
         subagents: AtomicBool::new(false),
         async_tasks: AtomicBool::new(false),
         compaction: AtomicBool::new(false),
+        notices: AtomicBool::new(false),
         sessions: Mutex::default(),
         exited: tokio::sync::Notify::new(),
         exit_reason: Mutex::default(),
@@ -4546,5 +4566,142 @@ mod tests {
             .filter_map(|c| c["name"].as_str().map(str::to_owned))
             .collect();
         assert_eq!(names, vec!["cost", "todos", "clear"]);
+    }
+    #[test]
+    fn failed_mcp_warnings_deduplicate_and_format_notices() {
+        let mut warned = HashMap::new();
+        let servers = json!([
+            {"name": "ok", "status": "connected"},
+            {"name": "broken", "status": "failed", "error": "spawn ENOENT"},
+        ]);
+        let first = collect_mcp_warnings(&mut warned, &servers);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            mcp_notice_update(&first),
+            json!({
+                "sessionUpdate": "notice",
+                "severity": "warning",
+                "title": "MCP server \"broken\" failed to start",
+                "description": "spawn ENOENT"
+            })
+        );
+        // Repeating the same init snapshot on later turns produces no warning.
+        assert!(collect_mcp_warnings(&mut warned, &servers).is_empty());
+
+        // Recovery clears the recorded warning, so a subsequent failure warns again.
+        let recovered = json!([{"name": "broken", "status": "connected"}]);
+        assert!(collect_mcp_warnings(&mut warned, &recovered).is_empty());
+
+        let multi = json!([
+            {"name": "broken", "status": "failed", "error": "timeout"},
+            {"name": "corp", "status": "needs-auth"}
+        ]);
+        let second = collect_mcp_warnings(&mut warned, &multi);
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            mcp_notice_update(&second),
+            json!({
+                "sessionUpdate": "notice",
+                "severity": "warning",
+                "title": "2 MCP servers unavailable (1 needs authentication, 1 failed)",
+                "description": "• broken (failed: timeout)\n• corp (needs-auth)"
+            })
+        );
+    }
+}
+
+struct FailedMcp {
+    name: String,
+    status: String,
+    error: Option<String>,
+    detail: String,
+}
+
+fn collect_mcp_warnings(warned: &mut HashMap<String, String>, servers: &Value) -> Vec<FailedMcp> {
+    let Some(servers) = servers.as_array() else {
+        return Vec::new();
+    };
+    let mut newly_failed = Vec::new();
+    for server in servers {
+        let name = server["name"].as_str().unwrap_or("unknown");
+        let status = server["status"].as_str().unwrap_or("");
+        if !matches!(status, "failed" | "needs-auth" | "error") {
+            if status == "connected" {
+                warned.remove(name);
+            }
+            continue;
+        }
+        let error = nonblank(&server["error"]).map(str::to_owned);
+        let detail = error
+            .as_deref()
+            .map(|e| format!("{status}: {e}"))
+            .unwrap_or_else(|| status.to_owned());
+        if warned.get(name).map(String::as_str) == Some(detail.as_str()) {
+            continue;
+        }
+        warned.insert(name.to_owned(), detail.clone());
+        newly_failed.push(FailedMcp {
+            name: name.to_owned(),
+            status: status.to_owned(),
+            error,
+            detail,
+        });
+    }
+    newly_failed
+}
+
+fn mcp_notice_update(newly_failed: &[FailedMcp]) -> Value {
+    if newly_failed.len() == 1 {
+        let f = &newly_failed[0];
+        let title = if f.status == "needs-auth" {
+            format!("MCP server \"{}\" requires authentication", f.name)
+        } else {
+            format!("MCP server \"{}\" failed to start", f.name)
+        };
+        let description = f.error.clone().or_else(|| {
+            (f.status != "failed" && f.status != "needs-auth")
+                .then(|| format!("Status: {}", f.status))
+        });
+        let mut notice = json!({
+            "sessionUpdate": "notice",
+            "severity": "warning",
+            "title": title,
+        });
+        if let Some(description) = description {
+            notice["description"] = json!(description);
+        }
+        notice
+    } else {
+        let description = newly_failed
+            .iter()
+            .map(|f| format!("• {} ({})", f.name, f.detail))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let auth_count = newly_failed
+            .iter()
+            .filter(|f| f.status == "needs-auth")
+            .count();
+        let fail_count = newly_failed.len() - auth_count;
+        let title = if auth_count == newly_failed.len() {
+            format!("{} MCP servers require authentication", newly_failed.len())
+        } else if fail_count == newly_failed.len() {
+            format!("{} MCP servers failed to start", newly_failed.len())
+        } else {
+            let auth_part = if auth_count == 1 {
+                "1 needs authentication".to_owned()
+            } else {
+                format!("{auth_count} need authentication")
+            };
+            format!(
+                "{} MCP servers unavailable ({auth_part}, {fail_count} failed)",
+                newly_failed.len()
+            )
+        };
+        json!({
+            "sessionUpdate": "notice",
+            "severity": "warning",
+            "title": title,
+            "description": description,
+        })
     }
 }

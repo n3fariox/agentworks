@@ -6,8 +6,8 @@ use agent_client_protocol::schema::{
         AuthenticateRequest, BooleanConfigOptionCapabilities, ClientCapabilities,
         ClientSessionCapabilities, CompactionCapabilities, ElicitationCapabilities,
         ElicitationFormCapabilities, InitializeRequest, ListSessionsRequest, NewSessionRequest,
-        RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-        SessionConfigOptionsCapabilities, SubagentCapabilities,
+        NoticeCapabilities, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, SessionConfigOptionsCapabilities, SubagentCapabilities,
     },
 };
 use agent_client_protocol::{Agent, Client, ConnectionTo, DynConnectTo};
@@ -60,7 +60,8 @@ pub fn initialize_request() -> InitializeRequest {
                         SessionConfigOptionsCapabilities::new()
                             .boolean(BooleanConfigOptionCapabilities::new()),
                     )
-                    .compaction(CompactionCapabilities::new()),
+                    .compaction(CompactionCapabilities::new())
+                    .notices(NoticeCapabilities::new()),
             )
             .subagents(SubagentCapabilities::new())
             .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))
