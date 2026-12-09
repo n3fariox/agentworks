@@ -136,6 +136,8 @@ Sessions are JSONL files under `.agentworks/harness/sessions/`, or under `AGENTW
 
 **Background work.** A shell command with `background: true` runs as a task. Its output goes to a log file under the session's `.tasks` directory, with no timeout. The `agent` tool hands a self-contained task to a subagent with a fresh context and the same model and tools, in the foreground or as a background task. The model is told once, before its next request, when each task finishes, even after the turn that started it has ended. A `tasks` tool lists, waits for, reads and stops tasks. Agentworks shows tasks in Background jobs through the AIR `asyncTasks` extension and can stop them from there. Closing the session stops its tasks.
 
+**Live output.** When the client advertises `_meta.terminal_output_delta` (Agentworks does), a shell call is shown as a terminal, as with the Claude bridge. Its output, stdout and stderr together, streams into the call as it arrives, gathered into batches every 100 ms or 8 KiB. The call ends with its exit code instead of a second copy of the output. A timeout or a failure to start is added to the terminal. A background command streams into the call that started it until the task ends. Live output stops after 1 MiB per command; the command goes on, and the model still sees its usual bounded output.
+
 **Limits.** These bound the harness's memory and disk use; they are not a sandbox.
 - A foreground command's `timeout_secs` is clamped to 1 second to 24 hours (default 120 seconds). Longer work runs with `background: true`.
 - Only the first and last 64 KiB of each output stream are held, and the conversation keeps at most 30,000 characters of it.

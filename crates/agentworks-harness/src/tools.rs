@@ -72,12 +72,166 @@ impl Output {
     }
 }
 
+/// What a shell command shows while it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stream {
+    /// More of its output, stdout and stderr as they arrive.
+    Output(String),
+    /// It ended, with this exit code when it exited by itself.
+    Exit(Option<i32>),
+}
+
+/// Receives the live output of a call: its id and what happened.
+pub type StreamSink = Arc<dyn Fn(&str, Stream) + Send + Sync>;
+
+/// Live output stops after this much per command; the command goes on.
+pub const MAX_STREAM: usize = 1024 * 1024;
+/// Output waits at most this long before it is sent.
+const STREAM_EVERY: Duration = Duration::from_millis(100);
+/// Output is sent at once when this much has gathered.
+const STREAM_BATCH: usize = 8 * 1024;
+
+/// Which of a command's output pipes bytes came from.
+#[derive(Clone, Copy)]
+enum Pipe {
+    Stdout = 0,
+    Stderr = 1,
+}
+
+/// Turns a command's output bytes into text batches for a [`StreamSink`]:
+/// decodes each pipe's UTF-8 on its own across chunk boundaries (the pipes
+/// interleave, so a character split in one must not take bytes of the other),
+/// gathers small writes, and stops after [`MAX_STREAM`].
+struct Streamer {
+    emit: Box<dyn FnMut(String) + Send>,
+    /// The start of a character not yet complete, per [`Pipe`].
+    undecoded: [Vec<u8>; 2],
+    text: String,
+    last: std::time::Instant,
+    sent: usize,
+    stopped: bool,
+}
+
+impl Streamer {
+    fn new(emit: impl FnMut(String) + Send + 'static) -> Self {
+        Self {
+            emit: Box::new(emit),
+            undecoded: [Vec::new(), Vec::new()],
+            text: String::new(),
+            last: std::time::Instant::now(),
+            sent: 0,
+            stopped: false,
+        }
+    }
+
+    fn push(&mut self, pipe: Pipe, bytes: &[u8]) {
+        if self.stopped {
+            return;
+        }
+        self.undecoded[pipe as usize].extend_from_slice(bytes);
+        self.decode(pipe, false);
+        if self.text.len() >= STREAM_BATCH || self.last.elapsed() >= STREAM_EVERY {
+            self.flush();
+        }
+    }
+
+    /// Send what waited longer than [`STREAM_EVERY`].
+    fn tick(&mut self) {
+        if self.last.elapsed() >= STREAM_EVERY {
+            self.flush();
+        }
+    }
+
+    /// Decode a pipe's whole characters; at the end, the rest too, lossily.
+    fn decode(&mut self, pipe: Pipe, end: bool) {
+        let undecoded = &mut self.undecoded[pipe as usize];
+        loop {
+            match std::str::from_utf8(undecoded) {
+                Ok(text) => {
+                    self.text.push_str(text);
+                    undecoded.clear();
+                    return;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    self.text
+                        .push_str(std::str::from_utf8(&undecoded[..valid]).unwrap());
+                    match error.error_len() {
+                        Some(bad) => {
+                            self.text.push(char::REPLACEMENT_CHARACTER);
+                            undecoded.drain(..valid + bad);
+                        }
+                        // An incomplete character waits for its next bytes.
+                        None if !end => {
+                            undecoded.drain(..valid);
+                            return;
+                        }
+                        None => {
+                            self.text.push(char::REPLACEMENT_CHARACTER);
+                            undecoded.clear();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        self.last = std::time::Instant::now();
+        if self.text.is_empty() || self.stopped {
+            return;
+        }
+        let mut text = std::mem::take(&mut self.text);
+        let room = MAX_STREAM.saturating_sub(self.sent);
+        if text.len() > room {
+            let mut cut = room;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            text.push_str("\n[live output stops here; the command goes on]\n");
+            self.stopped = true;
+        }
+        self.sent += text.len();
+        (self.emit)(text);
+    }
+
+    fn finish(&mut self) {
+        if !self.stopped {
+            self.decode(Pipe::Stdout, true);
+            self.decode(Pipe::Stderr, true);
+            self.flush();
+        }
+    }
+}
+
+/// Runs `work` while flushing `streamer` every [`STREAM_EVERY`], so output
+/// written before a pause is not held back until the next write.
+async fn with_ticks<T>(
+    streamer: Option<&Mutex<Streamer>>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let Some(streamer) = streamer else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    let mut ticks = tokio::time::interval(STREAM_EVERY);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = ticks.tick() => streamer.lock().unwrap().tick(),
+        }
+    }
+}
+
 /// Runs tool calls in one working directory, with a session's MCP servers.
 #[derive(Clone)]
 pub struct Tools {
     cwd: PathBuf,
     mcp: Option<Arc<McpServers>>,
     tasks: Option<Arc<Tasks>>,
+    stream: Option<StreamSink>,
 }
 
 impl Tools {
@@ -86,7 +240,14 @@ impl Tools {
             cwd: cwd.into(),
             mcp: None,
             tasks: None,
+            stream: None,
         }
+    }
+
+    /// Send shell commands' output to `sink` while they run.
+    pub fn with_stream(mut self, sink: StreamSink) -> Self {
+        self.stream = Some(sink);
+        self
     }
 
     /// Let commands run in the background as tasks of `tasks`.
@@ -135,7 +296,7 @@ impl Tools {
                 if arguments["background"] == true {
                     return self.background(id, command);
                 }
-                self.shell(command, timeout(arguments)).await
+                self.shell(id, command, timeout(arguments)).await
             }
             tasks::TASKS => match &self.tasks {
                 Some(tasks) => tasks.handle(arguments).await,
@@ -161,8 +322,12 @@ impl Tools {
             .collect::<String>();
         let cwd = self.cwd.clone();
         let line = command.to_owned();
-        match tasks.start("shell", &name, call_id, move |_, output| {
-            run_to_file(cwd, line, output)
+        let live = self.stream.is_some().then(|| tasks.clone());
+        match tasks.start("shell", &name, call_id, move |id, output| {
+            // A background command's output streams through its task, which
+            // outlives the turn that started it.
+            let streamer = live.map(|tasks| Streamer::new(move |text| tasks.stream(&id, text)));
+            run_to_file(cwd, line, output, streamer)
         }) {
             Ok((id, output)) => Output {
                 text: format!(
@@ -176,7 +341,7 @@ impl Tools {
         }
     }
 
-    async fn shell(&self, command: &str, timeout: Duration) -> Output {
+    async fn shell(&self, id: &str, command: &str, timeout: Duration) -> Output {
         let mut tree = match Tree::spawn(command, &self.cwd) {
             Ok(tree) => tree,
             Err(error) => {
@@ -185,20 +350,43 @@ impl Tools {
         };
         let stdout = tree.child.stdout().take().expect("stdout is piped");
         let stderr = tree.child.stderr().take().expect("stderr is piped");
+        let streamer = self.stream.clone().map(|sink| {
+            let id = id.to_owned();
+            Mutex::new(Streamer::new(move |text| sink(&id, Stream::Output(text))))
+        });
+        let live = |pipe, bytes: &[u8]| {
+            if let Some(streamer) = &streamer {
+                streamer.lock().unwrap().push(pipe, bytes);
+            }
+        };
         let run = async {
             let (mut out, mut err) = (Capture::new(CAPTURE_EDGE), Capture::new(CAPTURE_EDGE));
             let (read_out, read_err, status) = tokio::join!(
-                drain(stdout, |bytes| out.push(bytes)),
-                drain(stderr, |bytes| err.push(bytes)),
+                drain(stdout, |bytes| {
+                    out.push(bytes);
+                    live(Pipe::Stdout, bytes);
+                }),
+                drain(stderr, |bytes| {
+                    err.push(bytes);
+                    live(Pipe::Stderr, bytes);
+                }),
                 tree.child.wait()
             );
             read_out.and(read_err)?;
             Ok::<_, std::io::Error>((status?, out.text(), err.text()))
         };
-        let finished = tokio::time::timeout(timeout, run).await;
+        let finished = tokio::time::timeout(timeout, with_ticks(streamer.as_ref(), run)).await;
         // Kills the whole tree unless the command ended by itself.
         tree.finished = matches!(finished, Ok(Ok(_)));
         drop(tree);
+        if let (Some(streamer), Some(sink)) = (&streamer, &self.stream) {
+            streamer.lock().unwrap().finish();
+            let code = match &finished {
+                Ok(Ok((status, _, _))) => status.code(),
+                _ => None,
+            };
+            sink(id, Stream::Exit(code));
+        }
         match finished {
             Err(_) => Output::error(format!(
                 "timed out after {}s and was killed",
@@ -362,11 +550,22 @@ impl Log {
 /// Run `command` to its end with its output going to `output`, at most
 /// [`MAX_LOG_BYTES`] of it; dropping the future (stopping the task) kills its
 /// whole process group.
-async fn run_to_file(cwd: PathBuf, command: String, output: PathBuf) -> (State, String) {
-    run_logged(cwd, command, output, MAX_LOG_BYTES).await
+async fn run_to_file(
+    cwd: PathBuf,
+    command: String,
+    output: PathBuf,
+    streamer: Option<Streamer>,
+) -> (State, String) {
+    run_logged(cwd, command, output, MAX_LOG_BYTES, streamer).await
 }
 
-async fn run_logged(cwd: PathBuf, command: String, output: PathBuf, limit: u64) -> (State, String) {
+async fn run_logged(
+    cwd: PathBuf,
+    command: String,
+    output: PathBuf,
+    limit: u64,
+    streamer: Option<Streamer>,
+) -> (State, String) {
     let file = match std::fs::File::create(&output) {
         Ok(file) => file,
         Err(error) => {
@@ -388,12 +587,25 @@ async fn run_logged(cwd: PathBuf, command: String, output: PathBuf, limit: u64) 
     let stdout = tree.child.stdout().take().expect("stdout is piped");
     let stderr = tree.child.stderr().take().expect("stderr is piped");
     let log = Mutex::new(Log::new(file, limit));
-    let (read_out, read_err, status) = tokio::join!(
-        drain(stdout, |bytes| log.lock().unwrap().push(bytes)),
-        drain(stderr, |bytes| log.lock().unwrap().push(bytes)),
-        tree.child.wait()
-    );
+    let streamer = streamer.map(Mutex::new);
+    let push = |pipe, bytes: &[u8]| {
+        log.lock().unwrap().push(bytes);
+        if let Some(streamer) = &streamer {
+            streamer.lock().unwrap().push(pipe, bytes);
+        }
+    };
+    let (read_out, read_err, status) = with_ticks(streamer.as_ref(), async {
+        tokio::join!(
+            drain(stdout, |bytes| push(Pipe::Stdout, bytes)),
+            drain(stderr, |bytes| push(Pipe::Stderr, bytes)),
+            tree.child.wait()
+        )
+    })
+    .await;
     tree.finished = true;
+    if let Some(streamer) = &streamer {
+        streamer.lock().unwrap().finish();
+    }
     let log = log.into_inner().unwrap();
     let text = |status: String| {
         let mut text = format!("{status}\n{}", truncate_middle(&log.end(), 2_000));
@@ -687,6 +899,7 @@ mod tests {
             .into(),
             log.clone(),
             1000,
+            None,
         )
         .await;
         assert_eq!(state, State::Completed);
@@ -696,6 +909,121 @@ mod tests {
         assert!(written.len() < 1100, "{}", written.len());
         assert!(lines(&written).ends_with("later output was discarded]\n"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn streamer_decodes_split_characters_and_caps() {
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut streamer = {
+            let sent = sent.clone();
+            Streamer::new(move |text| sent.lock().unwrap().push(text))
+        };
+        // "é" split across two writes, both inside one batch window.
+        streamer.push(Pipe::Stdout, b"caf\xc3");
+        // Stderr writes between the halves of stdout's "é".
+        streamer.push(Pipe::Stderr, b"\xe2\x9c");
+        streamer.push(Pipe::Stdout, b"\xa9 ");
+        streamer.push(Pipe::Stderr, b"\x93!");
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "small writes wait for the batch"
+        );
+        streamer.push(Pipe::Stdout, &vec![b'x'; STREAM_BATCH]);
+        assert_eq!(sent.lock().unwrap().len(), 1, "a full batch goes at once");
+        // Each pipe's character whole, never mixed with the other's bytes.
+        let first = sent.lock().unwrap()[0].clone();
+        assert!(first.starts_with("café ✓!"), "{:?}", &first[..12]);
+        streamer.push(Pipe::Stdout, &vec![b'y'; MAX_STREAM]);
+        streamer.push(Pipe::Stdout, b"after the cap");
+        streamer.finish();
+        let sent = sent.lock().unwrap();
+        let total: usize = sent.iter().map(String::len).sum();
+        assert!(total <= MAX_STREAM + 100, "{total}");
+        assert!(sent.last().unwrap().ends_with("the command goes on]\n"));
+        assert!(!sent.concat().contains("after the cap"));
+    }
+
+    #[tokio::test]
+    async fn shell_streams_output_as_it_comes_then_the_exit() {
+        let seen = Arc::new(Mutex::new(
+            Vec::<(String, Stream, std::time::Instant)>::new(),
+        ));
+        let sink: StreamSink = {
+            let seen = seen.clone();
+            Arc::new(move |id: &str, stream| {
+                seen.lock()
+                    .unwrap()
+                    .push((id.to_owned(), stream, std::time::Instant::now()))
+            })
+        };
+        let tools = Tools::new(std::env::temp_dir()).with_stream(sink);
+        let out = tools
+            .call(
+                "c1",
+                SHELL,
+                &json!({"command": sh(
+                    "echo one; sleep 0.6; echo two; exit 4",
+                    "Write-Output one; Start-Sleep -Milliseconds 600; Write-Output two; exit 4"
+                )}),
+            )
+            .await;
+        assert!(out.text.contains("exit status: 4"), "{}", out.text);
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|(id, ..)| id == "c1"));
+        let (last, outputs) = seen.split_last().unwrap();
+        assert_eq!(last.1, Stream::Exit(Some(4)));
+        let text: String = outputs
+            .iter()
+            .map(|(_, stream, _)| match stream {
+                Stream::Output(text) => text.as_str(),
+                Stream::Exit(_) => panic!("exit before the end"),
+            })
+            .collect();
+        assert_eq!(lines(&text), "one\ntwo\n");
+        // "one" went out during the pause, not with "two".
+        let first = &outputs[0];
+        assert!(
+            matches!(&first.1, Stream::Output(t) if lines(t) == "one\n"),
+            "{outputs:?}"
+        );
+        assert!(last.2.duration_since(first.2) >= Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn background_output_streams_to_its_task() {
+        let dir = std::env::temp_dir().join(format!("aw-harness-stream-{}", std::process::id()));
+        let tasks = Tasks::new(dir.clone());
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        tasks.subscribe(events);
+        let tools = Tools::new(std::env::temp_dir())
+            .with_tasks(tasks)
+            .with_stream(Arc::new(|_: &str, _| {}));
+        let started = tools
+            .call(
+                "c2",
+                SHELL,
+                &json!({"command": sh("echo hi; sleep 0.3; echo bye", "Write-Output hi; Start-Sleep -Milliseconds 300; Write-Output bye"),
+                        "background": true}),
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.text);
+        let mut text = String::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), received.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                crate::tasks::Event::Output { call_id, data, .. } => {
+                    assert_eq!(call_id, "c2");
+                    text.push_str(&data);
+                }
+                crate::tasks::Event::State { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(lines(&text), "hi\nbye\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
