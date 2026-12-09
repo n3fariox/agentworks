@@ -116,6 +116,11 @@ pub enum Update {
     MessageStart {
         id: String,
     },
+    /// Live output of shell call `id`, from a [`tools::StreamSink`].
+    Terminal {
+        id: String,
+        stream: tools::Stream,
+    },
     Model(Event),
     ToolStart {
         id: String,

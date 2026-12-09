@@ -59,6 +59,12 @@ pub enum Event {
         id: String,
         summary: String,
     },
+    /// More of a background command's output, for the tool call that started it.
+    Output {
+        id: String,
+        call_id: String,
+        data: String,
+    },
     State {
         id: String,
         state: State,
@@ -285,6 +291,20 @@ impl Tasks {
             },
         );
         Ok((id, output))
+    }
+
+    /// Pass on more of a running task's output.
+    pub fn stream(&self, id: &str, data: String) {
+        let inner = self.inner.lock().unwrap();
+        let task = parse_id(id).and_then(|n| inner.tasks.get(&n));
+        if let Some(task) = task.filter(|task| task.state == State::Running) {
+            let event = Event::Output {
+                id: id.to_owned(),
+                call_id: task.call_id.clone(),
+                data,
+            };
+            Self::emit(&inner, event);
+        }
     }
 
     pub fn progress(&self, id: &str, summary: impl Into<String>) {

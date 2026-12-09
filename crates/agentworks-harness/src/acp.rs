@@ -21,7 +21,7 @@ use agent_client_protocol::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -192,6 +192,8 @@ struct Server {
     settings: Settings,
     /// The client takes AIR `asyncTasks` updates.
     async_tasks: AtomicBool,
+    /// The client shows live terminal output (`terminal_output_delta`).
+    terminal: AtomicBool,
     /// ChatGPT subscription limits seen in replies; one account per process.
     quota: Arc<Mutex<Quota>>,
     models: Vec<ModelInfo>,
@@ -247,6 +249,9 @@ impl Server {
                         .as_array()
                         .is_some_and(|caps| caps.iter().any(|c| c == "asyncTasks"));
                 self.async_tasks.store(tasks, Ordering::Relaxed);
+                let terminal =
+                    params["clientCapabilities"]["_meta"]["terminal_output_delta"] == true;
+                self.terminal.store(terminal, Ordering::Relaxed);
                 let mut response = self.initialize();
                 if tasks {
                     response["_meta"]["jetbrains"] =
@@ -327,13 +332,18 @@ impl Server {
         let options = config_options(&self.models, &state);
         let id = state.history.id().to_owned();
         let tasks = Tasks::new(self.sessions_dir().join(format!("{id}.tasks")));
-        if self.async_tasks.load(Ordering::Relaxed) {
+        let mut view = TaskView {
+            async_tasks: self.async_tasks.load(Ordering::Relaxed),
+            terminal: self.terminal.load(Ordering::Relaxed),
+            ..TaskView::default()
+        };
+        if view.async_tasks || view.terminal {
             let (events, mut received) = mpsc::unbounded_channel();
             tasks.subscribe(events);
             let (cx, id) = (cx.clone(), id.clone());
             tokio::spawn(async move {
                 while let Some(event) = received.recv().await {
-                    for update in task_updates(&event) {
+                    for update in view.map(&event) {
                         if send_update(&cx, &id, update).is_err() {
                             return;
                         }
@@ -552,9 +562,25 @@ impl Server {
         for notice in notices {
             send_update(cx, &id, text_chunk("agent_thought_chunk", &notice))?;
         }
-        let tools = Tools::new(&session.cwd)
+        let (updates, mut received) = mpsc::unbounded_channel();
+        let terminal = self.terminal.load(Ordering::Relaxed);
+        let mut tools = Tools::new(&session.cwd)
             .with_mcp(session.mcp.clone())
             .with_tasks(session.tasks.clone());
+        if terminal {
+            // Live output shares the turn's channel, so it arrives between its
+            // call's start and its result. Held weakly: the forwarder ends
+            // when the turn drops its sender.
+            let updates = updates.downgrade();
+            tools = tools.with_stream(Arc::new(move |id: &str, stream| {
+                if let Some(updates) = updates.upgrade() {
+                    let _ = updates.send(Update::Terminal {
+                        id: id.to_owned(),
+                        stream,
+                    });
+                }
+            }));
+        }
         let mut agent = Agent::new(Arc::new(model), tools);
         agent.effort = state.effort;
         agent.system = Instructions::system_prompt(state.instructions.as_ref(), &state.project);
@@ -565,18 +591,21 @@ impl Server {
         agent.meter = std::mem::replace(&mut state.meter, Meter::new(None));
         agent.meter.window = window;
 
-        let (updates, mut received) = mpsc::unbounded_channel();
         let forward = {
             let cx = cx.clone();
             let id = id.clone();
             let quota = self.quota.clone();
             tokio::spawn(async move {
                 let mut message = None;
+                let mut terminals = Terminals {
+                    enabled: terminal,
+                    ..Terminals::default()
+                };
                 while let Some(update) = received.recv().await {
                     if let Update::MessageStart { id } = &update {
                         message = Some(id.clone());
                     }
-                    for mut update in live(&update, message.as_deref()) {
+                    for mut update in terminals.map(&update, message.as_deref()) {
                         if update["sessionUpdate"] == "usage_update" {
                             quota.lock().unwrap().attach(&mut update);
                         }
@@ -783,9 +812,145 @@ fn tool_result(id: &str, output: &str, is_error: bool) -> Value {
     })
 }
 
+fn terminal_delta(id: &str, data: &str) -> Value {
+    json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+           "_meta": {"terminal_output_delta": {"terminal_id": id, "data": data}}})
+}
+
+fn terminal_exit(id: &str, code: Option<i32>, status: Option<&str>) -> Value {
+    let mut update = json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+           "_meta": {"terminal_exit": {"terminal_id": id, "exit_code": code, "signal": null}}});
+    if let Some(status) = status {
+        update["status"] = json!(status);
+    }
+    update
+}
+
+fn terminal_content(id: &str) -> Value {
+    json!({"type": "terminal", "terminalId": id})
+}
+
+/// A turn's updates for a client that shows live terminal output (it
+/// advertises `_meta.terminal_output_delta`): a shell call becomes a terminal,
+/// its output streams into it, and its result ends it instead of repeating it.
+#[derive(Default)]
+struct Terminals {
+    enabled: bool,
+    /// Foreground shell calls still running: their exit code once known, and
+    /// whether any output streamed.
+    open: HashMap<String, (Option<i32>, bool)>,
+    /// Background shell calls; their task ends the terminal.
+    background: HashSet<String>,
+}
+
+impl Terminals {
+    fn map(&mut self, update: &Update, message: Option<&str>) -> Vec<Value> {
+        let mut out = live(update, message);
+        if !self.enabled {
+            return out;
+        }
+        match update {
+            Update::ToolStart {
+                id,
+                name,
+                arguments,
+            } if name == tools::SHELL => {
+                out[0]["_meta"] = json!({"terminal_info": {"terminal_id": id}});
+                out[0]["content"] = json!([terminal_content(id)]);
+                if arguments["background"] == true {
+                    self.background.insert(id.clone());
+                } else {
+                    self.open.insert(id.clone(), (None, false));
+                }
+            }
+            Update::Terminal {
+                id,
+                stream: tools::Stream::Output(data),
+            } => {
+                if let Some(open) = self.open.get_mut(id) {
+                    open.1 = true;
+                }
+                return vec![terminal_delta(id, data)];
+            }
+            Update::Terminal {
+                id,
+                stream: tools::Stream::Exit(code),
+            } => {
+                if let Some(open) = self.open.get_mut(id) {
+                    open.0 = *code;
+                }
+            }
+            Update::ToolEnd {
+                id,
+                output,
+                is_error,
+            } => {
+                if let Some((code, streamed)) = self.open.remove(id) {
+                    let mut updates = Vec::new();
+                    // The harness's own word, such as a timeout, is not in the
+                    // stream; a command that printed nothing shows its status.
+                    if !streamed {
+                        updates.push(terminal_delta(id, output));
+                    } else if !output.starts_with("exit status:") {
+                        let first = output.lines().next().unwrap_or_default();
+                        updates.push(terminal_delta(id, &format!("\n[{first}]\n")));
+                    }
+                    let status = if *is_error { "failed" } else { "completed" };
+                    updates.push(terminal_exit(id, code, Some(status)));
+                    return updates;
+                }
+                if self.background.remove(id) {
+                    // Keep the terminal beside the note that the task started.
+                    let text = out[0]["content"][0].clone();
+                    out[0]["content"] = json!([terminal_content(id), text]);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+/// Task events as AIR `asyncTasks` updates (when the client takes them) and,
+/// for background shell commands, as live terminal output (when it takes that).
+#[derive(Default)]
+struct TaskView {
+    async_tasks: bool,
+    terminal: bool,
+    /// Tool calls of background shell commands whose terminal is open.
+    shells: HashSet<String>,
+}
+
+impl TaskView {
+    fn map(&mut self, event: &TaskEvent) -> Vec<Value> {
+        let mut updates = if self.async_tasks {
+            task_updates(event)
+        } else {
+            vec![]
+        };
+        if !self.terminal {
+            return updates;
+        }
+        match event {
+            TaskEvent::Spawned { kind, call_id, .. } if *kind == "shell" => {
+                self.shells.insert(call_id.clone());
+            }
+            TaskEvent::Output { call_id, data, .. } if self.shells.contains(call_id) => {
+                updates.push(terminal_delta(call_id, data));
+            }
+            TaskEvent::State { call_id, .. } if self.shells.remove(call_id) => {
+                updates.push(terminal_exit(call_id, None, None));
+            }
+            _ => {}
+        }
+        updates
+    }
+}
+
 /// A task event as AIR `asyncTasks` updates.
 fn task_updates(event: &TaskEvent) -> Vec<Value> {
     match event {
+        TaskEvent::Output { .. } => vec![],
         TaskEvent::Spawned {
             id,
             name,
@@ -828,7 +993,7 @@ fn message_chunk(kind: &str, text: &str, message: Option<&str>) -> Value {
 /// reply being streamed.
 fn live(update: &Update, message: Option<&str>) -> Vec<Value> {
     match update {
-        Update::MessageStart { .. } => vec![],
+        Update::MessageStart { .. } | Update::Terminal { .. } => vec![],
         Update::Model(Event::Text(text)) => {
             vec![message_chunk("agent_message_chunk", text, message)]
         }
@@ -950,6 +1115,7 @@ pub async fn run_with(settings: Settings) -> Result<()> {
     let server = Arc::new(Server {
         settings,
         async_tasks: AtomicBool::new(false),
+        terminal: AtomicBool::new(false),
         quota: Arc::default(),
         models,
         sessions: Mutex::default(),
@@ -995,6 +1161,181 @@ pub async fn run_with(settings: Settings) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_calls_become_terminals_for_clients_that_show_them() {
+        let mut terminals = Terminals {
+            enabled: true,
+            ..Terminals::default()
+        };
+        let start = terminals.map(
+            &Update::ToolStart {
+                id: "t1".into(),
+                name: tools::SHELL.into(),
+                arguments: json!({"command": "make"}),
+            },
+            None,
+        );
+        assert_eq!(start[0]["sessionUpdate"], "tool_call");
+        assert_eq!(start[0]["_meta"]["terminal_info"]["terminal_id"], "t1");
+        assert_eq!(
+            start[0]["content"][0],
+            json!({"type": "terminal", "terminalId": "t1"})
+        );
+        let output = |text: &str| Update::Terminal {
+            id: "t1".into(),
+            stream: tools::Stream::Output(text.into()),
+        };
+        let delta = terminals.map(&output("building\n"), None);
+        assert_eq!(
+            delta[0]["_meta"]["terminal_output_delta"],
+            json!({"terminal_id": "t1", "data": "building\n"})
+        );
+        let exit = Update::Terminal {
+            id: "t1".into(),
+            stream: tools::Stream::Exit(Some(2)),
+        };
+        assert!(terminals.map(&exit, None).is_empty());
+        let end = terminals.map(
+            &Update::ToolEnd {
+                id: "t1".into(),
+                output: "exit status: 2\nstdout:\nbuilding\n".into(),
+                is_error: true,
+            },
+            None,
+        );
+        // The output is already in the terminal; only its end follows.
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(end[0]["status"], "failed");
+        assert!(end[0].get("content").is_none());
+        assert_eq!(
+            end[0]["_meta"]["terminal_exit"],
+            json!({"terminal_id": "t1", "exit_code": 2, "signal": null})
+        );
+
+        // A timeout's note is not in the stream, so it is added to it.
+        terminals.map(
+            &Update::ToolStart {
+                id: "t2".into(),
+                name: tools::SHELL.into(),
+                arguments: json!({"command": "sleep 9"}),
+            },
+            None,
+        );
+        terminals.map(
+            &Update::Terminal {
+                id: "t2".into(),
+                stream: tools::Stream::Output("x".into()),
+            },
+            None,
+        );
+        let end = terminals.map(
+            &Update::ToolEnd {
+                id: "t2".into(),
+                output: "command timed out after 1s\nstdout:\nx".into(),
+                is_error: true,
+            },
+            None,
+        );
+        assert_eq!(end.len(), 2);
+        assert_eq!(
+            end[0]["_meta"]["terminal_output_delta"]["data"],
+            "\n[command timed out after 1s]\n"
+        );
+        assert_eq!(end[1]["_meta"]["terminal_exit"]["exit_code"], Value::Null);
+
+        // Other tools, and clients without terminals, are as before.
+        let other = Update::ToolStart {
+            id: "t3".into(),
+            name: "tasks".into(),
+            arguments: json!({}),
+        };
+        assert!(terminals.map(&other, None)[0].get("content").is_none());
+        let mut plain = Terminals::default();
+        let start = Update::ToolStart {
+            id: "t4".into(),
+            name: tools::SHELL.into(),
+            arguments: json!({"command": "ls"}),
+        };
+        assert!(plain.map(&start, None)[0].get("content").is_none());
+        assert!(plain.map(&output("x"), None).is_empty());
+    }
+
+    #[test]
+    fn background_shell_output_goes_to_its_call_terminal() {
+        let mut terminals = Terminals {
+            enabled: true,
+            ..Terminals::default()
+        };
+        terminals.map(
+            &Update::ToolStart {
+                id: "b1".into(),
+                name: tools::SHELL.into(),
+                arguments: json!({"command": "serve", "background": true}),
+            },
+            None,
+        );
+        let end = terminals.map(
+            &Update::ToolEnd {
+                id: "b1".into(),
+                output: "started task t1".into(),
+                is_error: false,
+            },
+            None,
+        );
+        assert_eq!(end[0]["status"], "completed");
+        assert_eq!(end[0]["content"][0]["type"], "terminal");
+        assert_eq!(end[0]["content"][1]["content"]["text"], "started task t1");
+
+        let mut view = TaskView {
+            terminal: true,
+            ..TaskView::default()
+        };
+        let spawned = TaskEvent::Spawned {
+            id: "t1".into(),
+            name: "serve".into(),
+            kind: "shell",
+            call_id: "b1".into(),
+            output: PathBuf::from("/x.log"),
+        };
+        assert!(
+            view.map(&spawned).is_empty(),
+            "no AIR updates without asyncTasks"
+        );
+        let output = TaskEvent::Output {
+            id: "t1".into(),
+            call_id: "b1".into(),
+            data: "listening\n".into(),
+        };
+        let delta = view.map(&output);
+        assert_eq!(delta[0]["toolCallId"], "b1");
+        assert_eq!(
+            delta[0]["_meta"]["terminal_output_delta"]["data"],
+            "listening\n"
+        );
+        let state = TaskEvent::State {
+            id: "t1".into(),
+            state: crate::tasks::State::Completed,
+            call_id: "b1".into(),
+            summary: "done".into(),
+        };
+        let end = view.map(&state);
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0]["_meta"]["terminal_exit"]["terminal_id"], "b1");
+        assert!(
+            end[0].get("status").is_none(),
+            "the call itself already completed"
+        );
+
+        let mut both = TaskView {
+            async_tasks: true,
+            terminal: true,
+            ..TaskView::default()
+        };
+        assert_eq!(both.map(&spawned).len(), 2);
+        assert_eq!(both.map(&output).len(), 1);
+        assert_eq!(both.map(&state).len(), 2);
+    }
     use std::path::Path;
 
     #[test]
@@ -1217,6 +1558,7 @@ mod tests {
     fn session_ids_cannot_leave_the_sessions_directory() {
         let server = Server {
             async_tasks: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
             quota: Arc::default(),
             settings: Settings {
                 home: PathBuf::from("/h"),
