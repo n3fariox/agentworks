@@ -49,18 +49,30 @@ fn message(method: &str, params: Value) -> UntypedMessage {
         params,
     }
 }
-fn model_option(response: &Value, current: Value) -> Result<Value> {
-    let models = response["data"]
-        .as_array()
-        .ok_or_else(|| failure("Codex returned no model list"))?;
-    let options: Vec<_> = models
+fn model_option_from_list(models: &[Value], current: Value, preserve_current: bool) -> Value {
+    let mut options: Vec<_> = models
         .iter()
         .filter(|m| m["hidden"] != true)
         .map(|m| json!({"value":m["model"],"name":m["displayName"]}))
         .collect();
-    Ok(
-        json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":current,"options":options}),
-    )
+    if preserve_current
+        && let Some(model) = current.as_str().filter(|s| !s.is_empty())
+        && !options.iter().any(|o| o["value"] == model)
+    {
+        let display = models
+            .iter()
+            .find(|m| m["model"] == model)
+            .and_then(|m| m["displayName"].as_str())
+            .unwrap_or(model);
+        options.push(json!({"value":model,"name":display}));
+    }
+    json!({"id":"model","name":"Model","category":"model","type":"select","currentValue":current,"options":options})
+}
+fn model_option(response: &Value, current: Value) -> Result<Value> {
+    let models = response["data"]
+        .as_array()
+        .ok_or_else(|| failure("Codex returned no model list"))?;
+    Ok(model_option_from_list(models, current, false))
 }
 fn update(cx: &ConnectionTo<Client>, id: &str, update: Value) -> Result<()> {
     cx.send_notification(message(
@@ -75,6 +87,7 @@ struct Session {
     host_policy: Value,
     roots: Vec<String>,
     skills: Vec<Value>,
+    resumed: bool,
     configuring: bool,
     usage: Value,
     last_completed: Option<String>,
@@ -332,6 +345,7 @@ impl Bridge {
                         settings,
                         roots,
                         skills: Vec::new(),
+                        resumed: method != "session/new",
                         configuring: false,
                         usage: Value::Null,
                         last_completed: None,
@@ -384,25 +398,7 @@ impl Bridge {
                 self.forget_children(id);
                 Ok(json!({}))
             }
-            "session/list" => {
-                let response = self
-                    .rpc("thread/list", json!({"cwd":p["cwd"],"cursor":p["cursor"]}))
-                    .await?;
-                let sessions: Vec<_> = response["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|t| {
-                        // ACP accepts RFC3339, whereas Codex uses Unix seconds.
-                        let mut item = json!({"sessionId":t["id"],"cwd":t["cwd"]});
-                        if let Some(title) = t["name"].as_str().or_else(|| t["preview"].as_str()) {
-                            item["title"] = json!(title);
-                        }
-                        item
-                    })
-                    .collect();
-                Ok(json!({"sessions":sessions,"nextCursor":response["nextCursor"]}))
-            }
+            "session/list" => self.list_sessions(&p).await,
             "session/set_config_option" | "session/set_mode" => {
                 let id = field(&p, "sessionId")?;
                 let key = if method == "session/set_mode" {
@@ -524,14 +520,83 @@ impl Bridge {
         }
     }
 
+    async fn list_sessions(&self, p: &Value) -> Result<Value> {
+        let target = match p.get("cwd") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(cwd)) => Some(canonical_path(cwd)),
+            _ => return Err(invalid("cwd must be a string")),
+        };
+        let mut cursor = p.get("cursor").cloned().unwrap_or(Value::Null);
+        let mut seen = std::collections::HashSet::new();
+        let mut sessions = Vec::new();
+        let max_pages = if target.is_some() { 100 } else { 1 };
+        for _ in 0..max_pages {
+            let response = self
+                .rpc(
+                    "thread/list",
+                    json!({
+                        "cursor": cursor,
+                        "sourceKinds": ["cli", "vscode", "appServer"],
+                    }),
+                )
+                .await?;
+            for t in response["data"]
+                .as_array()
+                .ok_or_else(|| failure("Malformed Codex thread list"))?
+            {
+                if is_excluded_thread(t) {
+                    continue;
+                }
+                if let Some(target) = &target
+                    && !t["cwd"]
+                        .as_str()
+                        .is_some_and(|cwd| canonical_path(cwd) == *target)
+                {
+                    continue;
+                }
+                // ACP accepts RFC3339, whereas Codex uses Unix seconds.
+                let mut item = json!({"sessionId":t["id"],"cwd":t["cwd"]});
+                if let Some(title) = t["name"].as_str().or_else(|| t["preview"].as_str()) {
+                    item["title"] = json!(title);
+                }
+                sessions.push(item);
+            }
+            cursor = response["nextCursor"].clone();
+            if cursor.is_null() || target.is_none() || sessions.len() >= 25 {
+                break;
+            }
+            if !seen.insert(cursor.to_string()) {
+                return Err(failure("Codex repeated a thread list cursor"));
+            }
+        }
+        Ok(json!({"sessions":sessions,"nextCursor":cursor}))
+    }
+
     async fn config_options(&self, id: &str) -> Result<Value> {
-        let response = self.rpc("model/list", json!({})).await?;
+        let (recorded_model, resumed) = {
+            let sessions = self.sessions.lock().unwrap();
+            let s = sessions.get(id).ok_or_else(|| invalid("Unknown session"))?;
+            (
+                s.settings["model"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_owned),
+                s.resumed,
+            )
+        };
+        let models_list = match self.rpc("model/list", json!({})).await {
+            Ok(response) => response["data"]
+                .as_array()
+                .ok_or_else(|| failure("Codex returned no model list"))?
+                .clone(),
+            Err(_) if resumed && recorded_model.is_some() => Vec::new(),
+            Err(error) => return Err(error),
+        };
         let sessions = self.sessions.lock().unwrap();
         let s = sessions.get(id).ok_or_else(|| invalid("Unknown session"))?;
-        let models = response["data"]
-            .as_array()
-            .ok_or_else(|| failure("Codex returned no model list"))?;
-        let current = models.iter().find(|m| m["model"] == s.settings["model"]);
+        let current = models_list
+            .iter()
+            .find(|m| m["model"] == s.settings["model"]);
         let efforts: Vec<_> = current
             .into_iter()
             .flat_map(|m| {
@@ -542,7 +607,11 @@ impl Bridge {
             })
             .map(|e| json!({"value":e["reasoningEffort"],"name":e["reasoningEffort"]}))
             .collect();
-        let mut result = vec![model_option(&response, s.settings["model"].clone())?];
+        let mut result = vec![model_option_from_list(
+            &models_list,
+            s.settings["model"].clone(),
+            resumed,
+        )];
         if !efforts.is_empty() {
             result.push(json!({"id":"reasoning_effort","name":"Reasoning effort","category":"thought_level","type":"select","currentValue":s.settings["effort"].as_str().or_else(||current.and_then(|m|m["defaultReasoningEffort"].as_str())),"options":efforts}));
         }
@@ -884,6 +953,14 @@ impl Bridge {
         }
         Err(failure("Codex app-server exited"))
     }
+}
+
+fn canonical_path(path: &str) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
+}
+
+fn is_excluded_thread(thread: &Value) -> bool {
+    thread["source"] == "exec" || thread["source"]["subAgent"].is_object()
 }
 
 fn workspace_roots(p: &Value) -> Result<Vec<String>> {
@@ -1320,5 +1397,34 @@ mod session_config_tests {
             .unwrap();
         assert!(inherited.contains(&json!("PATH")));
         assert!(config["mcp_servers"]["remote"].get("env_vars").is_none());
+    }
+
+    #[test]
+    fn model_option_preserves_recorded_model_only_when_requested() {
+        let empty = Vec::new();
+        let fresh = model_option_from_list(&empty, json!("test-model"), false);
+        assert_eq!(fresh["options"], json!([]));
+        let resumed = model_option_from_list(&empty, json!("legacy-model"), true);
+        assert_eq!(
+            resumed["options"],
+            json!([{"value":"legacy-model","name":"legacy-model"}])
+        );
+
+        let hidden = vec![json!({"model":"legacy-model","displayName":"Legacy","hidden":true})];
+        let preserved = model_option_from_list(&hidden, json!("legacy-model"), true);
+        assert_eq!(
+            preserved["options"],
+            json!([{"value":"legacy-model","name":"Legacy"}])
+        );
+    }
+
+    #[test]
+    fn excluded_threads_skip_exec_and_subagents() {
+        assert!(is_excluded_thread(&json!({"id":"1","source":"exec"})));
+        assert!(is_excluded_thread(
+            &json!({"id":"2","source":{"subAgent":{"thread_spawn":{}}}})
+        ));
+        assert!(!is_excluded_thread(&json!({"id":"3","source":"appServer"})));
+        assert!(!is_excluded_thread(&json!({"id":"4"})));
     }
 }

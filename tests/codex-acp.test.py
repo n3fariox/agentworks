@@ -153,9 +153,23 @@ def harness():
             if os.environ.get("ACP_FIXTURE_MODEL_ERROR") or (os.environ.get("ACP_FIXTURE_COLD_MODELS_ERROR") and model_lists > 1):
                 send(dict(id=v["id"],error=dict(code=-32603,message="Model discovery unavailable")))
                 continue
+            if os.environ.get("ACP_FIXTURE_EMPTY_RESUME_MODELS"):
+                send(dict(id=v["id"],result=dict(data=[])))
+                continue
+            if os.environ.get("ACP_FIXTURE_HIDDEN_RESUME_MODELS"):
+                send(dict(id=v["id"],result=dict(data=[dict(model="test-model", displayName="Test Model", hidden=True), dict(model="newer-model", displayName="Newer Model")])))
+                continue
             result = dict(data=[dict(model="test-model", displayName="Test Model", additionalSpeedTiers=["fast"], supportedReasoningEfforts=[dict(reasoningEffort="medium"), dict(reasoningEffort="high")], defaultReasoningEffort="medium")])
         elif method == "thread/list":
-            result = dict(data=[dict(id="thread-1", cwd=os.environ.get("ACP_FIXTURE_CWD","/tmp"), preview="Previous chat")], nextCursor=None)
+            assert p.get("sourceKinds") == ["cli", "vscode", "appServer"]
+            if os.environ.get("ACP_FIXTURE_LIST_PAGED"):
+                if p.get("cursor") is None:
+                    result = dict(data=[dict(id="other-thread", cwd="/elsewhere", preview="Other"), dict(id="exec-thread", cwd=os.environ.get("ACP_FIXTURE_CWD","/tmp"), source="exec", preview="Exec run")], nextCursor="list-2")
+                else:
+                    assert p["cursor"] == "list-2"
+                    result = dict(data=[dict(id="thread-1", cwd=os.environ.get("ACP_FIXTURE_CWD","/tmp"), source="appServer", preview="Previous chat")], nextCursor=None)
+            else:
+                result = dict(data=[dict(id="thread-1", cwd=os.environ.get("ACP_FIXTURE_CWD","/tmp"), preview="Previous chat")], nextCursor=None)
         elif method == "thread/read":
             if p["threadId"] == "child-b" and os.environ.get("ACP_FIXTURE_MISSING_CHILD"):
                 send(dict(id=v["id"],error=dict(code=-32602,message="Child history was deleted")))
@@ -213,7 +227,7 @@ def harness():
                 send(dict(id=v["id"],error=dict(code=-32603,message="Skill discovery unavailable")))
                 continue
             assert p["cwds"]
-            result=dict(data=[dict(skills=[dict(name="check",description="Check the project",path="/tmp/check/SKILL.md",enabled=True),dict(name="disabled",description="Disabled skill",path="/tmp/disabled/SKILL.md",enabled=False)])])
+            result=dict(data=[dict(skills=[dict(name="check",description="Check the project",path="/tmp/check/SKILL.md",enabled=True),dict(name="Visualize",description="Bundled visualizer",path="/tmp/visualize/SKILL.md",enabled=True),dict(name="disabled",description="Disabled skill",path="/tmp/disabled/SKILL.md",enabled=False)])])
         elif method == "mcpServerStatus/list":
             assert p["threadId"]
             assert p["detail"] == "toolsAndAuthOnly"
@@ -364,6 +378,19 @@ class BridgeTests(unittest.TestCase):
                 env["ACP_FIXTURE_MODEL_ERROR"]="1"
         if self._testMethodName == "test_full_access_policy_precedes_native_initialization":
             env["ACP_FIXTURE_REQUIRE_OPEN_SANDBOX"]="danger-full-access"
+        if self._testMethodName == "test_session_list_resolves_symlinks_and_excludes_exec":
+            real_dir = Path(self.native_fixture.name) / "real"
+            real_dir.mkdir()
+            self.symlink_cwd = Path(self.native_fixture.name) / "link"
+            self.symlink_cwd.symlink_to(real_dir)
+            env["ACP_FIXTURE_CWD"] = str(real_dir)
+            env["ACP_FIXTURE_LIST_PAGED"] = "1"
+        if self._testMethodName == "test_resume_keeps_recorded_model_when_catalog_empty":
+            env["ACP_FIXTURE_EMPTY_RESUME_MODELS"] = "1"
+        if self._testMethodName == "test_resume_keeps_hidden_recorded_model":
+            env["ACP_FIXTURE_HIDDEN_RESUME_MODELS"] = "1"
+        if self._testMethodName == "test_resume_keeps_recorded_model_when_model_list_errors":
+            env["ACP_FIXTURE_MODEL_ERROR"] = "1"
         self.process = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.addCleanup(self.close)
         self.messages = queue.Queue()
@@ -758,6 +785,7 @@ class BridgeTests(unittest.TestCase):
         announced=[v["params"]["update"] for v in self.seen if v.get("method")=="session/update" and v["params"]["update"]["sessionUpdate"]=="available_commands_update"]
         names={c["name"] for c in announced[-1]["availableCommands"]}
         self.assertIn("$check", names)
+        self.assertNotIn("$Visualize", names)
         self.assertNotIn("$disabled", names)
         for text in ["$check", "Please use $check for this task", "/check do this", "$check and $check"]:
             self.assertEqual(self.prompt(text)["stopReason"], "end_turn")
@@ -765,9 +793,33 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(native["params"]["input"], [
                 dict(type="text",text=text.replace("/check", "$check", 1),text_elements=[]),
                 dict(type="skill",name="check",path="/tmp/check/SKILL.md")])
-        self.prompt("$disabled word$check $checking")
+        self.prompt("$disabled $Visualize word$check $checking")
         native=[v for v in self.native_requests() if v.get("method")=="turn/start"][-1]
         self.assertEqual(len(native["params"]["input"]), 1)
+
+    def test_session_list_resolves_symlinks_and_excludes_exec(self):
+        listed = self.call("session/list", dict(cwd=str(self.symlink_cwd)))
+        self.assertEqual([s["sessionId"] for s in listed["sessions"]], ["thread-1"])
+        self.assertIsNone(listed["nextCursor"])
+        self.assertEqual(self.call("session/list", dict(cwd="/no-such-dir"))["sessions"], [])
+
+    def test_resume_keeps_recorded_model_when_catalog_empty(self):
+        resumed = self.call("session/resume", dict(sessionId="thread-1", cwd="/tmp", mcpServers=[]))
+        model = next(o for o in resumed["configOptions"] if o["id"] == "model")
+        self.assertEqual(model["currentValue"], "test-model")
+        self.assertEqual([o["value"] for o in model["options"]], ["test-model"])
+
+    def test_resume_keeps_hidden_recorded_model(self):
+        resumed = self.call("session/resume", dict(sessionId="thread-1", cwd="/tmp", mcpServers=[]))
+        model = next(o for o in resumed["configOptions"] if o["id"] == "model")
+        self.assertEqual(model["currentValue"], "test-model")
+        self.assertIn(dict(value="test-model", name="Test Model"), model["options"])
+
+    def test_resume_keeps_recorded_model_when_model_list_errors(self):
+        resumed = self.call("session/resume", dict(sessionId="thread-1", cwd="/tmp", mcpServers=[]))
+        model = next(o for o in resumed["configOptions"] if o["id"] == "model")
+        self.assertEqual(model["currentValue"], "test-model")
+        self.assertEqual([o["value"] for o in model["options"]], ["test-model"])
 
     def test_skill_discovery_failure_keeps_session_usable(self):
         self.session()

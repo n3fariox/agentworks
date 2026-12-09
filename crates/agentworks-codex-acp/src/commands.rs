@@ -88,7 +88,9 @@ impl Bridge {
             .flat_map(|entry| entry["skills"].as_array().into_iter().flatten())
             .filter(|s| {
                 s["enabled"] != false
-                    && s["name"].as_str().is_some_and(|n| !n.is_empty())
+                    && s["name"]
+                        .as_str()
+                        .is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case("visualize"))
                     && s["path"].is_string()
             })
             .filter(|s| seen.insert(s["name"].as_str().unwrap().to_owned()))
