@@ -107,6 +107,55 @@ pub fn configuration(s: &Session) -> Vec<McpServer> {
     servers
 }
 
+fn is_windows_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\\.\"))
+    {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = path
+        .strip_prefix(r"\\")
+        .or_else(|| path.strip_prefix("//"))
+    {
+        let sep = |c| c == '\\' || c == '/';
+        if let Some((server, share)) = rest.split_once(sep) {
+            return !server.is_empty() && !share.is_empty() && !share.starts_with(sep);
+        }
+    }
+    false
+}
+
+/// Checks command absoluteness against the remote worker's OS rather than the server's.
+fn is_remote_absolute(platform: Option<&str>, path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    if platform.is_some_and(|p| p == "windows" || p.starts_with("windows-")) {
+        is_windows_absolute(path)
+    } else {
+        path.starts_with('/')
+    }
+}
+
+fn remote_relay(worker: &Value) -> Option<(std::path::PathBuf, String)> {
+    let relay = &worker["mcpRelay"];
+    let (command, endpoint) = (relay["command"].as_str()?, relay["endpoint"].as_str()?);
+    let address = endpoint.parse::<SocketAddr>().ok()?;
+    if !address.ip().is_loopback() || !is_remote_absolute(worker["platform"].as_str(), command) {
+        return None;
+    }
+    Some((command.into(), endpoint.to_owned()))
+}
+
 fn bridge(s: &Session) -> Vec<McpServer> {
     let (command, endpoint) = if s.host_id == "local" {
         (
@@ -117,19 +166,10 @@ fn bridge(s: &Session) -> Vec<McpServer> {
         let Some(live) = crate::hosts::registry().and_then(|hosts| hosts.live(&s.host_id)) else {
             return Vec::new();
         };
-        let relay = &live.worker()["mcpRelay"];
-        let (Some(command), Some(endpoint)) =
-            (relay["command"].as_str(), relay["endpoint"].as_str())
-        else {
+        let Some(relay) = remote_relay(live.worker()) else {
             return Vec::new();
         };
-        let Ok(address) = endpoint.parse::<SocketAddr>() else {
-            return Vec::new();
-        };
-        if !address.ip().is_loopback() || !std::path::Path::new(command).is_absolute() {
-            return Vec::new();
-        }
-        (command.into(), endpoint.to_owned())
+        relay
     };
     let server = McpServerStdio::new("agentworks", command)
         .args(vec!["mcp".into()])
@@ -750,6 +790,88 @@ pub async fn serve_bridge(app: App, listener: TcpListener) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_relay_validates_command_path_for_worker_platform() {
+        for (platform, command) in [
+            ("windows-x86_64", r"c:\Users\alice\agentworks-worker.exe"),
+            (
+                "windows-aarch64",
+                r"C:\Users\alice\AppData\Local\agentworks\agentworks-worker.exe",
+            ),
+            ("windows-x86_64", "C:/agentworks/agentworks-worker.exe"),
+            ("windows-x86_64", r"\\?\C:\agentworks-worker.exe"),
+            ("windows-x86_64", r"\\server\share\agentworks-worker.exe"),
+            ("linux-x86_64", "/usr/local/bin/agentworks"),
+            ("macos-aarch64", "/opt/agentworks/agentworks"),
+        ] {
+            let worker = json!({
+                "platform": platform,
+                "mcpRelay": {
+                    "command": command,
+                    "endpoint": "127.0.0.1:45123",
+                },
+            });
+            assert_eq!(
+                remote_relay(&worker),
+                Some((
+                    std::path::PathBuf::from(command),
+                    "127.0.0.1:45123".to_owned()
+                )),
+                "{platform} {command}"
+            );
+        }
+
+        for (platform, command, endpoint) in [
+            ("windows-x86_64", "agentworks-worker.exe", "127.0.0.1:45123"),
+            ("windows-x86_64", r"C:agentworks-worker.exe", "127.0.0.1:45123"),
+            ("windows-x86_64", r"\agentworks-worker.exe", "127.0.0.1:45123"),
+            ("windows-x86_64", "/usr/local/bin/agentworks", "127.0.0.1:45123"),
+            ("windows-x86_64", r"\\server\", "127.0.0.1:45123"),
+            ("windows-x86_64", r"\\?\", "127.0.0.1:45123"),
+            ("linux-x86_64", r"C:\agentworks-worker.exe", "127.0.0.1:45123"),
+            ("linux-x86_64", "agentworks", "127.0.0.1:45123"),
+            ("windows-x86_64", "C:\\agentworks-worker.exe\0", "127.0.0.1:45123"),
+            ("windows-x86_64", r"C:\agentworks-worker.exe", "10.0.0.2:45123"),
+        ] {
+            let worker = json!({
+                "platform": platform,
+                "mcpRelay": {
+                    "command": command,
+                    "endpoint": endpoint,
+                },
+            });
+            assert_eq!(
+                remote_relay(&worker),
+                None,
+                "{platform} {command} {endpoint}"
+            );
+        }
+
+        let (command, endpoint) = remote_relay(&json!({
+            "platform": "windows-x86_64",
+            "mcpRelay": {
+                "command": r"c:\Users\alice\agentworks-worker.exe",
+                "endpoint": "127.0.0.1:45123",
+            },
+        }))
+        .unwrap();
+        assert_eq!(endpoint, "127.0.0.1:45123");
+        let server = McpServer::Stdio(
+            McpServerStdio::new("agentworks", command)
+                .args(vec!["mcp".into()])
+                .env(vec![EnvVariable::new("AGENTWORKS_MCP_ENDPOINT", endpoint)]),
+        );
+        assert_eq!(
+            serde_json::to_value(server).unwrap(),
+            json!({
+                "name": "agentworks",
+                "command": r"c:\Users\alice\agentworks-worker.exe",
+                "args": ["mcp"],
+                "env": [{"name": "AGENTWORKS_MCP_ENDPOINT", "value": "127.0.0.1:45123"}],
+            })
+        );
+    }
 
     #[test]
     fn session_servers_launch_in_the_session_directory_on_the_local_host_only() {
