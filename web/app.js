@@ -2533,7 +2533,7 @@ setupContextMenu({onError:message=>toast(message),resolve(target){
       {label:'Fork session…',run:()=>openFork(session)},
       {label:'Rename session…',run:()=>openRename(session)},
       {label:'Session settings…',run:()=>timeoutControls.open(session)},
-      ...(session.provider==='goose'&&session.modelProvider?[{label:'Change model provider…',disabled:!['idle','error'].includes(sessionActionStatus(session))||!!session.archived||!!session.providerHistoryDeletion,run:()=>sessionModelProvider.open(session)}]:[]),
+      ...((session.provider==='goose'&&session.modelProvider)||session.provider==='harness'?[{label:'Change model provider…',disabled:!['idle','error'].includes(sessionActionStatus(session))||!!session.archived||!!session.providerHistoryDeletion,run:()=>sessionModelProvider.open(session)}]:[]),
       {label:'Change directory…',disabled:!canRestartSession(session),run:()=>changeDirectory(session)},
       ...(supportsAdditional(session)?[{label:'Additional directories…',disabled:!canRestartSession(session),run:()=>additionalDirectories.open(session)}]:[]),
       {label:'Restart harness',disabled:!canRestartSession(session),run:()=>sessionLifecycle(session,'restart')},

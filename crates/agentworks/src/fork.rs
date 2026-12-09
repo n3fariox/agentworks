@@ -407,7 +407,7 @@ pub fn apply(s: &Session, seed: Seed, child_cwd: &Path) -> Result<(), Error> {
     if s.provider != next.lineage.parent_provider.as_deref().unwrap_or("")
         || !matches!(
             agentworks_runtime::provider::cli_provider(&s.provider),
-            "codex" | "claude" | "goose"
+            "codex" | "claude" | "goose" | "harness"
         )
     {
         next.lineage.source_message_id = None;

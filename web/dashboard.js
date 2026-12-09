@@ -165,14 +165,16 @@ function renderActiveTurns(catalog, sessions) {
   }
   root.append(card);
 }
-// Goose reaches models through provider profiles, so its quota is per profile.
+// Goose and the Agentworks harness reach models through provider profiles, so their quota is per profile.
 export function familyLabel(family, profiles = []) {
   if (family === 'claude') return 'Claude';
   if (family === 'codex') return 'Codex';
   if (family === 'antigravity') return 'Antigravity';
-  if (!family.startsWith('goose/')) return family;
-  const id = family.slice(6);
-  return `Goose · ${id === 'default' ? 'default provider' : profiles.find(p => p.id === id)?.name || id}`;
+  const [harness, id] = family.split('/');
+  if (!id || !['goose', 'harness'].includes(harness)) return family;
+  const name = harness === 'goose' ? 'Goose' : 'Agentworks harness';
+  const fallback = harness === 'goose' ? 'default provider' : 'host environment';
+  return `${name} · ${id === 'default' ? fallback : profiles.find(p => p.id === id)?.name || id}`;
 }
 function renderQuotaMeters(root, key, state) {
   const meters = usageMeters(state).filter(value => value.kind !== 'context');

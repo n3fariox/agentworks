@@ -73,6 +73,8 @@ assert.ok(!gooseView.details.some(d=>d.includes('quota: not reported')));
 assert.equal(quotaFamily('claude-rust'),quotaFamily('claude'));
 assert.equal(quotaFamily('codex-rust','p'),'codex');
 assert.equal(quotaFamily('goose','work'),'goose/work');
+assert.equal(quotaFamily('harness','work'),'harness/work');
+assert.equal(quotaFamily('harness'),'harness/default');
 {
   const t=Date.UTC(2026,0,1);
   const rl=(u,status)=>({kind:'acp',data:{sessionUpdate:'usage_update',_meta:{'_claude/rateLimit':{status,rateLimitType:'five_hour',unifiedWindows:{five_hour:{utilization:u,resetsAt:t/1000+3600}}}}}});

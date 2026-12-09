@@ -242,16 +242,19 @@ mod tests {
                 text: "look at the logs".into(),
             },
             Item::Assistant {
+                id: String::new(),
                 parts: vec![call("a")],
                 native: None,
             },
             result("a", &"x".repeat(5000)),
             Item::Assistant {
+                id: String::new(),
                 parts: vec![call("b")],
                 native: None,
             },
             result("b", "short"),
             Item::Assistant {
+                id: String::new(),
                 parts: vec![call("c")],
                 native: None,
             },

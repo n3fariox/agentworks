@@ -333,14 +333,38 @@ pub struct Rebind {
     model: Option<String>,
 }
 
-fn rebindable(data: &crate::SessionData) -> Result<String, (StatusCode, String)> {
-    if data.lifecycle.archived
+/// A session that can never change provider: archived, imported, or with
+/// its history or worktree gone.
+fn fixed(data: &crate::SessionData) -> bool {
+    data.lifecycle.archived
         || data.provider_history_deleted
         || data.provider_history_delete_pending
         || data.external
         || data.import_pending
         || data.worktree.as_ref().is_some_and(|w| w.removed.is_some())
-    {
+}
+
+/// Work a provider change would cut short or lose.
+fn busy(data: &crate::SessionData) -> bool {
+    data.turn_active
+        || data.lifecycle.suspended
+        || data.storage_error.is_some()
+        || data.inbox_turn.is_some()
+        || data.queued_prompt.is_some()
+        || data.input_queue.has_pending()
+        || data.continuation.limited
+        || data.continuation.due_at.is_some()
+        || data
+            .async_tasks
+            .tasks
+            .iter()
+            .any(|t| !agentworks_session::async_tasks::terminal(t["state"].as_str().unwrap_or("")))
+}
+
+const NOT_NOW: &str = "Change model provider only while idle or after failed provider startup, with no queued inputs, approvals, continuation, or asynchronous work";
+
+fn rebindable(data: &crate::SessionData) -> Result<String, (StatusCode, String)> {
+    if fixed(data) {
         return Err(fail(
             StatusCode::CONFLICT,
             "This session cannot change model provider",
@@ -353,27 +377,116 @@ fn rebindable(data: &crate::SessionData) -> Result<String, (StatusCode, String)>
         && data.goose_override_session_provider
         && data.goose_binding_pending;
     if (data.status != "idle" && !failed_binding)
-        || data.turn_active
-        || data.lifecycle.suspended
         || data.provider_session_id.is_none()
-        || data.storage_error.is_some()
-        || data.inbox_turn.is_some()
-        || data.queued_prompt.is_some()
-        || data.input_queue.has_pending()
-        || data.continuation.limited
-        || data.continuation.due_at.is_some()
-        || data
-            .async_tasks
-            .tasks
-            .iter()
-            .any(|t| !agentworks_session::async_tasks::terminal(t["state"].as_str().unwrap_or("")))
+        || busy(data)
     {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "Change model provider only while idle or after failed provider startup, with no queued inputs, approvals, continuation, or asynchronous work",
-        ));
+        return Err(fail(StatusCode::CONFLICT, NOT_NOW));
     }
     Ok(current)
+}
+
+/// The Agentworks harness keeps its history apart from any model provider,
+/// so it may change between the providers it supports, or host environment
+/// keys, while idle or after a failed startup.
+fn harness_rebindable(data: &crate::SessionData) -> Result<Option<String>, (StatusCode, String)> {
+    if fixed(data) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "This session cannot change model provider",
+        ));
+    }
+    if !matches!(data.status.as_str(), "idle" | "error") || busy(data) {
+        return Err(fail(StatusCode::CONFLICT, NOT_NOW));
+    }
+    Ok(data.model_provider.clone())
+}
+
+fn valid_model(model: String) -> Result<String, (StatusCode, String)> {
+    let model = model.trim().to_owned();
+    if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        return Err(bad(
+            "Provide a model ID of 1–256 bytes without control characters",
+        ));
+    }
+    Ok(model)
+}
+
+/// Stop the harness, save the new binding, and load the same session again.
+async fn rebind_harness(
+    app: &App,
+    s: &std::sync::Arc<crate::Session>,
+    request: Rebind,
+) -> ApiResult {
+    let current = harness_rebindable(&s.data.lock().unwrap())?;
+    if !s.approvals.lock().unwrap().is_empty() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Resolve approvals before changing model provider",
+        ));
+    }
+    if s.host_id != "local" && app.hosts.live(&s.host_id).is_none() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Connect this host before changing model provider",
+        ));
+    }
+    let target = Some(request.model_provider.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let model = match &target {
+        Some(id) => {
+            // Authorizes the profile for this host and reads its settings
+            // before anything is stopped.
+            let connection = profiles::connection(id, &s.host_id).map_err(bad)?;
+            if !matches!(
+                connection.profile.kind.as_str(),
+                "chatgpt_codex" | "openai-compatible"
+            ) {
+                return Err(bad(
+                    "The Agentworks harness can use ChatGPT and OpenAI-compatible model providers",
+                ));
+            }
+            request.model.unwrap_or(connection.profile.default_model)
+        }
+        None => request
+            .model
+            .ok_or_else(|| bad("Name the model to use with this host's environment"))?,
+    };
+    let model = valid_model(model)?;
+    crate::lifecycle::stop_worker(s).await;
+    s.clear_approvals();
+    s.status("suspended");
+    {
+        let mut data = s.data.lock().unwrap();
+        let mut next = data.clone();
+        next.model_provider = target.clone();
+        // The model Agentworks selects once the harness lists the new provider's.
+        next.models = json!({"configId":"model","currentValue":model,"options":[{"value":model,"name":model}]});
+        s.store
+            .lock()
+            .unwrap()
+            .save_state(&s.id, &next)
+            .map_err(|_| {
+                fail(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "Could not save model provider binding; session remains stopped",
+                )
+            })?;
+        *data = next;
+    }
+    s.emit(
+        "model_provider",
+        json!({"modelProvider":target,"previous":current,"model":model}),
+    );
+    s.emit("session_updated", s.meta());
+    if let Err(error) = crate::resume_locked(app, s).await {
+        s.emit("error", json!({"message":format!("Model provider binding saved, but restart failed: {}. Resume to retry the saved binding.", error.1)}));
+        s.status("error");
+        return Err(error);
+    }
+    Ok(Json(
+        json!({"accepted":true,"modelProvider":target,"model":model}),
+    ))
 }
 
 fn endpoint_transition(
@@ -412,8 +525,13 @@ pub async fn rebind(
     crate::service_restart::allow_start(&app)?;
     let s = crate::session(&app, &id)?;
     crate::communication::not_slotted(&app, &s, "Changing model provider")?;
+    if s.provider == "harness" {
+        return rebind_harness(&app, &s, request).await;
+    }
     if s.provider != "goose" {
-        return Err(bad("Changing model provider requires Goose"));
+        return Err(bad(
+            "Changing model provider requires Goose or the Agentworks harness",
+        ));
     }
     let current = rebindable(&s.data.lock().unwrap())?;
     if !s.approvals.lock().unwrap().is_empty() {
@@ -446,16 +564,7 @@ pub async fn rebind(
             "Only managed OpenAI-compatible provider transitions are supported; subscription transitions are not supported",
         ));
     }
-    let model = request
-        .model
-        .unwrap_or(target.profile.default_model)
-        .trim()
-        .to_owned();
-    if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
-        return Err(bad(
-            "Provide a model ID of 1–256 bytes without control characters",
-        ));
-    }
+    let model = valid_model(request.model.unwrap_or(target.profile.default_model))?;
     crate::lifecycle::stop_worker(&s).await;
     s.clear_approvals();
     s.status("suspended");
@@ -509,6 +618,35 @@ mod rebind_tests {
             json!([{"value":"agentworks/a","name":"a"}])
         );
     }
+    #[test]
+    fn the_harness_changes_provider_while_idle_or_failed_with_or_without_one() {
+        assert_eq!(
+            harness_rebindable(&idle()).unwrap().as_deref(),
+            Some("original")
+        );
+        let mut data = idle();
+        data.model_provider = None;
+        data.provider_session_id = None;
+        data.status = "error".into();
+        assert_eq!(harness_rebindable(&data).unwrap(), None);
+        for status in ["starting", "running", "suspended", "closed"] {
+            let mut data = idle();
+            data.status = status.into();
+            assert!(harness_rebindable(&data).is_err(), "{status}");
+        }
+        let reject: &[fn(&mut crate::SessionData)] = &[
+            |d| d.turn_active = true,
+            |d| d.lifecycle.archived = true,
+            |d| d.lifecycle.suspended = true,
+            |d| d.external = true,
+        ];
+        for change in reject {
+            let mut data = idle();
+            change(&mut data);
+            assert!(harness_rebindable(&data).is_err());
+        }
+    }
+
     #[test]
     fn rebinding_requires_an_existing_managed_idle_session_without_work() {
         assert_eq!(rebindable(&idle()).unwrap(), "original");

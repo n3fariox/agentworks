@@ -35,6 +35,10 @@ pub enum Item {
     },
     /// One model reply.
     Assistant {
+        /// Stable across edits; clients name a reply by it, such as to fork
+        /// at it. Empty in histories written before ids.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
         parts: Vec<Part>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         native: Option<Value>,
@@ -292,6 +296,7 @@ mod tests {
         let items = vec![
             Item::User { text: "hi".into() },
             Item::Assistant {
+                id: String::new(),
                 parts: vec![
                     Part::Reasoning {
                         text: "think".into(),

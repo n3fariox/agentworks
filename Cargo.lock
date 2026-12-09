@@ -270,6 +270,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol 3.4.0",
  "futures",
+ "http",
  "libc",
  "process-wrap",
  "reqwest",

@@ -112,6 +112,10 @@ calling a tool: that reply ends the turn, so say what was produced and where.";
 /// What a turn reports while it runs.
 #[derive(Clone, Debug)]
 pub enum Update {
+    /// The events that follow, until the next one, belong to reply `id`.
+    MessageStart {
+        id: String,
+    },
     Model(Event),
     ToolStart {
         id: String,
@@ -431,6 +435,10 @@ impl Agent {
                     }
                 }
             };
+            let message_id = uuid::Uuid::new_v4().to_string();
+            let _ = updates.send(Update::MessageStart {
+                id: message_id.clone(),
+            });
             let request = TurnRequest {
                 system: &self.system,
                 items: history.items(),
@@ -438,6 +446,7 @@ impl Agent {
                 effort: self.effort,
                 max_tokens: self.max_tokens,
                 cache_key: Some(history.id()),
+                message_id: &message_id,
             };
             let result = match self.model.turn(&request, events) {
                 Ok(reply) => tokio::join!(reply, forward).0,
@@ -492,6 +501,7 @@ impl Agent {
             effort: None,
             max_tokens: Some(8_000),
             cache_key: None,
+            message_id: "",
         };
         let (events, _ignored) = mpsc::unbounded_channel();
         let reply = self.model.turn(&request, events)?.await?;
@@ -744,6 +754,7 @@ mod tests {
         };
         history
             .push(Item::Assistant {
+                id: String::new(),
                 parts: vec![call("done"), call("open")],
                 native: None,
             })
@@ -796,6 +807,7 @@ mod tests {
     fn reply(parts: Vec<Part>, finish: Finish) -> Reply {
         Reply {
             item: Item::Assistant {
+                id: String::new(),
                 parts,
                 native: None,
             },
@@ -1211,6 +1223,7 @@ mod tests {
                 .unwrap();
             history
                 .push(Item::Assistant {
+                    id: String::new(),
                     parts: vec![Part::ToolCall {
                         id: format!("e{n}"),
                         name: tools::SHELL.into(),
@@ -1229,6 +1242,7 @@ mod tests {
                 .unwrap();
             history
                 .push(Item::Assistant {
+                    id: String::new(),
                     parts: vec![Part::Text {
                         text: format!("answer {n}"),
                     }],
