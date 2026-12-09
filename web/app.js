@@ -78,7 +78,7 @@ const uuid = () => globalThis.crypto.randomUUID?.() ?? Array.from(crypto.getRand
 const labels = {goose:'Goose · embedded',harness:'Agentworks harness',demo:'Demo agent',claude:'Claude','claude-rust':'Claude',codex:'Codex','codex-rust':'Codex',opencode:'OpenCode',antigravity:'Antigravity',hermes:'Hermes · System','hermes-managed':'Hermes · Managed'};
 // Sessions saved under the retired npm adapter IDs now run the Rust bridges.
 const currentProvider=id=>({claude:'claude-rust',codex:'codex-rust'})[id]||id;
-const icons = {goose:'◉',demo:'◈',claude:'✳','claude-rust':'✳',codex:'⌘','codex-rust':'⌘',opencode:'▣',antigravity:'△',hermes:'☿','hermes-managed':'☿'};
+const icons = {goose:'◉',harness:'❖',demo:'◈',claude:'✳','claude-rust':'✳',codex:'⌘','codex-rust':'⌘',opencode:'▣',antigravity:'△',hermes:'☿','hermes-managed':'☿'};
 // Opt-in harnesses are hidden until switched on; the rest are shown until switched off.
 const providerHidden=(provider,settings)=>provider.optIn?!(settings.shownProviders||[]).includes(provider.id):(settings.hiddenProviders||[]).includes(provider.id);
 function readStorage(storage,key,fallback){try{return JSON.parse(storage.getItem(key))??fallback;}catch{return fallback;}}
