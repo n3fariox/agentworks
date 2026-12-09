@@ -180,7 +180,10 @@ fn prepare_managed_hermes() -> std::io::Result<()> {
     let config = std::fs::read_to_string(home.join("config.yaml")).unwrap_or_default();
     let program = hermes_path().unwrap_or_else(|| "hermes".into());
     for (key, value, present) in MANAGED_HERMES_SETTINGS {
-        if config.lines().any(|line| line.trim_start().starts_with(present)) {
+        if config
+            .lines()
+            .any(|line| line.trim_start().starts_with(present))
+        {
             continue;
         }
         let output = std::process::Command::new(&program)
@@ -324,7 +327,8 @@ pub fn agent_config(provider: &str, api_key_mode: bool, host_profile: bool) -> A
     } else if cli_provider(provider) == "hermes" {
         // Hermes owns provider authentication. The system entry keeps the user's
         // home, and with it their Hermes memory, skills and sessions.
-        let config = AcpAgentConfig::new(hermes_path().unwrap_or_else(|| "hermes".into())).arg("acp");
+        let config =
+            AcpAgentConfig::new(hermes_path().unwrap_or_else(|| "hermes".into())).arg("acp");
         if provider == "hermes-managed" {
             config.env("HERMES_HOME", managed_hermes_home().to_string_lossy())
         } else {
@@ -398,8 +402,10 @@ pub fn prepare(provider: &str) -> std::io::Result<()> {
         }
     } else if provider == "hermes-managed" {
         prepare_managed_hermes()?;
-    } else if !matches!(provider, "demo" | "goose" | "harness" | "antigravity" | "hermes")
-        && use_api_key()
+    } else if !matches!(
+        provider,
+        "demo" | "goose" | "harness" | "antigravity" | "hermes"
+    ) && use_api_key()
     {
         std::fs::create_dir_all(
             runtime_root()
@@ -533,7 +539,11 @@ mod tests {
         let system = agent_config("hermes", false, false);
         assert_eq!(system.arguments(), &["acp"]);
         assert!(!system.environment().contains_key("HERMES_HOME"));
-        assert!(system.removed_environment().contains("AGENTWORKS_HERMES_PATH"));
+        assert!(
+            system
+                .removed_environment()
+                .contains("AGENTWORKS_HERMES_PATH")
+        );
         let managed = agent_config("hermes-managed", true, false);
         assert_eq!(managed.arguments(), &["acp"]);
         assert_eq!(

@@ -1,4 +1,4 @@
-// Settings → Models: status and sign-in for the Hermes · System and Hermes · Managed harnesses.
+// Settings → Harnesses: status and sign-in for the Hermes · System and Hermes · Managed harnesses.
 // Status comes from Hermes's own CLI on this server (both harnesses are local only).
 import {setupTerminal} from './terminal.js';
 

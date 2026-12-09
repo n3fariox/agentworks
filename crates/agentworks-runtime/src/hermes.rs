@@ -30,7 +30,9 @@ fn output(home: Option<&Path>, args: &[&str]) -> Option<String> {
 /// A config value: `Ok(None)` when unset (Hermes then uses its default),
 /// `Err` when Hermes could not be asked.
 fn config_get(home: Option<&Path>, key: &str) -> Result<Option<String>, ()> {
-    let output = hermes(home, &["config", "get", key]).output().map_err(|_| ())?;
+    let output = hermes(home, &["config", "get", key])
+        .output()
+        .map_err(|_| ())?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if output.status.success() {
         Ok(Some(stdout))
@@ -110,7 +112,10 @@ pub fn valid_provider_id(id: &str) -> bool {
 /// `hermes auth add <provider> --no-browser` in the managed home, prepared first.
 /// Device-code providers print a URL and code; API-key providers prompt in the
 /// terminal.
-pub fn login_terminal(provider: &str, hermes_provider: &str) -> Result<crate::terminal::Handle, String> {
+pub fn login_terminal(
+    provider: &str,
+    hermes_provider: &str,
+) -> Result<crate::terminal::Handle, String> {
     if provider != "hermes-managed" {
         return Err("Only the managed Hermes home signs in from Agentworks".into());
     }
@@ -122,7 +127,10 @@ pub fn login_terminal(provider: &str, hermes_provider: &str) -> Result<crate::te
     }
     crate::provider::prepare("hermes-managed").map_err(|e| e.to_string())?;
     let home = managed_hermes_home();
-    let command = hermes(Some(&home), &["auth", "add", hermes_provider, "--no-browser"]);
+    let command = hermes(
+        Some(&home),
+        &["auth", "add", hermes_provider, "--no-browser"],
+    );
     crate::terminal::spawn_command(home, command).map_err(|e| e.to_string())
 }
 
@@ -148,7 +156,15 @@ mod tests {
         for ok in ["openai-codex", "nous", "anthropic", "xai-oauth", "302ai"] {
             assert!(valid_provider_id(ok), "{ok}");
         }
-        for bad in ["", "--help", "-x", "a b", "../x", "Anthropic", &"a".repeat(65)] {
+        for bad in [
+            "",
+            "--help",
+            "-x",
+            "a b",
+            "../x",
+            "Anthropic",
+            &"a".repeat(65),
+        ] {
             assert!(!valid_provider_id(bad), "{bad}");
         }
     }
