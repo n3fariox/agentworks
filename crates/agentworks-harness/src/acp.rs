@@ -7,7 +7,7 @@
 //! a ChatGPT sign-in for this session (a `chatgpt_codex` model provider), in
 //! which case each turn asks the client for a fresh access token.
 use crate::{
-    agent::{Agent, Error as TurnError, Meter, SYSTEM_PROMPT, Update},
+    agent::{AGENT, Agent, Error as TurnError, Meter, SYSTEM_PROMPT, Update},
     history::{History, Item, Part},
     mcp::McpServers,
     project::{Homes, Project},
@@ -609,6 +609,8 @@ impl Server {
             let gate = session.gate.clone();
             tokio::spawn(async move {
                 let mut message = None;
+                // Background calls whose result has not come back yet.
+                let mut starting = HashSet::new();
                 let mut terminals = Terminals {
                     enabled: terminal,
                     ..Terminals::default()
@@ -620,10 +622,23 @@ impl Server {
                     // A background call's task may already have updates waiting:
                     // its `tool_call` goes first, then they do, under the lock.
                     let background = match &update {
-                        Update::ToolStart { id, arguments, .. }
-                            if arguments["background"] == true =>
+                        Update::ToolStart {
+                            id,
+                            name,
+                            arguments,
+                        } if arguments["background"] == true
+                            && (name == tools::SHELL || name == AGENT) =>
                         {
+                            starting.insert(id.clone());
                             Some(id.clone())
+                        }
+                        // A background call that failed started no task, so
+                        // nothing will close it.
+                        Update::ToolEnd { id, is_error, .. }
+                            if starting.remove(id) && *is_error =>
+                        {
+                            gate.lock().unwrap().close(id);
+                            None
                         }
                         _ => None,
                     };
@@ -1012,6 +1027,12 @@ impl CallGate {
             self.opened.insert(call.to_owned());
         }
         held
+    }
+
+    /// `call` failed and started no task.
+    fn close(&mut self, call: &str) {
+        self.opened.remove(call);
+        self.held.remove(call);
     }
 
     /// What of a task's `updates` can go out now; `ended` when its task did.
@@ -1444,8 +1465,10 @@ mod tests {
         assert_eq!(gate.open("c2"), vec![update(5)]);
         assert!(gate.opened.is_empty() && gate.held.is_empty());
 
-        // A background call whose task never started leaves nothing waiting.
+        // A background call that started no task is closed by its error.
         assert!(gate.open("c3").is_empty());
+        gate.close("c3");
+        assert!(gate.opened.is_empty() && gate.held.is_empty());
     }
     use std::path::Path;
 
