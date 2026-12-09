@@ -26,6 +26,13 @@ pub enum Item {
     },
     /// What the person typed.
     User { text: String },
+    /// An image the person attached, after the text it came with.
+    Image {
+        /// Its MIME type, such as `image/png`.
+        media_type: String,
+        /// Base64.
+        data: String,
+    },
     /// One model reply.
     Assistant {
         parts: Vec<Part>,

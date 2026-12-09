@@ -114,6 +114,7 @@ fn list(items: &[Item]) -> String {
                 preview(output)
             ),
             Item::Note { text } => format!("note: {}", preview(text)),
+            Item::Image { media_type, data } => format!("image {media_type} {}c", data.len()),
             Item::Summary { text, replaced } => {
                 format!(
                     "summary of {replaced} items {}c: {}",

@@ -280,7 +280,7 @@ impl Server {
                 "protocolVersion": 1,
                 "agentCapabilities": {
                     "loadSession": true,
-                    "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
+                    "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
                     "sessionCapabilities": {"list": {}, "close": {}, "systemPrompt": {}},
                 },
                 "agentInfo": {"name": "agentworks-harness", "version": env!("CARGO_PKG_VERSION")},
@@ -506,7 +506,7 @@ impl Server {
     async fn prompt(&self, params: &Value, cx: &ConnectionTo<Client>) -> Result<Value> {
         let session = self.session(params)?;
         let id = field(params, "sessionId")?.to_owned();
-        let text = prompt_text(&params["prompt"])?;
+        let (text, images) = prompt_content(&params["prompt"])?;
         let mut state = session
             .state
             .try_lock()
@@ -548,7 +548,7 @@ impl Server {
         *session.cancel.lock().unwrap() = Some(cancel);
         let state = &mut *state;
         let result = tokio::select! {
-            result = agent.turn(&mut state.history, text, updates) => Some(result),
+            result = agent.turn_with(&mut state.history, text, images, updates) => Some(result),
             _ = cancelled => None,
         };
         session.cancel.lock().unwrap().take();
@@ -562,6 +562,7 @@ impl Server {
                 Finish::Stop | Finish::ToolCalls | Finish::Other(_) => "end_turn",
             },
             Some(Err(TurnError::TooManySteps(_))) => "max_turn_requests",
+            Some(Err(TurnError::Unsupported(why))) => return Err(invalid(why)),
             Some(Err(error)) => return Err(failure(error)),
         };
         Ok(json!({"stopReason": stop}))
@@ -586,14 +587,40 @@ fn send_update(cx: &ConnectionTo<Client>, id: &str, update: Value) -> Result<()>
     ))
 }
 
-/// The prompt's content as text. Embedded resources are inlined; links are
-/// passed as references for the model to open.
-fn prompt_text(blocks: &Value) -> Result<String> {
+/// The most images one prompt may carry.
+const MAX_IMAGES: usize = 8;
+/// The longest base64 image accepted: about 20 MB of image.
+const MAX_IMAGE_BASE64: usize = 27 * 1024 * 1024;
+
+/// The prompt's text and images. Embedded text resources are inlined; links
+/// are passed as references for the model to open.
+fn prompt_content(blocks: &Value) -> Result<(String, Vec<Item>)> {
     let blocks = blocks.as_array().ok_or_else(|| invalid("Missing prompt"))?;
     let mut parts = Vec::new();
+    let mut images = Vec::new();
+    let mut image = |mime: &str, data: Option<&str>| -> Result<()> {
+        let data = data
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| invalid("Images must be sent as data, not links"))?;
+        if !mime.starts_with("image/") {
+            return Err(invalid(format!("{mime} is not an image type")));
+        }
+        if data.len() > MAX_IMAGE_BASE64 {
+            return Err(invalid("An image is larger than 20 MB"));
+        }
+        images.push(Item::Image {
+            media_type: mime.to_owned(),
+            data: data.to_owned(),
+        });
+        Ok(())
+    };
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => parts.push(block["text"].as_str().unwrap_or_default().to_owned()),
+            Some("image") => image(
+                block["mimeType"].as_str().unwrap_or_default(),
+                block["data"].as_str(),
+            )?,
             Some("resource_link") => parts.push(format!(
                 "[Attached: {}]",
                 block["uri"].as_str().unwrap_or_default()
@@ -601,8 +628,10 @@ fn prompt_text(blocks: &Value) -> Result<String> {
             Some("resource") => {
                 let resource = &block["resource"];
                 let uri = resource["uri"].as_str().unwrap_or_default();
+                let mime = resource["mimeType"].as_str().unwrap_or_default();
                 match resource["text"].as_str() {
                     Some(text) => parts.push(format!("<file uri=\"{uri}\">\n{text}\n</file>")),
+                    None if mime.starts_with("image/") => image(mime, resource["blob"].as_str())?,
                     None => parts.push(format!("[Attached binary resource: {uri}]")),
                 }
             }
@@ -614,10 +643,17 @@ fn prompt_text(blocks: &Value) -> Result<String> {
             None => return Err(invalid("A prompt block has no type")),
         }
     }
-    if parts.iter().all(|p| p.trim().is_empty()) {
-        return Err(invalid("The prompt is empty"));
+    if images.len() > MAX_IMAGES {
+        return Err(invalid(format!("At most {MAX_IMAGES} images per prompt")));
     }
-    Ok(parts.join("\n\n"))
+    let text = parts.join("\n\n");
+    if text.trim().is_empty() {
+        if images.is_empty() {
+            return Err(invalid("The prompt is empty"));
+        }
+        return Ok(("See the attached image.".to_owned(), images));
+    }
+    Ok((text, images))
 }
 
 fn config_options(models: &[ModelInfo], state: &State) -> Value {
@@ -793,6 +829,10 @@ fn replay(item: &Item) -> Vec<Value> {
             "agent_thought_chunk",
             &format!("Context summary of {replaced} earlier items:\n{text}"),
         )],
+        Item::Image { media_type, data } => vec![json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": {"type": "image", "mimeType": media_type, "data": data},
+        })],
         Item::Session { .. } | Item::Note { .. } | Item::Settings { .. } => vec![],
     }
 }
@@ -886,21 +926,49 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn prompts_inline_resources_and_reject_images() {
-        let text = prompt_text(&json!([
+    fn prompts_inline_resources_and_carry_images() {
+        let (text, images) = prompt_content(&json!([
             {"type": "text", "text": "Review this"},
             {"type": "resource", "resource": {"uri": "file:///a.rs", "text": "fn a() {}"}},
             {"type": "resource_link", "uri": "file:///b.rs", "name": "b.rs"},
+            {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+            {"type": "resource", "resource": {"uri": "file:///c.jpg", "mimeType": "image/jpeg", "blob": "/9j/4AAQ"}},
         ]))
         .unwrap();
         assert_eq!(
             text,
             "Review this\n\n<file uri=\"file:///a.rs\">\nfn a() {}\n</file>\n\n[Attached: file:///b.rs]"
         );
-        assert!(
-            prompt_text(&json!([{"type": "image", "data": "", "mimeType": "image/png"}])).is_err()
+        assert_eq!(
+            images,
+            [
+                Item::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into()
+                },
+                Item::Image {
+                    media_type: "image/jpeg".into(),
+                    data: "/9j/4AAQ".into()
+                },
+            ]
         );
-        assert!(prompt_text(&json!([{"type": "text", "text": "  "}])).is_err());
+        let (alone, images) =
+            prompt_content(&json!([{"type": "image", "data": "AAAA", "mimeType": "image/webp"}]))
+                .unwrap();
+        assert_eq!(
+            (alone.as_str(), images.len()),
+            ("See the attached image.", 1)
+        );
+        let linked = json!([{"type": "image", "uri": "https://x/y.png", "mimeType": "image/png"}]);
+        assert!(prompt_content(&linked).is_err());
+        let not_image = json!([{"type": "image", "data": "AAAA", "mimeType": "text/plain"}]);
+        assert!(prompt_content(&not_image).is_err());
+        let many: Vec<Value> = (0..=MAX_IMAGES)
+            .map(|_| json!({"type": "image", "data": "AAAA", "mimeType": "image/png"}))
+            .collect();
+        assert!(prompt_content(&Value::Array(many)).is_err());
+        assert!(prompt_content(&json!([{"type": "text", "text": "  "}])).is_err());
+        assert!(prompt_content(&json!([{"type": "audio", "data": "AAAA"}])).is_err());
     }
 
     #[test]

@@ -142,6 +142,8 @@ pub enum Error {
     Model(ModelError),
     History(io::Error),
     TooManySteps(usize),
+    /// The request asks for something the model cannot do.
+    Unsupported(String),
 }
 
 impl fmt::Display for Error {
@@ -150,6 +152,7 @@ impl fmt::Display for Error {
             Self::Model(error) => write!(f, "model: {error}"),
             Self::History(error) => write!(f, "history: {error}"),
             Self::TooManySteps(steps) => write!(f, "stopped after {steps} model calls"),
+            Self::Unsupported(why) => f.write_str(why),
         }
     }
 }
@@ -291,10 +294,31 @@ impl Agent {
         prompt: impl Into<String>,
         updates: UnboundedSender<Update>,
     ) -> Result<TurnEnd, Error> {
+        self.turn_with(history, prompt, Vec::new(), updates).await
+    }
+
+    /// [`Self::turn`] with images attached to the prompt, each an
+    /// [`Item::Image`].
+    pub async fn turn_with(
+        &mut self,
+        history: &mut History,
+        prompt: impl Into<String>,
+        images: Vec<Item>,
+        updates: UnboundedSender<Update>,
+    ) -> Result<TurnEnd, Error> {
+        if !images.is_empty() && self.model.accepts_images() == Some(false) {
+            return Err(Error::Unsupported(format!(
+                "{} does not read images; choose a model that does",
+                self.model.name()
+            )));
+        }
         answer_interrupted_calls(history)?;
         history.push(Item::User {
             text: prompt.into(),
         })?;
+        for image in images {
+            history.push(image)?;
+        }
         for step in 0..self.max_steps {
             if let Some(tasks) = self.tools.tasks() {
                 for report in tasks.take_finished() {
@@ -641,6 +665,9 @@ fn render(items: &[Item]) -> String {
                 if *is_error { "failed" } else { "result" },
                 tools::truncate_middle(output, SUMMARY_OUTPUT_CHARS)
             )),
+            Item::Image { media_type, .. } => {
+                out.push_str(&format!("\n[user attached a {media_type} image]\n"));
+            }
             Item::Note { .. } | Item::Session { .. } | Item::Settings { .. } => {}
         }
     }
@@ -1346,6 +1373,60 @@ mod tests {
         // Keeping 5 can replace #1..#3: the first question, its call and result.
         assert_eq!(compaction_cut(items, 5), Some(4));
         assert_eq!(compaction_cut(&items[..3], 6), None);
+    }
+
+    /// A model the catalog knows does not read images.
+    struct TextOnly(Arc<Steps>);
+
+    impl ModelPort for TextOnly {
+        fn name(&self) -> &str {
+            "test/text-only"
+        }
+        fn context_window(&self) -> Option<u64> {
+            None
+        }
+        fn accepts_images(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn turn(
+            &self,
+            request: &TurnRequest<'_>,
+            events: UnboundedSender<Event>,
+        ) -> Result<BoxFuture<'static, Result<Reply, ModelError>>, ModelError> {
+            self.0.turn(request, events)
+        }
+    }
+
+    #[tokio::test]
+    async fn images_reach_the_model_unless_it_cannot_read_them() {
+        let image = || Item::Image {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+        };
+        let model = Steps::new(None, vec![Ok(text("a red square"))]);
+        let mut agent = quick(model.clone());
+        let mut history = History::in_memory();
+        let (updates, _received) = mpsc::unbounded_channel();
+        agent
+            .turn_with(&mut history, "what is it?", vec![image()], updates.clone())
+            .await
+            .unwrap();
+        assert_eq!(model.seen.lock().unwrap()[0].1[2], image());
+
+        let model = Steps::new(None, vec![]);
+        let mut agent = Agent::new(
+            Arc::new(TextOnly(model.clone())),
+            Tools::new(std::env::temp_dir()),
+        );
+        let mut history = History::in_memory();
+        let refused = agent
+            .turn_with(&mut history, "what is it?", vec![image()], updates)
+            .await;
+        assert!(
+            matches!(refused, Err(Error::Unsupported(why)) if why.contains("does not read images"))
+        );
+        assert!(model.seen.lock().unwrap().is_empty());
+        assert_eq!(history.items().len(), 1, "nothing was recorded");
     }
 
     #[test]

@@ -230,7 +230,8 @@ mod tests {
         let t = temp();
         let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100000 80000\"/>";
         std::fs::write(t.0.join("diagram.SVG"), svg).unwrap();
-        let data = read_in_location(&[t.0.clone()], &display(&t.0), "diagram.SVG").unwrap();
+        let data =
+            read_in_location(std::slice::from_ref(&t.0), &display(&t.0), "diagram.SVG").unwrap();
         assert_eq!(data.mime, "image/svg+xml");
         assert_eq!(data.bytes, svg);
         assert_eq!(safe_mime(data.mime), "image/svg+xml");

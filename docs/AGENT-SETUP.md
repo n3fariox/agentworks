@@ -140,7 +140,9 @@ Sessions are JSONL files under `.agentworks/harness/sessions/`, or under `AGENTW
 - `tasks output` reads only the end of the log.
 - At most 8 tool calls from one reply run at once, and at most 16 background tasks per session.
 
-Not yet: permission prompts (commands run without asking), images, and process-group cleanup on Windows. For a quick check outside Agentworks, the crate's development CLI runs one turn in a terminal with keys from the environment: `cargo run -p agentworks-harness -- --model anthropic/claude-sonnet-5-5 --session /tmp/s.jsonl "prompt"`
+**Images.** Image attachments reach the model with the prompt: up to 8 per prompt, about 20 MB each. They are saved in the session file and replayed when the session loads. A model the catalog knows cannot read images refuses them up front. For an endpoint model, the endpoint decides.
+
+Shell commands run as a process tree, a process group on Unix and a job object on Windows, so cancelling, a timeout or stopping a task kills everything the command started. Not yet: permission prompts (commands run without asking). For a quick check outside Agentworks, the crate's development CLI runs one turn in a terminal with keys from the environment: `cargo run -p agentworks-harness -- --model anthropic/claude-sonnet-5-5 --session /tmp/s.jsonl "prompt"`
 
 ## Antigravity (official ACP)
 
