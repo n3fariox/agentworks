@@ -73,18 +73,29 @@ fn workspace_roots(p: &Value) -> Result<Vec<String>> {
     Ok(roots)
 }
 
-/// Interactive-only commands that do nothing useful over ACP (same list as the npm adapter).
-const UNSUPPORTED_COMMANDS: &[&str] = &[
+/// Built-in Claude Code commands hidden over ACP (same list as upstream).
+/// User/project/plugin/MCP commands of the same name are kept unless Claude Code
+/// marks the row `builtin: true`.
+const HIDDEN_BUILT_IN_COMMANDS: &[&str] = &[
     "clear",
-    "cost",
-    "keybindings-help",
-    "login",
-    "logout",
-    "output-style:new",
-    "release-notes",
-    "todos",
+    "agents",
+    "__remote-workflow",
+    "workflow-launch-exec",
+    "heapdump",
+    "extra-usage",
+    "design-consent",
+    "design-revoke",
+    "auto-mode-setup",
+    "fast",
+    "color",
+    "doctor",
+    "focus",
+    "reload-plugins",
 ];
 const PAGE: usize = 1000;
+const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const TAIL_READ_BYTES: usize = 256 * 1024;
+const TAIL_MAX_BACKLOG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Default)]
 struct State {
@@ -93,6 +104,8 @@ struct State {
     mode: String,
     effort: String,
     allow_bypass: bool,
+    commands: Vec<Value>,
+    terminal_commands: HashSet<String>,
     turn: Option<Turn>,
     closed: bool,
     /// Tool uses by id, for presenting their results and permission requests.
@@ -117,6 +130,12 @@ struct State {
     state_events: bool,
     /// Claude's other background tasks (AIR asyncTasks) by task id; they outlive turns.
     jobs: HashMap<String, Job>,
+    /// Live `get_task_output` polls for foreground Bash/PowerShell commands, by tool_use_id.
+    fg_polls: HashMap<String, Arc<ForegroundPoll>>,
+    /// Active background Bash/PowerShell terminal output tails, by task_id.
+    bg_tails: HashMap<String, BgTail>,
+    /// Task IDs that already ended, so late tool results do not leave terminals open.
+    ended_tasks: HashSet<String>,
     /// The compaction Claude reports as running.
     compacting: Option<String>,
     /// The finished compaction whose summary is the next user message.
@@ -240,6 +259,7 @@ struct Session {
 struct Bridge {
     form: AtomicBool,
     terminal_output: AtomicBool,
+    terminal_output_delta: AtomicBool,
     subagents: AtomicBool,
     async_tasks: AtomicBool,
     /// The client shows ACP compaction updates.
@@ -248,6 +268,244 @@ struct Bridge {
     /// A session's CLI exited on its own; the bridge then ends so the client sees it.
     exited: tokio::sync::Notify,
     exit_reason: Mutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct ForegroundPollState {
+    stopped: bool,
+    sent_bytes: usize,
+    streamed: bool,
+}
+struct ForegroundPoll {
+    task_id: String,
+    state: Mutex<ForegroundPollState>,
+    stop: tokio::sync::Notify,
+}
+impl ForegroundPoll {
+    fn new(task_id: String) -> Arc<Self> {
+        Arc::new(Self {
+            task_id,
+            state: Mutex::default(),
+            stop: tokio::sync::Notify::new(),
+        })
+    }
+    /// Stop polling immediately and return whether any live output was sent.
+    fn finish(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        s.stopped = true;
+        let streamed = s.streamed;
+        drop(s);
+        self.stop.notify_waiters();
+        streamed
+    }
+}
+
+#[derive(Default)]
+struct Utf8TailDecoder {
+    pending: Vec<u8>,
+}
+impl Utf8TailDecoder {
+    fn push(&mut self, bytes: &[u8], to_end: bool) -> String {
+        let mut combined;
+        let slice = if self.pending.is_empty() {
+            bytes
+        } else {
+            combined = std::mem::take(&mut self.pending);
+            combined.extend_from_slice(bytes);
+            &combined
+        };
+        let mut out = String::new();
+        let mut pos = 0;
+        while pos < slice.len() {
+            match std::str::from_utf8(&slice[pos..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_end = pos + err.valid_up_to();
+                    if valid_end > pos {
+                        out.push_str(std::str::from_utf8(&slice[pos..valid_end]).unwrap());
+                    }
+                    match err.error_len() {
+                        Some(len) => {
+                            out.push('\u{FFFD}');
+                            pos = valid_end + len;
+                        }
+                        None => {
+                            if to_end {
+                                out.push('\u{FFFD}');
+                            } else {
+                                self.pending.extend_from_slice(&slice[valid_end..]);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+struct TailState {
+    stopped: bool,
+    offset: u64,
+    replaces: bool,
+    decoder: Utf8TailDecoder,
+    path: String,
+    session: String,
+    tool_id: String,
+    parent: Option<String>,
+}
+struct TailWorker {
+    state: Mutex<TailState>,
+    stop: tokio::sync::Notify,
+}
+impl TailWorker {
+    fn new(path: String, session: String, tool_id: String, parent: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(TailState {
+                stopped: false,
+                offset: 0,
+                replaces: true,
+                decoder: Utf8TailDecoder::default(),
+                path,
+                session,
+                tool_id,
+                parent,
+            }),
+            stop: tokio::sync::Notify::new(),
+        })
+    }
+    fn poll_once(&self, cx: &ConnectionTo<Client>, to_end: bool) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut st = self.state.lock().unwrap();
+        if st.stopped && !to_end {
+            return Ok(());
+        }
+        let Ok(mut file) = std::fs::File::open(&st.path) else {
+            return Ok(());
+        };
+        let Ok(meta) = file.metadata() else {
+            return Ok(());
+        };
+        let size = meta.len();
+        if size < st.offset {
+            st.offset = 0;
+            st.decoder.pending.clear();
+            st.replaces = true;
+        }
+        let skip_to = st.offset.max(size.saturating_sub(TAIL_MAX_BACKLOG_BYTES));
+        if skip_to != st.offset {
+            st.offset = skip_to;
+            st.decoder.pending.clear();
+            st.replaces = true;
+        }
+        if file.seek(SeekFrom::Start(st.offset)).is_err() {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; TAIL_READ_BYTES];
+        while let Ok(n) = file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            st.offset += n as u64;
+            let text = st.decoder.push(&buf[..n], false);
+            if !text.is_empty() {
+                let replaces = std::mem::replace(&mut st.replaces, false);
+                update(
+                    cx,
+                    &st.session,
+                    terminal_output_update(&st.tool_id, st.parent.as_deref(), &text, replaces),
+                )?;
+            }
+            if !to_end {
+                break;
+            }
+        }
+        if to_end {
+            let rest = st.decoder.push(&[], true);
+            if !rest.is_empty() || st.replaces {
+                let replaces = std::mem::replace(&mut st.replaces, false);
+                update(
+                    cx,
+                    &st.session,
+                    terminal_output_update(&st.tool_id, st.parent.as_deref(), &rest, replaces),
+                )?;
+            }
+        }
+        Ok(())
+    }
+    fn finish(&self, cx: &ConnectionTo<Client>) -> Result<()> {
+        self.state.lock().unwrap().stopped = true;
+        self.stop.notify_waiters();
+        self.poll_once(cx, true)
+    }
+    fn stop(&self) {
+        self.state.lock().unwrap().stopped = true;
+        self.stop.notify_waiters();
+    }
+}
+
+struct BgTail {
+    tool_id: String,
+    session: String,
+    parent: Option<String>,
+    output_path: Option<String>,
+    terminal_active: bool,
+    worker: Option<Arc<TailWorker>>,
+}
+
+fn terminal_output_update(
+    tool_id: &str,
+    parent: Option<&str>,
+    data: &str,
+    replaces: bool,
+) -> Value {
+    let key = if replaces {
+        "terminal_output"
+    } else {
+        "terminal_output_delta"
+    };
+    let mut event = json!({"sessionUpdate":"tool_call_update","toolCallId":tool_id,"_meta":{key:{"terminal_id":tool_id,"data":data}}});
+    if let Some(parent) = parent {
+        event["_meta"]["claudeCode"]["parentToolUseId"] = json!(parent);
+    }
+    event
+}
+
+fn terminal_exit_update(tool_id: &str, parent: Option<&str>, code: Option<i64>) -> Value {
+    let mut event = json!({"sessionUpdate":"tool_call_update","toolCallId":tool_id,"_meta":{"terminal_exit":{"terminal_id":tool_id,"exit_code":code,"signal":null}}});
+    if let Some(parent) = parent {
+        event["_meta"]["claudeCode"]["parentToolUseId"] = json!(parent);
+    }
+    event
+}
+
+fn compute_task_output_delta(
+    output: &str,
+    total_bytes: usize,
+    truncated: bool,
+    sent_bytes: usize,
+) -> Option<(String, bool)> {
+    if total_bytes <= sent_bytes || output.ends_with('\u{FFFD}') {
+        return None;
+    }
+    let bytes = output.as_bytes();
+    let added = total_bytes - sent_bytes;
+    let exact = if truncated {
+        added <= bytes.len().saturating_sub(4)
+    } else {
+        bytes.len() == total_bytes
+    };
+    if exact
+        && let Some(start) = bytes.len().checked_sub(added)
+        && let Ok(delta) = std::str::from_utf8(&bytes[start..])
+    {
+        return Some((delta.to_owned(), false));
+    }
+    Some((output.to_owned(), true))
 }
 
 impl Session {
@@ -295,6 +553,17 @@ impl Session {
     async fn kill(&self) {
         for (_, task) in self.questions.lock().unwrap().drain() {
             task.abort();
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            for (_, poll) in st.fg_polls.drain() {
+                poll.finish();
+            }
+            for (_, bg) in st.bg_tails.drain() {
+                if let Some(worker) = bg.worker {
+                    worker.stop();
+                }
+            }
         }
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
@@ -421,8 +690,12 @@ impl Session {
                 let name = field(r, "tool_name")?;
                 let input = &r["input"];
                 let tool_id = r["tool_use_id"].as_str().unwrap_or_default();
+                let subagent = r["agent_id"].as_str().is_some_and(|a| !a.is_empty())
+                    || self.requester(r) != self.id;
                 if name == "AskUserQuestion" && bridge.form.load(Ordering::Relaxed) {
-                    return self.ask(input, tool_id, &self.requester(r), cx).await;
+                    return self
+                        .ask(input, tool_id, &self.requester(r), !subagent, cx)
+                        .await;
                 }
                 let suggestions = r["permission_suggestions"]
                     .as_array()
@@ -493,7 +766,7 @@ impl Session {
                         json!({"behavior":"deny","message":"User refused permission to run tool","toolUseID":tool_id})
                     }
                     None => {
-                        json!({"behavior":"deny","message":"The user cancelled this request","interrupt":true,"toolUseID":tool_id})
+                        json!({"behavior":"deny","message":"The user cancelled this request","interrupt":!subagent,"toolUseID":tool_id})
                     }
                 })
             }
@@ -519,6 +792,7 @@ impl Session {
         input: &Value,
         tool_id: &str,
         session: &str,
+        interrupt_on_cancel: bool,
         cx: &ConnectionTo<Client>,
     ) -> Result<Value> {
         let questions: Vec<&Value> = input["questions"]
@@ -608,7 +882,7 @@ impl Session {
             Some("decline") => {}
             _ => {
                 return Ok(
-                    json!({"behavior":"deny","message":"The user cancelled the question","interrupt":true,"toolUseID":tool_id}),
+                    json!({"behavior":"deny","message":"The user cancelled the question","interrupt":interrupt_on_cancel,"toolUseID":tool_id}),
                 );
             }
         }
@@ -663,6 +937,34 @@ impl Session {
             &self.id,
             json!({"sessionUpdate":"config_option_update","configOptions":options}),
         )
+    }
+    fn warn_failed_mcp(&self, servers: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+        let Some(servers) = servers.as_array() else {
+            return Ok(());
+        };
+        let mut lines = vec![];
+        for server in servers {
+            let status = server["status"].as_str().unwrap_or("");
+            if !matches!(status, "failed" | "needs-auth" | "error") {
+                continue;
+            }
+            let name = server["name"].as_str().unwrap_or("unknown");
+            let detail = nonblank(&server["error"])
+                .map(|e| format!("{status}: {e}"))
+                .unwrap_or_else(|| status.to_owned());
+            eprintln!("agentworks-claude-acp: MCP server '{name}' {detail}");
+            lines.push(format!(
+                "Warning: MCP server `{name}` failed to start ({detail}).\n"
+            ));
+        }
+        if !lines.is_empty() {
+            update(
+                cx,
+                &self.id,
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":lines.concat()}}),
+            )?;
+        }
+        Ok(())
     }
     fn usage(&self, cx: &ConnectionTo<Client>, extra: Value) -> Result<()> {
         let event = {
@@ -755,7 +1057,12 @@ impl Session {
     }
 
     /// Translate one stream-json message into ACP session updates.
-    fn event(&self, v: &Value, cx: &ConnectionTo<Client>, bridge: &Bridge) -> Result<()> {
+    fn event(
+        self: &Arc<Self>,
+        v: &Value,
+        cx: &ConnectionTo<Client>,
+        bridge: &Bridge,
+    ) -> Result<()> {
         let id = &self.id;
         let parent = v["parent_tool_use_id"].as_str();
         match v["type"].as_str() {
@@ -890,7 +1197,7 @@ impl Session {
                 }
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_result" {
-                        self.tool_result(block, &v["tool_use_result"], cx, bridge)?;
+                        self.tool_result(block, &v["tool_use_result"], cx, bridge, false)?;
                     }
                 }
             }
@@ -923,6 +1230,7 @@ impl Session {
                         self.announce(tool, task, title, v["prompt"].as_str(), cx)?;
                     }
                     self.job_started(v, cx, bridge)?;
+                    self.start_command_streams(v, cx, bridge);
                 }
                 // Only the custom title (`/rename`) is reported here, never a generated one;
                 // the CLI also repeats an existing custom title at startup.
@@ -935,9 +1243,19 @@ impl Session {
                         )?;
                     }
                 }
-                Some("task_progress") => self.job_progress(v, cx)?,
+                Some("task_progress") => {
+                    self.job_progress(v, cx)?;
+                    if let (Some(task), Some(output)) =
+                        (nonblank(&v["task_id"]), nonblank(&v["output_file"]))
+                    {
+                        self.attach_tail_output(task, output, cx);
+                    }
+                }
                 Some("task_updated") => self.job_patch(v, cx)?,
-                Some("background_tasks_changed") => self.jobs_level(v, cx)?,
+                Some("background_tasks_changed") => {
+                    self.jobs_level(v, cx)?;
+                    self.reconcile_tails(v, cx)?;
+                }
                 Some("task_notification") => {
                     if let Some(tool) = v["tool_use_id"].as_str() {
                         let known = {
@@ -965,10 +1283,11 @@ impl Session {
                     }
                     if let Some(task) = v["task_id"].as_str() {
                         let output = nonblank(&v["output_file"]).map(str::to_owned);
-                        if let (Some(output), Some(job)) =
-                            (output, self.state.lock().unwrap().jobs.get_mut(task))
-                        {
-                            job.output = Some(output);
+                        if let (Some(output), Some(job)) = (
+                            output.as_ref(),
+                            self.state.lock().unwrap().jobs.get_mut(task),
+                        ) {
+                            job.output = Some(output.clone());
                         }
                         if let Some(state) = v["status"]
                             .as_str()
@@ -976,8 +1295,37 @@ impl Session {
                             .filter(|s| terminal(s))
                         {
                             self.finish_job(task, state, nonblank(&v["summary"]), false, cx)?;
+                            self.finish_task_streams(task, output.as_deref(), cx)?;
                         }
                     }
+                }
+                Some("init") => {
+                    if let Some(mode) = v["permissionMode"].as_str() {
+                        self.set_mode_state(mode, cx)?;
+                    }
+                    if let Some(term_cmds) = v["terminal_slash_commands"].as_array() {
+                        let next: HashSet<String> = term_cmds
+                            .iter()
+                            .filter_map(|c| c.as_str().map(str::to_owned))
+                            .collect();
+                        let updated = {
+                            let mut s = self.state.lock().unwrap();
+                            if next != s.terminal_commands {
+                                s.terminal_commands = next;
+                                Some(commands(&s.commands, &s.terminal_commands))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(available) = updated {
+                            update(
+                                cx,
+                                id,
+                                json!({"sessionUpdate":"available_commands_update","availableCommands":available}),
+                            )?;
+                        }
+                    }
+                    self.warn_failed_mcp(&v["mcp_servers"], cx)?;
                 }
                 Some("status") => {
                     if let Some(mode) = v["permissionMode"].as_str() {
@@ -988,10 +1336,15 @@ impl Session {
                     }
                 }
                 Some("commands_changed") => {
+                    let available = {
+                        let mut s = self.state.lock().unwrap();
+                        s.commands = v["commands"].as_array().cloned().unwrap_or_default();
+                        commands(&s.commands, &s.terminal_commands)
+                    };
                     update(
                         cx,
                         id,
-                        json!({"sessionUpdate":"available_commands_update","availableCommands":commands(&v["commands"])}),
+                        json!({"sessionUpdate":"available_commands_update","availableCommands":available}),
                     )?;
                 }
                 Some("local_command_output") => {
@@ -1120,12 +1473,14 @@ impl Session {
         structured: &Value,
         cx: &ConnectionTo<Client>,
         bridge: &Bridge,
+        replaying: bool,
     ) -> Result<()> {
         let tool_id = block["tool_use_id"].as_str().unwrap_or_default();
-        let tool = {
+        let (tool, fg_streamed) = {
             let mut s = self.state.lock().unwrap();
             s.open.retain(|id| id != tool_id);
-            s.tools.get(tool_id).cloned()
+            let fg_streamed = s.fg_polls.remove(tool_id).is_some_and(|poll| poll.finish());
+            (s.tools.get(tool_id).cloned(), fg_streamed)
         };
         let tool = tool.unwrap_or_else(|| json!({"name":""}));
         let background = self
@@ -1149,6 +1504,30 @@ impl Session {
         }
         let session = tool["session"].as_str().unwrap_or(&self.id).to_owned();
         let backgrounded = self.background_result(&tool, tool_id, block, structured, cx, bridge)?;
+        let bg_command = !replaying
+            && bridge.terminal_output.load(Ordering::Relaxed)
+            && matches!(tool["name"].as_str(), Some("Bash" | "PowerShell"))
+            && block["is_error"] != true
+            && (backgrounded
+                || structured["backgroundTaskId"].is_string()
+                || tool["input"]["run_in_background"] == true);
+        let bg_task = if bg_command {
+            self.prepare_tail_info(&tool, tool_id, block, structured)
+        } else {
+            None
+        };
+        let keep_open = bg_task
+            .as_ref()
+            .is_some_and(|(task_id, _)| !self.state.lock().unwrap().ended_tasks.contains(task_id));
+        let term_mode = if !bridge.terminal_output.load(Ordering::Relaxed) {
+            TerminalMode::Plain
+        } else if keep_open {
+            TerminalMode::Open
+        } else if fg_streamed && !bg_command {
+            TerminalMode::Replace
+        } else {
+            TerminalMode::Append
+        };
         if tool["name"] == "TaskCreate" && block["is_error"] != true {
             let text = text_of(&block["content"]);
             if let Some((task, _)) = text
@@ -1161,13 +1540,7 @@ impl Session {
                 self.publish_plan(cx)?;
             }
         }
-        for event in tool_result(
-            &tool,
-            tool_id,
-            block,
-            structured,
-            bridge.terminal_output.load(Ordering::Relaxed),
-        ) {
+        for event in tool_result(&tool, tool_id, block, structured, term_mode) {
             let mut event = event;
             if let Some(parent) = tool["parent"].as_str() {
                 event["_meta"]["claudeCode"]["parentToolUseId"] = json!(parent);
@@ -1177,6 +1550,20 @@ impl Session {
                     json!({"version":1,"asyncTasks":{"backgrounded":true}});
             }
             update(cx, &session, event)?;
+        }
+        if let Some((task_id, output_path)) = bg_task {
+            if keep_open {
+                self.activate_tail(&task_id, &tool, tool_id, output_path, cx);
+            } else if let Some(path) = output_path {
+                // Task ended before tool_result arrived: flush any file output before closing.
+                let worker = TailWorker::new(
+                    path,
+                    session.clone(),
+                    tool_id.to_owned(),
+                    tool["parent"].as_str().map(str::to_owned),
+                );
+                let _ = worker.finish(cx);
+            }
         }
         Ok(())
     }
@@ -1254,7 +1641,7 @@ impl Session {
         let outcome = if cancelled {
             Ok(json!({"stopReason":"cancelled"}))
         } else if v["is_error"] == true {
-            if text.contains("Please run /login") {
+            if text.to_ascii_lowercase().contains("run /login") {
                 Err(Error::auth_required())
             } else {
                 let mut error = Error::internal_error().data(json!({"errorKind":last_error}));
@@ -1328,6 +1715,9 @@ impl Session {
         self.state.lock().unwrap().agents.clear();
         for (_, task) in self.questions.lock().unwrap().drain() {
             task.abort();
+        }
+        for (_, poll) in self.state.lock().unwrap().fg_polls.drain() {
+            poll.finish();
         }
         if let Some(turn) = turn {
             let outcome = match turn.outcome {
@@ -1543,6 +1933,307 @@ impl Session {
         for task in live {
             self.finish_job(&task, "stopped", None, false, cx)?;
         }
+        let active_tails: Vec<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .bg_tails
+            .keys()
+            .cloned()
+            .collect();
+        for task in active_tails {
+            self.finish_task_streams(&task, None, cx)?;
+        }
+        Ok(())
+    }
+    fn spawn_tail_worker(worker: Arc<TailWorker>, cx: ConnectionTo<Client>) {
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = worker.stop.notified() => break,
+                    _ = tokio::time::sleep(OUTPUT_POLL_INTERVAL) => {}
+                }
+                if worker.state.lock().unwrap().stopped {
+                    break;
+                }
+                if worker.poll_once(&cx, false).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    fn start_command_streams(
+        self: &Arc<Self>,
+        v: &Value,
+        cx: &ConnectionTo<Client>,
+        bridge: &Bridge,
+    ) {
+        if v["task_type"] != "local_bash" {
+            return;
+        }
+        let Some(task_id) = nonblank(&v["task_id"]).map(str::to_owned) else {
+            return;
+        };
+        let Some(tool_id) = nonblank(&v["tool_use_id"]).map(str::to_owned) else {
+            return;
+        };
+        let tool = self.state.lock().unwrap().tools.get(&tool_id).cloned();
+        let Some(tool) = tool.filter(|t| matches!(t["name"].as_str(), Some("Bash" | "PowerShell")))
+        else {
+            return;
+        };
+        let session_id = tool["session"].as_str().unwrap_or(&self.id).to_owned();
+        let parent = tool["parent"].as_str().map(str::to_owned);
+        if bridge.terminal_output.load(Ordering::Relaxed) {
+            let path = nonblank(&v["output_file"]).map(str::to_owned);
+            let mut st = self.state.lock().unwrap();
+            let entry = st
+                .bg_tails
+                .entry(task_id.clone())
+                .or_insert_with(|| BgTail {
+                    tool_id: tool_id.clone(),
+                    session: session_id.clone(),
+                    parent: parent.clone(),
+                    output_path: path.clone(),
+                    terminal_active: false,
+                    worker: None,
+                });
+            if entry.output_path.is_none() {
+                entry.output_path = path;
+            }
+        }
+        if v["is_backgrounded"] == false
+            && bridge.terminal_output.load(Ordering::Relaxed)
+            && bridge.terminal_output_delta.load(Ordering::Relaxed)
+        {
+            let poll = ForegroundPoll::new(task_id.clone());
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.fg_polls.contains_key(&tool_id) {
+                    return;
+                }
+                st.fg_polls.insert(tool_id.clone(), poll.clone());
+            }
+            let session = self.clone();
+            let cx = cx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = poll.stop.notified() => break,
+                        _ = tokio::time::sleep(OUTPUT_POLL_INTERVAL) => {}
+                    }
+                    if poll.state.lock().unwrap().stopped {
+                        break;
+                    }
+                    let resp = tokio::select! {
+                        _ = poll.stop.notified() => break,
+                        res = session.control("get_task_output", json!({"task_id":poll.task_id})) => res,
+                    };
+                    let Ok(resp) = resp else {
+                        continue;
+                    };
+                    let Some(output) = resp["output"].as_str() else {
+                        continue;
+                    };
+                    let Some(total_bytes) = resp["total_bytes"].as_u64().map(|n| n as usize) else {
+                        continue;
+                    };
+                    let truncated = resp["truncated"] == true;
+                    let mut ps = poll.state.lock().unwrap();
+                    if ps.stopped {
+                        break;
+                    }
+                    if total_bytes < ps.sent_bytes {
+                        ps.stopped = true;
+                        break;
+                    }
+                    if let Some((text, replaces)) =
+                        compute_task_output_delta(output, total_bytes, truncated, ps.sent_bytes)
+                    {
+                        ps.sent_bytes = total_bytes;
+                        ps.streamed = true;
+                        if update(
+                            &cx,
+                            &session_id,
+                            terminal_output_update(&tool_id, parent.as_deref(), &text, replaces),
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+    fn prepare_tail_info(
+        &self,
+        tool: &Value,
+        tool_id: &str,
+        block: &Value,
+        structured: &Value,
+    ) -> Option<(String, Option<String>)> {
+        let mut s = self.state.lock().unwrap();
+        let named = nonblank(&structured["backgroundTaskId"]).map(str::to_owned);
+        let task = named
+            .or_else(|| {
+                s.jobs
+                    .iter()
+                    .find(|(_, j)| j.tool.as_deref() == Some(tool_id))
+                    .map(|(id, _)| id.clone())
+            })
+            .or_else(|| {
+                s.bg_tails
+                    .iter()
+                    .find(|(_, t)| t.tool_id == tool_id)
+                    .map(|(id, _)| id.clone())
+            })?;
+        let text_path = output_path(&text_of(&block["content"]), &task);
+        let job_path = s.jobs.get(&task).and_then(|j| j.output.clone());
+        let tail_path = s.bg_tails.get(&task).and_then(|t| t.output_path.clone());
+        let path = tail_path.or(job_path).or(text_path);
+        let session = tool["session"].as_str().unwrap_or(&self.id).to_owned();
+        let parent = tool["parent"].as_str().map(str::to_owned);
+        s.bg_tails.entry(task.clone()).or_insert_with(|| BgTail {
+            tool_id: tool_id.to_owned(),
+            session,
+            parent,
+            output_path: path.clone(),
+            terminal_active: false,
+            worker: None,
+        });
+        Some((task, path))
+    }
+    fn activate_tail(
+        &self,
+        task: &str,
+        tool: &Value,
+        tool_id: &str,
+        output_path: Option<String>,
+        cx: &ConnectionTo<Client>,
+    ) {
+        let spawn = {
+            let mut s = self.state.lock().unwrap();
+            let entry = s.bg_tails.entry(task.to_owned()).or_insert_with(|| BgTail {
+                tool_id: tool_id.to_owned(),
+                session: tool["session"].as_str().unwrap_or(&self.id).to_owned(),
+                parent: tool["parent"].as_str().map(str::to_owned),
+                output_path: None,
+                terminal_active: false,
+                worker: None,
+            });
+            entry.terminal_active = true;
+            if entry.output_path.is_none() {
+                entry.output_path = output_path;
+            }
+            if entry.worker.is_none()
+                && let Some(path) = entry.output_path.clone()
+            {
+                let worker = TailWorker::new(
+                    path,
+                    entry.session.clone(),
+                    entry.tool_id.clone(),
+                    entry.parent.clone(),
+                );
+                entry.worker = Some(worker.clone());
+                Some(worker)
+            } else {
+                None
+            }
+        };
+        if let Some(worker) = spawn {
+            Self::spawn_tail_worker(worker, cx.clone());
+        }
+    }
+    fn attach_tail_output(&self, task: &str, path: &str, cx: &ConnectionTo<Client>) {
+        let spawn = {
+            let mut s = self.state.lock().unwrap();
+            let Some(entry) = s.bg_tails.get_mut(task) else {
+                return;
+            };
+            if entry.output_path.is_none() {
+                entry.output_path = Some(path.to_owned());
+            }
+            if entry.terminal_active && entry.worker.is_none() {
+                let worker = TailWorker::new(
+                    path.to_owned(),
+                    entry.session.clone(),
+                    entry.tool_id.clone(),
+                    entry.parent.clone(),
+                );
+                entry.worker = Some(worker.clone());
+                Some(worker)
+            } else {
+                None
+            }
+        };
+        if let Some(worker) = spawn {
+            Self::spawn_tail_worker(worker, cx.clone());
+        }
+    }
+    fn reconcile_tails(&self, v: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+        let live: HashSet<&str> = v["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["task_id"].as_str())
+            .collect();
+        let ended: Vec<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .bg_tails
+            .iter()
+            .filter(|(id, t)| t.terminal_active && !live.contains(id.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for task in ended {
+            self.finish_task_streams(&task, None, cx)?;
+        }
+        Ok(())
+    }
+    fn finish_task_streams(
+        &self,
+        task: &str,
+        output_file: Option<&str>,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<()> {
+        let tail = {
+            let mut s = self.state.lock().unwrap();
+            s.ended_tasks.insert(task.to_owned());
+            let fg_keys: Vec<String> = s
+                .fg_polls
+                .iter()
+                .filter(|(_, p)| p.task_id == task)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in fg_keys {
+                if let Some(poll) = s.fg_polls.get(&k) {
+                    poll.finish();
+                }
+            }
+            s.bg_tails.remove(task)
+        };
+        if let Some(bg) = tail
+            && bg.terminal_active
+        {
+            if let Some(worker) = bg.worker {
+                worker.finish(cx)?;
+            } else if let Some(path) = output_file.map(str::to_owned).or(bg.output_path) {
+                let worker = TailWorker::new(
+                    path,
+                    bg.session.clone(),
+                    bg.tool_id.clone(),
+                    bg.parent.clone(),
+                );
+                worker.finish(cx)?;
+            }
+            update(
+                cx,
+                &bg.session,
+                terminal_exit_update(&bg.tool_id, bg.parent.as_deref(), None),
+            )?;
+        }
         Ok(())
     }
     /// The job of a Bash result, which names the task of a backgrounded command and
@@ -1699,13 +2390,26 @@ impl Session {
 }
 
 impl Bridge {
+    fn is_subagent(&self, id: &str) -> bool {
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        sessions.into_iter().any(|s| {
+            s.state
+                .lock()
+                .unwrap()
+                .agents
+                .values()
+                .any(|a| a.child.as_deref() == Some(id))
+        })
+    }
     fn session(&self, p: &Value) -> Result<Arc<Session>> {
-        self.sessions
-            .lock()
-            .unwrap()
-            .get(field(p, "sessionId")?)
-            .cloned()
-            .ok_or_else(|| invalid("Unknown session"))
+        let id = field(p, "sessionId")?;
+        if let Some(session) = self.sessions.lock().unwrap().get(id).cloned() {
+            return Ok(session);
+        }
+        if self.is_subagent(id) {
+            return Err(invalid("Subagent sessions cannot be addressed directly"));
+        }
+        Err(Error::resource_not_found(Some(id.to_owned())))
     }
 
     async fn request(
@@ -1724,6 +2428,10 @@ impl Bridge {
                     .store(caps["elicitation"]["form"].is_object(), Ordering::Relaxed);
                 self.terminal_output
                     .store(caps["_meta"]["terminal_output"] == true, Ordering::Relaxed);
+                self.terminal_output_delta.store(
+                    caps["_meta"]["terminal_output_delta"] == true,
+                    Ordering::Relaxed,
+                );
                 self.subagents
                     .store(caps["subagents"].is_object(), Ordering::Relaxed);
                 self.compaction
@@ -1803,9 +2511,11 @@ impl Bridge {
                         } else {
                             value.as_str()
                         };
-                        s.control("set_permission_mode", json!({"mode":mode}))
+                        let response = s
+                            .control("set_permission_mode", json!({"mode":mode}))
                             .await?;
-                        s.set_mode_state(mode, cx)?;
+                        let actual = nonblank(&response["mode"]).unwrap_or(mode);
+                        s.set_mode_state(actual, cx)?;
                     }
                     "model" => {
                         s.control("set_model", json!({"model":value})).await?;
@@ -1945,6 +2655,9 @@ impl Bridge {
             ),
             _ => {
                 let id = requested.clone().unwrap_or_default();
+                if self.is_subagent(&id) {
+                    return Err(invalid("Subagent sessions cannot be addressed directly"));
+                }
                 let live = self.sessions.lock().unwrap().get(&id).cloned();
                 if let Some(live) = live {
                     if live.busy() {
@@ -1963,7 +2676,7 @@ impl Bridge {
                 (id, true)
             }
         };
-        let settings = settings(&cwd);
+        let settings = settings(&cwd)?;
         // Claude Code refuses bypass mode as root only on Unix.
         #[cfg(unix)]
         let root = unsafe { libc::geteuid() } == 0;
@@ -1994,7 +2707,7 @@ impl Bridge {
         if let Some((flag, text)) = system_prompt(&p["systemPrompt"])? {
             command.args([flag, &text]);
         }
-        let servers = mcp_servers(&p)?;
+        let servers = mcp_servers(&p, &settings)?;
         if !servers.is_empty() {
             command.args(["--mcp-config", &json!({"mcpServers":servers}).to_string()]);
         }
@@ -2057,11 +2770,22 @@ impl Bridge {
             }
             st.size = default_window(model_info(&st), &st.model.clone());
         }
-        if session.state.lock().unwrap().mode == "auto" && !session.supports_auto() {
-            session
-                .control("set_permission_mode", json!({"mode":"acceptEdits"}))
+        let clamped = {
+            let mode = session.state.lock().unwrap().mode.clone();
+            if mode == "auto" && !session.supports_auto() {
+                Some("acceptEdits")
+            } else if mode == "bypassPermissions" && !allow_bypass {
+                Some("default")
+            } else {
+                None
+            }
+        };
+        if let Some(target) = clamped {
+            let response = session
+                .control("set_permission_mode", json!({"mode":target}))
                 .await?;
-            session.state.lock().unwrap().mode = "acceptEdits".into();
+            let actual = nonblank(&response["mode"]).unwrap_or(target);
+            session.state.lock().unwrap().mode = actual.into();
         }
         self.sessions
             .lock()
@@ -2071,10 +2795,16 @@ impl Bridge {
         if method == "session/load" {
             replay(&session, cx, self)?;
         }
+        session.warn_failed_mcp(&init["mcp_servers"], cx)?;
+        let available = {
+            let mut st = session.state.lock().unwrap();
+            st.commands = init["commands"].as_array().cloned().unwrap_or_default();
+            commands(&st.commands, &st.terminal_commands)
+        };
         update(
             cx,
             &id,
-            json!({"sessionUpdate":"available_commands_update","availableCommands":commands(&init["commands"])}),
+            json!({"sessionUpdate":"available_commands_update","availableCommands":available}),
         )?;
         Ok(session_response(&session))
     }
@@ -2126,10 +2856,13 @@ fn default_window(info: Option<&Value>, model: &str) -> u64 {
     }
 }
 fn config_options(s: &State) -> Value {
-    let mode_options: Vec<_> = modes(s.allow_bypass)
+    let mut mode_options: Vec<_> = modes(s.allow_bypass)
         .iter()
         .map(|(id, name, description)| json!({"value":id,"name":name,"description":description}))
         .collect();
+    if !s.mode.is_empty() && !mode_options.iter().any(|m| m["value"] == s.mode.as_str()) {
+        mode_options.push(json!({"value":s.mode,"name":s.mode}));
+    }
     let mut models: Vec<_> = s
         .models
         .iter()
@@ -2177,14 +2910,13 @@ fn current_model(models: &[Value], settings: &Value) -> String {
         .unwrap_or("default")
         .to_owned()
 }
-fn commands(commands: &Value) -> Vec<Value> {
-    commands
-        .as_array()
-        .into_iter()
-        .flatten()
+fn commands(list: &[Value], terminal_commands: &HashSet<String>) -> Vec<Value> {
+    list.iter()
         .filter_map(|c| {
             let mut name = c["name"].as_str()?.to_owned();
-            if UNSUPPORTED_COMMANDS.contains(&name.as_str()) {
+            if terminal_commands.contains(&name)
+                || (c["builtin"] == true && HIDDEN_BUILT_IN_COMMANDS.contains(&name.as_str()))
+            {
                 return None;
             }
             if let Some(prompt) = name.strip_suffix(" (MCP)") {
@@ -2221,9 +2953,29 @@ fn system_prompt(prompt: &Value) -> Result<Option<(&'static str, String)>> {
         .join("\n\n");
     Ok(Some((flag, text)))
 }
-fn mcp_servers(p: &Value) -> Result<Map<String, Value>> {
+fn mcp_denied(settings: &Value) -> HashSet<String> {
+    [
+        "deniedMcpServers",
+        "disabledMcpjsonServers",
+        "disabledMcpServers",
+    ]
+    .iter()
+    .flat_map(|key| settings[*key].as_array().into_iter().flatten())
+    .filter_map(|v| {
+        v.as_str()
+            .or_else(|| v["serverName"].as_str())
+            .map(str::to_owned)
+    })
+    .collect()
+}
+fn mcp_servers(p: &Value, settings: &Value) -> Result<Map<String, Value>> {
+    let denied = mcp_denied(settings);
     let mut servers = Map::new();
     for server in p["mcpServers"].as_array().into_iter().flatten() {
+        let name = field(server, "name")?;
+        if denied.contains(name) {
+            continue;
+        }
         let value = match server["type"].as_str() {
             None | Some("stdio") => {
                 json!({"type":"stdio","command":field(server,"command")?,"args":server["args"].as_array().cloned().unwrap_or_default(),"env":name_values(&server["env"])})
@@ -2233,7 +2985,7 @@ fn mcp_servers(p: &Value) -> Result<Map<String, Value>> {
             }
             _ => return Err(invalid("Unsupported MCP transport")),
         };
-        servers.insert(field(server, "name")?.into(), value);
+        servers.insert(name.into(), value);
     }
     Ok(servers)
 }
@@ -2548,12 +3300,20 @@ fn tool_call(name: &str, id: &str, input: &Value, cwd: &str, bridge: &Bridge) ->
     call
 }
 
+#[derive(Clone, Copy)]
+enum TerminalMode {
+    Plain,
+    Append,
+    Replace,
+    Open,
+}
+
 fn tool_result(
     tool: &Value,
     id: &str,
     block: &Value,
     structured: &Value,
-    terminal: bool,
+    terminal: TerminalMode,
 ) -> Vec<Value> {
     let error = block["is_error"] == true;
     let name = tool["name"].as_str().unwrap_or_default();
@@ -2585,13 +3345,28 @@ fn tool_result(
                 .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
                 .and_then(|n| n.parse::<i64>().ok());
         }
-        if terminal {
-            done["_meta"]["terminal_exit"] =
-                json!({"terminal_id":id,"exit_code":code,"signal":null});
-            return vec![
-                json!({"sessionUpdate":"tool_call_update","toolCallId":id,"_meta":{"terminal_output_delta":{"terminal_id":id,"data":output}}}),
-                done,
-            ];
+        match terminal {
+            TerminalMode::Plain => {}
+            TerminalMode::Append | TerminalMode::Replace => {
+                let replaces = matches!(terminal, TerminalMode::Replace);
+                let key = if replaces {
+                    "terminal_output"
+                } else {
+                    "terminal_output_delta"
+                };
+                done["_meta"]["terminal_exit"] =
+                    json!({"terminal_id":id,"exit_code":code,"signal":null});
+                return vec![
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":id,"_meta":{key:{"terminal_id":id,"data":output}}}),
+                    done,
+                ];
+            }
+            TerminalMode::Open => {
+                return vec![
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":id,"_meta":{"terminal_output_delta":{"terminal_id":id,"data":output}}}),
+                    done,
+                ];
+            }
         }
         if !output.trim().is_empty() {
             done["content"] = json!([text_content(&format!(
@@ -2715,10 +3490,25 @@ fn chain<'a>(entries: &'a [Value], leaf: Option<&'a Value>) -> Vec<&'a Value> {
     let mut cursor = leaf;
     while let Some(e) = cursor.filter(|e| seen.insert(e["uuid"].as_str().unwrap_or(""))) {
         out.push(e);
-        cursor = e["parentUuid"]
+        let next = e["parentUuid"]
             .as_str()
-            .or(e["logicalParentUuid"].as_str())
-            .and_then(|p| by_id.get(p).copied());
+            .and_then(|p| by_id.get(p).copied())
+            .or_else(|| {
+                e["logicalParentUuid"]
+                    .as_str()
+                    .and_then(|p| by_id.get(p).copied())
+            });
+        cursor = next.or_else(|| {
+            let compaction = e["type"] == "system" && e["subtype"] == "compact_boundary";
+            if !compaction {
+                return None;
+            }
+            // Keep pre-compaction history if the compaction boundary's parent isn't in the file.
+            let pos = entries.iter().position(|item| std::ptr::eq(item, e))?;
+            entries[..pos].iter().rev().find(|prev| {
+                is_message(prev) && !seen.contains(prev["uuid"].as_str().unwrap_or(""))
+            })
+        });
     }
     out.reverse();
     out
@@ -2727,6 +3517,13 @@ fn chain<'a>(entries: &'a [Value], leaf: Option<&'a Value>) -> Vec<&'a Value> {
 fn replay(s: &Session, cx: &ConnectionTo<Client>, bridge: &Bridge) -> Result<()> {
     let Some(path) = find_transcript(&s.id) else {
         return Ok(());
+    };
+    let live_agents: HashMap<String, SubAgent> = {
+        let mut st = s.state.lock().unwrap();
+        std::mem::take(&mut st.agents)
+            .into_iter()
+            .filter(|(_, a)| !a.done)
+            .collect()
     };
     let entries = read_entries(&path)?;
     let leaf = entries
@@ -2739,10 +3536,34 @@ fn replay(s: &Session, cx: &ConnectionTo<Client>, bridge: &Bridge) -> Result<()>
         HashMap::new()
     };
     replay_entries(s, &chain(&entries, leaf), None, &agents, cx, bridge)?;
-    // Replayed calls that never got a result stay as they were recorded.
-    let mut st = s.state.lock().unwrap();
-    st.open.clear();
-    st.agents.clear();
+    // Replayed calls that never got a result stay as they were recorded, while
+    // any live background subagents on an already-open session are preserved.
+    let mut reannounce = vec![];
+    {
+        let mut st = s.state.lock().unwrap();
+        st.open.clear();
+        st.agents.clear();
+        for (tool, agent) in live_agents {
+            if bridge.subagents.load(Ordering::Relaxed)
+                && let Some(child) = &agent.child
+            {
+                let title = st
+                    .tools
+                    .get(&tool)
+                    .and_then(|t| t["input"]["description"].as_str())
+                    .unwrap_or("Subagent");
+                let description = agent.prompt.as_deref().unwrap_or("");
+                reannounce.push((
+                    agent.owner.clone(),
+                    json!({"sessionUpdate":"subagent_update","sessionId":child,"title":title,"description":description,"capabilities":{},"state":{"state":"running"}}),
+                ));
+            }
+            st.agents.insert(tool, agent);
+        }
+    }
+    for (owner, announcement) in reannounce {
+        update(cx, &owner, announcement)?;
+    }
     Ok(())
 }
 
@@ -2839,7 +3660,7 @@ fn replay_entries(
                             )?;
                         }
                         Some("tool_result") => {
-                            s.tool_result(&block, &e["toolUseResult"], cx, bridge)?
+                            s.tool_result(&block, &e["toolUseResult"], cx, bridge, true)?
                         }
                         _ => {}
                     }
@@ -2956,22 +3777,55 @@ fn fork_transcript(source: &str, cwd: &str, boundary: &Value) -> Result<String> 
     Ok(id)
 }
 
-/// Settings Claude reads for the model and effort, later files winning.
-fn settings(cwd: &str) -> Value {
+fn managed_settings_path() -> PathBuf {
+    if let Some(path) =
+        std::env::var_os("CLAUDE_CODE_MANAGED_SETTINGS_PATH").filter(|p| !p.is_empty())
+    {
+        return PathBuf::from(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"C:\Program Files\ClaudeCode\managed-settings.json")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        PathBuf::from("/etc/claude-code/managed-settings.json")
+    }
+}
+
+/// Settings Claude reads for the model, effort, permissions, and MCP policy, later files winning.
+fn settings(cwd: &str) -> Result<Value> {
     let mut merged = Map::new();
     for path in [
         config_dir().join("settings.json"),
         Path::new(cwd).join(".claude/settings.json"),
         Path::new(cwd).join(".claude/settings.local.json"),
+        managed_settings_path(),
     ] {
-        if let Some(Value::Object(values)) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-        {
-            merged.extend(values);
-        }
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failure(format!("Failed to read {}: {e}", path.display()))),
+        };
+        let Value::Object(values) = serde_json::from_str::<Value>(&raw).map_err(|e| {
+            invalid(&format!(
+                "Invalid Claude settings file {}: {e}",
+                path.display()
+            ))
+        })?
+        else {
+            return Err(invalid(&format!(
+                "Invalid Claude settings file {}: expected a JSON object",
+                path.display()
+            )));
+        };
+        merged.extend(values);
     }
-    json!(merged)
+    Ok(json!(merged))
 }
 
 fn list_sessions(cwd: Option<&str>, cursor: Option<&str>) -> Result<Value> {
@@ -3106,6 +3960,7 @@ pub async fn run() -> Result<()> {
     let bridge = Arc::new(Bridge {
         form: AtomicBool::new(false),
         terminal_output: AtomicBool::new(false),
+        terminal_output_delta: AtomicBool::new(false),
         subagents: AtomicBool::new(false),
         async_tasks: AtomicBool::new(false),
         compaction: AtomicBool::new(false),
@@ -3221,5 +4076,84 @@ mod tests {
         let content =
             prompt_content(&json!([{"type":"text","text":"/mcp:srv:review now"}])).unwrap();
         assert_eq!(content[0]["text"], "/srv:review (MCP) now");
+    }
+    #[test]
+    fn chain_keeps_pre_compaction_history_when_parent_missing() {
+        let entries = vec![
+            json!({"type":"user","uuid":"u1","parentUuid":null}),
+            json!({"type":"assistant","uuid":"a1","parentUuid":"u1"}),
+            json!({"type":"system","subtype":"compact_boundary","uuid":"b1","parentUuid":null,"logicalParentUuid":"deleted"}),
+            json!({"type":"user","uuid":"s1","parentUuid":"b1","isCompactSummary":true}),
+            json!({"type":"user","uuid":"u2","parentUuid":"s1"}),
+        ];
+        let ids: Vec<_> = chain(&entries, entries.last())
+            .into_iter()
+            .filter_map(|e| e["uuid"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["u1", "a1", "b1", "s1", "u2"]);
+    }
+    #[test]
+    fn invalid_settings_file_fails_to_load() {
+        let dir = std::env::temp_dir().join(format!("claude-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/settings.json"), "{bad json").unwrap();
+        let err = settings(dir.to_str().unwrap()).unwrap_err();
+        assert_eq!(i32::from(err.code), -32602);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn denied_mcp_servers_are_filtered_out() {
+        let s = json!({"deniedMcpServers":["blocked",{"serverName":"also-blocked"}]});
+        let p = json!({"mcpServers":[
+            {"name":"allowed","command":"ok"},
+            {"name":"blocked","command":"no"},
+            {"name":"also-blocked","command":"no2"}
+        ]});
+        let out = mcp_servers(&p, &s).unwrap();
+        assert_eq!(out.keys().cloned().collect::<Vec<_>>(), vec!["allowed"]);
+    }
+    #[test]
+    fn task_output_delta_handles_exact_truncated_and_replacement() {
+        assert_eq!(
+            compute_task_output_delta("hello\nworld\n", 12, false, 6),
+            Some(("world\n".into(), false))
+        );
+        assert_eq!(
+            compute_task_output_delta("...tail\nnext\n", 100, true, 95),
+            Some(("next\n".into(), false))
+        );
+        // Oversized jump under truncation falls back to snapshot replacement.
+        assert_eq!(
+            compute_task_output_delta("abcdef", 100, true, 90),
+            Some(("abcdef".into(), true))
+        );
+        // Trailing U+FFFD waits for the next poll.
+        assert_eq!(compute_task_output_delta("abc\u{FFFD}", 10, false, 3), None);
+    }
+    #[test]
+    fn utf8_tail_decoder_preserves_split_multibyte_chars() {
+        let mut dec = Utf8TailDecoder::default();
+        let bytes = "hi🦀!".as_bytes();
+        assert_eq!(dec.push(&bytes[..4], false), "hi");
+        assert_eq!(dec.push(&bytes[4..], false), "🦀!");
+        assert_eq!(dec.push(&[0xF0, 0x9F], false), "");
+        assert_eq!(dec.push(&[], true), "\u{FFFD}");
+    }
+    #[test]
+    fn command_filter_hides_only_builtins_and_terminal_commands() {
+        let list = vec![
+            json!({"name":"clear","builtin":true}),
+            json!({"name":"doctor","builtin":true}),
+            json!({"name":"cost","builtin":true}),
+            json!({"name":"todos","builtin":false}),
+            json!({"name":"clear"}),
+            json!({"name":"review","builtin":true}),
+        ];
+        let term: HashSet<String> = ["review".into()].into_iter().collect();
+        let names: Vec<_> = commands(&list, &term)
+            .into_iter()
+            .filter_map(|c| c["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(names, vec!["cost", "todos", "clear"]);
     }
 }

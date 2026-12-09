@@ -34,8 +34,9 @@ def harness():
         sys.exit(1)
     lines = queue.Queue()
     threading.Thread(target=lambda: [lines.put(json.loads(l)) for l in sys.stdin] + [lines.put(None)], daemon=True).start()
-    mode = "default"
+    mode = "bypassPermissions" if Path("init-bypass").exists() else "default"
     responses = {}
+    task_outputs = {}
     # Like Claude Code, report busy/idle only when asked; a marker file simulates an older CLI.
     states = os.environ.get("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS") == "1" and not Path("no-state-events").exists()
 
@@ -77,10 +78,18 @@ def harness():
         if v["type"] == "control_request":
             r = v["request"]
             if r["subtype"] == "initialize":
-                ok(v["request_id"], dict(models=MODELS, commands=[dict(name="usage", description="Show usage", argumentHint=""), dict(name="clear", description="Clear", argumentHint=""), dict(name="review", description="Review", argumentHint="[pr]")], current_permission_mode=mode))
+                init = dict(models=MODELS, commands=[dict(name="usage", description="Show usage", argumentHint="", builtin=True), dict(name="clear", description="Clear", argumentHint="", builtin=True), dict(name="doctor", description="Doctor", argumentHint="", builtin=True), dict(name="cost", description="Cost", argumentHint="", builtin=True), dict(name="todos", description="User todos", argumentHint="", builtin=False), dict(name="review", description="Review", argumentHint="[pr]", builtin=True)], current_permission_mode=mode)
+                if Path("mcp-fail").exists():
+                    init["mcp_servers"] = [dict(name="broken", status="failed", error="spawn ENOENT")]
+                ok(v["request_id"], init)
+            elif r["subtype"] == "get_task_output":
+                tid = r["task_id"]
+                items = task_outputs.get(tid, [])
+                entry = items.pop(0) if items else dict(output="", total_bytes=0, truncated=False)
+                ok(v["request_id"], entry)
             elif r["subtype"] == "set_permission_mode":
-                mode = r["mode"]
-                ok(v["request_id"])
+                mode = "acceptEdits" if Path("override-mode").exists() else r["mode"]
+                ok(v["request_id"], dict(mode=mode))
             elif r["subtype"] == "set_model" and r["model"] == "refuse":
                 send(type="control_response", response=dict(subtype="error", request_id=v["request_id"], error="Model refused"))
             elif r["subtype"] == "stop_task":
@@ -143,6 +152,50 @@ def harness():
         elif prompt == "wait":
             tool("Bash", "tool-w", dict(command="sleep 100"))
             ask("perm", subtype="can_use_tool", tool_name="Bash", input=dict(command="sleep 100"), tool_use_id="tool-w")
+        elif prompt == "fg-stream":
+            tool("Bash", "tool-fg", dict(command="slow-cmd", description="Slow command"))
+            task_outputs["fg1"] = [
+                dict(output="line1\nline2\n", total_bytes=12, truncated=False),
+                dict(output="line1\nline2\nline3\n", total_bytes=18, truncated=False),
+                dict(output="line1\nline2\nline3\n", total_bytes=18, truncated=False),
+            ]
+            send(type="system", subtype="task_started", task_id="fg1", tool_use_id="tool-fg", task_type="local_bash", is_backgrounded=False, description="Slow command")
+            while task_outputs["fg1"]:
+                if not serve(lines.get(timeout=3)):
+                    break
+            send(type="user", parent_tool_use_id=None, message=dict(role="user", content=[dict(type="tool_result", tool_use_id="tool-fg", content="line1\nline2\nline3\nline4\n")]), tool_use_result=dict(stdout="line1\nline2\nline3\nline4\n", stderr="", interrupted=False))
+            result()
+        elif prompt == "bg-tail":
+            out_file = Path(os.getcwd()) / "tasks" / "bg1.output"
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            tool("Bash", "tool-bg", dict(command="bg-cmd", description="BG tail", run_in_background=True))
+            send(type="system", subtype="task_started", task_id="bg1", tool_use_id="tool-bg", task_type="local_bash", is_backgrounded=True, description="BG tail", output_file=str(out_file))
+            send(type="user", parent_tool_use_id=None, message=dict(role="user", content=[dict(type="tool_result", tool_use_id="tool-bg", content=f"Command running in background with ID: bg1. Output is being written to: {out_file}")]), tool_use_result=dict(stdout="", stderr="", interrupted=False, backgroundTaskId="bg1"))
+            out_file.write_text("part1\n")
+            time.sleep(0.7)
+            with open(out_file, "a") as f:
+                f.write("part2\n")
+            time.sleep(0.7)
+            with open(out_file, "a") as f:
+                f.write("part3\n")
+            send(type="system", subtype="task_notification", task_id="bg1", tool_use_id="tool-bg", status="completed", summary="Done", output_file=str(out_file))
+            result()
+        elif prompt == "term-cmds":
+            send(type="system", subtype="init", terminal_slash_commands=["review"])
+            text("msg-tc", "ok")
+            result()
+        elif prompt == "auth-expired":
+            result(is_error=True, value="Run /login to authenticate", output=0)
+        elif prompt == "agent-cancel":
+            tool("Agent", "tool-a", dict(description="Look", prompt="Check", subagent_type="general-purpose"))
+            send(type="system", subtype="task_started", task_id="t1", tool_use_id="tool-a", is_backgrounded=True, description="Look", prompt="Check", subagent_type="general-purpose")
+            send(type="user", parent_tool_use_id=None, message=dict(role="user", content=[dict(type="tool_result", tool_use_id="tool-a", content=[dict(type="text", text="Async agent launched")])]))
+            send(type="assistant", parent_tool_use_id="tool-a", message=dict(id="sub-tool", model="claude-haiku-test", content=[dict(type="tool_use", id="tool-s", name="Bash", input=dict(command="ls"))]))
+            answer = ask("perm", subtype="can_use_tool", tool_name="Bash", input=dict(command="ls"), tool_use_id="tool-s", agent_id="t1")
+            send(type="assistant", parent_tool_use_id="tool-a", message=dict(id="sub-ans", model="claude-haiku-test", content=[dict(type="text", text=json.dumps(answer))]))
+            send(type="system", subtype="task_notification", task_id="t1", tool_use_id="tool-a", status="completed", summary="Checked")
+            text("msg-ac", "finished")
+            result()
         elif prompt == "limit":
             send(type="rate_limit_event", rate_limit_info=dict(status="rejected", resetsAt=1800000000, rateLimitType="five_hour"))
             send(type="assistant", parent_tool_use_id=None, error="rate_limit", message=dict(id="msg-limit", model="<synthetic>", content=[dict(type="text", text="You've hit your limit")]))
@@ -372,7 +425,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([o["id"] for o in options], ["mode", "model", "effort"])
         self.assertEqual(options[1]["currentValue"], "default")
         commands = self.updates("available_commands_update")[0]["availableCommands"]
-        self.assertEqual([c["name"] for c in commands], ["usage", "review"])
+        self.assertEqual([c["name"] for c in commands], ["usage", "cost", "todos", "review"])
         self.assertIsNone(commands[0]["input"])  # required for Agentworks' /usage limit probe
         self.assertEqual(self.prompt("hello")["stopReason"], "end_turn")
         chunks = self.updates("agent_message_chunk")
@@ -735,6 +788,112 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(self.process.poll())
         self.session()
         self.assertEqual(self.prompt("hello")["stopReason"], "end_turn")
+
+    def test_load_replays_compactions_with_missing_parent(self):
+        session = "11111111-1111-4111-8111-111111111111"
+        rows = transcript(cwd=self.cwd)[:2] + [
+            dict(type="system", subtype="compact_boundary", uuid="b1", parentUuid=None, logicalParentUuid="deleted-id", sessionId=session, cwd=self.cwd, isSidechain=False, compactMetadata=dict(trigger="auto", preTokens=200, postTokens=50, durationMs=100)),
+            entry("user", "s1", "b1", session, dict(role="user", content="This session is being continued.\n\nSummary:\nEarlier work"), self.cwd, isCompactSummary=True),
+            entry("user", "u5", "s1", session, dict(role="user", content="after compaction"), self.cwd),
+        ]
+        self.write_transcript(rows, cwd=self.cwd)
+        self.call("session/load", dict(sessionId=session, cwd=self.cwd, mcpServers=[]))
+        kinds = [u["sessionUpdate"] for u in self.updates() if u["sessionUpdate"] in ("user_message_chunk", "agent_message_chunk", "compaction_update")]
+        self.assertEqual(kinds, ["user_message_chunk", "agent_message_chunk", "compaction_update", "compaction_update", "user_message_chunk"])
+
+    def test_settings_validation_denied_mcp_and_failed_mcp_warning(self):
+        bad_cwd = tempfile.mkdtemp(dir=self.config.name)
+        (Path(bad_cwd) / ".claude").mkdir()
+        (Path(bad_cwd) / ".claude/settings.json").write_text("{broken")
+        bad = self.response(self.send("session/new", dict(cwd=bad_cwd, mcpServers=[])))
+        self.assertEqual(bad["error"]["code"], -32602)
+
+        cwd = tempfile.mkdtemp(dir=self.config.name)
+        (Path(cwd) / ".claude").mkdir()
+        (Path(cwd) / ".claude/settings.json").write_text(json.dumps(dict(deniedMcpServers=["blocked"])))
+        (Path(cwd) / "mcp-fail").touch()
+        result = self.call("session/new", dict(cwd=cwd, mcpServers=[
+            dict(name="kept", command="ok", args=[], env=[]),
+            dict(name="blocked", command="no", args=[], env=[]),
+        ]))
+        self.id = result["sessionId"]
+        self.assertIn("MCP server `broken` failed to start (failed: spawn ENOENT)", self.answer_text())
+        start = len(self.seen)
+        self.prompt("args")
+        seen_args = json.loads("".join(v["params"]["update"]["content"]["text"] for v in self.seen[start:] if v.get("method") == "session/update" and v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"))["args"]
+        mcp = json.loads(seen_args[seen_args.index("--mcp-config") + 1])["mcpServers"]
+        self.assertEqual(list(mcp.keys()), ["kept"])
+
+    def test_permission_mode_clamping_and_cli_reported_mode(self):
+        cwd = tempfile.mkdtemp(dir=self.config.name)
+        (Path(cwd) / ".claude").mkdir()
+        (Path(cwd) / ".claude/settings.json").write_text(json.dumps(dict(permissions=dict(disableBypassPermissionsMode="disable"))))
+        (Path(cwd) / "init-bypass").touch()
+        result = self.call("session/new", dict(cwd=cwd, mcpServers=[]))
+        self.id = result["sessionId"]
+        self.assertEqual(result["modes"]["currentModeId"], "default")
+        self.assertNotIn("bypassPermissions", [m["id"] for m in result["modes"]["availableModes"]])
+        (Path(cwd) / "override-mode").touch()
+        updated = self.call("session/set_config_option", dict(sessionId=self.id, configId="mode", value="plan"))["configOptions"]
+        self.assertEqual(updated[0]["currentValue"], "acceptEdits")
+        self.assertEqual(self.updates("current_mode_update")[-1]["currentModeId"], "acceptEdits")
+
+    def test_auth_required_error_codes_and_subagent_cancel(self):
+        self.call("initialize", dict(protocolVersion=1, clientCapabilities=dict(subagents={}, elicitation=dict(form={}))))
+        self.session()
+        auth_err = self.response(self.send("session/prompt", dict(sessionId=self.id, prompt=[dict(type="text", text="auth-expired")])))
+        self.assertEqual(auth_err["error"]["code"], -32000)
+
+        missing = self.response(self.send("session/prompt", dict(sessionId="missing-session", prompt=[dict(type="text", text="hi")])))
+        self.assertEqual(missing["error"]["code"], -32002)
+
+        request_id = self.send("session/prompt", dict(sessionId=self.id, prompt=[dict(type="text", text="agent-cancel")]))
+        perm = self.until(lambda v: v.get("method") == "session/request_permission")
+        self.assertEqual(perm["params"]["sessionId"], "t1")
+        sub_err = self.response(self.send("session/prompt", dict(sessionId="t1", prompt=[dict(type="text", text="hi")])))
+        self.assertEqual(sub_err["error"]["code"], -32602)
+        self.write(dict(jsonrpc="2.0", id=perm["id"], result=dict(outcome=dict(outcome="cancelled"))))
+        self.assertEqual(self.response(request_id)["result"]["stopReason"], "end_turn")
+        child_texts = [v["params"]["update"]["content"]["text"] for v in self.seen if v.get("method") == "session/update" and v["params"]["sessionId"] == "t1" and v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"]
+        self.assertEqual(json.loads(child_texts[-1])["interrupt"], False)
+
+    def test_foreground_bash_streams_task_output_and_replaces_at_result(self):
+        self.session()
+        self.assertEqual(self.prompt("fg-stream")["stopReason"], "end_turn")
+        updates = [u for u in self.updates("tool_call_update") if u["toolCallId"] == "tool-fg"]
+        deltas = [u["_meta"]["terminal_output_delta"]["data"] for u in updates if "terminal_output_delta" in u.get("_meta", {})]
+        replaces = [u["_meta"]["terminal_output"]["data"] for u in updates if "terminal_output" in u.get("_meta", {})]
+        exits = [u["_meta"]["terminal_exit"] for u in updates if "terminal_exit" in u.get("_meta", {})]
+        self.assertEqual(deltas, ["line1\nline2\n", "line3\n"])
+        self.assertEqual(replaces, ["line1\nline2\nline3\nline4\n"])
+        self.assertEqual(len(exits), 1)
+        self.assertEqual(exits[0]["exit_code"], 0)
+
+    def test_background_bash_tails_output_file_until_task_ends(self):
+        air = dict(version=1, capabilities=["asyncTasks"])
+        self.call("initialize", dict(protocolVersion=1, clientCapabilities=dict(_meta=dict(terminal_output=True, terminal_output_delta=True, jetbrains=dict(air=air)))))
+        self.session()
+        self.assertEqual(self.prompt("bg-tail")["stopReason"], "end_turn")
+        updates = [u for u in self.updates("tool_call_update") if u["toolCallId"] == "tool-bg"]
+        deltas = [u["_meta"]["terminal_output_delta"]["data"] for u in updates if "terminal_output_delta" in u.get("_meta", {})]
+        replaces = [u["_meta"]["terminal_output"]["data"] for u in updates if "terminal_output" in u.get("_meta", {})]
+        exits = [u["_meta"]["terminal_exit"] for u in updates if "terminal_exit" in u.get("_meta", {})]
+        self.assertIn("running in background with ID: bg1", deltas[0])
+        self.assertEqual(replaces, ["part1\n"])
+        self.assertIn("part3\n", "".join(deltas[1:]))
+        self.assertEqual(len(exits), 1)
+        # terminal_exit must arrive after the flushed tail output.
+        exit_idx = next(i for i, u in enumerate(updates) if "terminal_exit" in u.get("_meta", {}))
+        part3_idx = next(i for i, u in enumerate(updates) if "part3" in u.get("_meta", {}).get("terminal_output_delta", {}).get("data", ""))
+        self.assertGreater(exit_idx, part3_idx)
+
+    def test_command_filtering_respects_builtin_and_terminal_slash_commands(self):
+        self.session()
+        initial = [c["name"] for c in self.updates("available_commands_update")[-1]["availableCommands"]]
+        self.assertEqual(initial, ["usage", "cost", "todos", "review"])
+        self.prompt("term-cmds")
+        updated = [c["name"] for c in self.updates("available_commands_update")[-1]["availableCommands"]]
+        self.assertEqual(updated, ["usage", "cost", "todos"])
 
 
 if __name__ == "__main__":
