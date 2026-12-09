@@ -10,7 +10,7 @@ impl Bridge {
 
     fn announce_child(
         &self,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         parent: &str,
         id: &str,
         mut patch: Value,
@@ -38,12 +38,15 @@ impl Bridge {
         Ok(())
     }
 
-    fn child_state(&self, cx: &ConnectionTo<Client>, id: &str, state: Value) -> Result<()> {
+    fn child_state(&self, cx: &AgentConnection, id: &str, state: Value) -> Result<()> {
         if !self.subagents.load(Ordering::Relaxed) {
             return Ok(());
         }
         let parent = self.children.lock().unwrap().get(id).cloned();
         if let Some(parent) = parent {
+            if let Some(child_state) = state["state"].as_str() {
+                cx.state(id, child_state, state["stopReason"].as_str())?;
+            }
             update(
                 cx,
                 &parent,
@@ -55,7 +58,7 @@ impl Bridge {
 
     fn collab_item(
         &self,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         parent: &str,
         item: &Value,
         done: bool,
@@ -118,10 +121,11 @@ impl Bridge {
                 && self.subagents.load(Ordering::Relaxed)
                 && let Some(prompt) = item["prompt"].as_str()
             {
+                let message_id = super::non_empty_id(&item["id"]);
                 update(
                     cx,
                     id,
-                    json!({"sessionUpdate":"session_message","messageId":item["id"],"senderSessionId":parent,"recipientSessionId":id,"content":[{"type":"text","text":prompt}]}),
+                    json!({"sessionUpdate":"session_message","messageId":message_id,"senderSessionId":parent,"recipientSessionId":id,"content":[{"type":"text","text":prompt}]}),
                 )?;
             }
         }
@@ -130,7 +134,7 @@ impl Bridge {
 
     pub(super) fn observe_subagents(
         &self,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         method: &str,
         p: &Value,
     ) -> Result<()> {
@@ -189,7 +193,7 @@ impl Bridge {
         Ok(())
     }
 
-    pub(super) async fn replay_tree(&self, cx: &ConnectionTo<Client>, root: &str) -> Result<()> {
+    pub(super) async fn replay_tree(&self, cx: &AgentConnection, root: &str) -> Result<()> {
         let mut queue = VecDeque::from([root.to_owned()]);
         let mut visited = HashSet::new();
         while let Some(id) = queue.pop_front() {

@@ -76,9 +76,16 @@ impl Bridge {
     pub(super) async fn refresh_skills(
         &self,
         id: &str,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
     ) -> Result<Vec<Value>> {
-        let roots = self.sessions.lock().unwrap()[id].roots.clone();
+        let roots = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .ok_or_else(|| invalid("Unknown session"))?
+            .roots
+            .clone();
         let response = self.rpc("skills/list", json!({"cwds":roots})).await?;
         let mut seen = std::collections::HashSet::new();
         let skills: Vec<Value> = response["data"]
@@ -112,20 +119,7 @@ impl Bridge {
         Ok(skills)
     }
 
-    pub(super) async fn command(
-        self: &Arc<Self>,
-        id: &str,
-        name: &str,
-        args: &str,
-        cx: &ConnectionTo<Client>,
-    ) -> Result<Value> {
-        {
-            let sessions = self.sessions.lock().unwrap();
-            let session = sessions.get(id).ok_or_else(|| invalid("Unknown session"))?;
-            if session.active.is_some() || session.configuring {
-                return Err(invalid("A turn or settings change is already running"));
-            }
-        }
+    pub(super) fn validate_command(name: &str, args: &str) -> Result<()> {
         if !available().iter().any(|c| c["name"] == name) {
             return Err(invalid(
                 "Unknown slash command; choose an advertised command",
@@ -134,6 +128,33 @@ impl Bridge {
         if matches!(name, "compact" | "plan" | "status" | "skills" | "mcp") && !args.is_empty() {
             return Err(invalid("This command takes no arguments"));
         }
+        match name {
+            "review-branch" | "review-commit" if args.is_empty() => {
+                Err(invalid("A branch or commit is required"))
+            }
+            "fast" if !matches!(args, "" | "on" | "off") => {
+                Err(invalid("Use /fast, /fast on, or /fast off"))
+            }
+            "rename" if args.is_empty() => Err(invalid("A new conversation name is required")),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) async fn command(
+        self: &Arc<Self>,
+        id: &str,
+        name: &str,
+        args: &str,
+        cx: &AgentConnection,
+    ) -> Result<Value> {
+        {
+            let sessions = self.sessions.lock().unwrap();
+            let session = sessions.get(id).ok_or_else(|| invalid("Unknown session"))?;
+            if session.active.is_some() || session.configuring {
+                return Err(invalid("A turn or settings change is already running"));
+            }
+        }
+        Self::validate_command(name, args)?;
         match name {
             "compact" => {
                 return self
@@ -194,21 +215,24 @@ impl Bridge {
                     )?;
                 } else {
                     let value = match name {
-                        "plan" => json!(
-                            if self.sessions.lock().unwrap()[id].settings["collaborationMode"]["mode"]
-                                == "plan"
-                            {
+                        "plan" => {
+                            let sessions = self.sessions.lock().unwrap();
+                            let s = sessions.get(id).ok_or_else(|| invalid("Unknown session"))?;
+                            json!(if s.settings["collaborationMode"]["mode"] == "plan" {
                                 "default"
                             } else {
                                 "plan"
-                            }
-                        ),
+                            })
+                        }
                         "fast" => {
+                            let current = {
+                                let sessions = self.sessions.lock().unwrap();
+                                let s =
+                                    sessions.get(id).ok_or_else(|| invalid("Unknown session"))?;
+                                s.settings["serviceTier"] == "fast"
+                            };
                             let enabled = match args {
-                                "" => {
-                                    self.sessions.lock().unwrap()[id].settings["serviceTier"]
-                                        != "fast"
-                                }
+                                "" => !current,
                                 "on" => true,
                                 "off" => false,
                                 _ => return Err(invalid("Use /fast, /fast on, or /fast off")),
@@ -222,12 +246,7 @@ impl Bridge {
                         _ => json!(args),
                     };
                     // Reuse ACP config validation, native acknowledgement, and update publishing.
-                    Box::pin(self.request(
-                        "session/set_config_option",
-                        json!({"sessionId":id,"configId":key,"value":value}),
-                        cx,
-                    ))
-                    .await?;
+                    self.set_config_option(id, key, &value, None, cx).await?;
                     text(
                         cx,
                         id,
@@ -243,7 +262,7 @@ impl Bridge {
             }
             "status" => {
                 let sessions = self.sessions.lock().unwrap();
-                let s = &sessions[id];
+                let s = sessions.get(id).ok_or_else(|| invalid("Unknown session"))?;
                 let mut lines = vec![
                     format!(
                         "Model: {}",
@@ -357,10 +376,10 @@ impl Bridge {
     }
 }
 
-fn text(cx: &ConnectionTo<Client>, id: &str, text: &str) -> Result<()> {
+fn text(cx: &AgentConnection, id: &str, text: &str) -> Result<()> {
     update(
         cx,
         id,
-        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+        json!({"sessionUpdate":"agent_message_chunk","messageId":uuid::Uuid::new_v4().to_string(),"content":{"type":"text","text":text}}),
     )
 }

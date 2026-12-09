@@ -1,5 +1,6 @@
-//! Small ACP v1 bridge to the native Codex app-server. Codex owns execution and history.
-use agent_client_protocol::{Agent, Client, ConnectionTo, Error, Stdio, UntypedMessage};
+//! ACP v1/v2 bridge to the native Codex app-server. Codex owns execution and history.
+use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Error, Stdio, UntypedMessage};
+use agentworks_acp::{AgentConnection, AgentProtocol, wire};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -74,11 +75,17 @@ fn model_option(response: &Value, current: Value) -> Result<Value> {
         .ok_or_else(|| failure("Codex returned no model list"))?;
     Ok(model_option_from_list(models, current, false))
 }
-fn update(cx: &ConnectionTo<Client>, id: &str, update: Value) -> Result<()> {
+fn update(cx: &AgentConnection, id: &str, update: Value) -> Result<()> {
     cx.send_notification(message(
         "session/update",
         json!({"sessionId":id,"update":update}),
     ))
+}
+
+/// Idempotency belongs to the ACP conversation, not a particular native turn.
+struct Insertion {
+    prompt: Value,
+    response: tokio::sync::watch::Sender<Option<Result<Value>>>,
 }
 
 #[derive(Default)]
@@ -89,10 +96,16 @@ struct Session {
     skills: Vec<Value>,
     resumed: bool,
     configuring: bool,
+    closed: bool,
+    prompt_active: bool,
+    prompt_cancelled: bool,
+    default_message_id: String,
     usage: Value,
     last_completed: Option<String>,
     output_tokens: Option<u64>,
     active: Option<ActiveTurn>,
+    prompts: Arc<AsyncMutex<()>>,
+    cancel_epoch: AtomicU64,
 }
 struct ActiveTurn {
     id: Option<String>,
@@ -102,6 +115,8 @@ struct ActiveTurn {
     throughput: throughput::Meter,
 }
 struct Bridge {
+    protocol: AgentProtocol,
+    insertions: Mutex<HashMap<(String, String), Insertion>>,
     input: AsyncMutex<ChildStdin>,
     next: AtomicU64,
     pending: Mutex<HashMap<u64, Reply>>,
@@ -145,12 +160,90 @@ impl Bridge {
         result
     }
 
+    fn check_prompt_session(&self, id: &str, v2: bool) -> Result<()> {
+        if self.children.lock().unwrap().contains_key(id) {
+            return Err(invalid(
+                "Codex owns this subagent; send instructions through its parent",
+            ));
+        }
+        let sessions = self.sessions.lock().unwrap();
+        match sessions.get(id) {
+            Some(s) if v2 && s.closed => Err(Error::resource_not_found(Some(id.to_owned()))),
+            Some(_) => Ok(()),
+            None if v2 => Err(Error::resource_not_found(Some(id.to_owned()))),
+            None => Err(invalid("Unknown session")),
+        }
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        method: &str,
+        p: Value,
+        cx: &AgentConnection,
+    ) -> Result<Value> {
+        if !cx.is_v2() || method != "session/prompt" || p["idempotencyKey"].is_null() {
+            return self.request(method, p, cx).await;
+        }
+        let id = field(&p, "sessionId")?.to_owned();
+        let key = field(&p, "idempotencyKey")?.to_owned();
+        self.check_prompt_session(&id, true)?;
+        let (sender, mut receiver, first) = {
+            let mut insertions = self.insertions.lock().unwrap();
+            match insertions.entry((id.clone(), key.clone())) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    if entry.get().prompt != p["prompt"] {
+                        return Err(invalid(
+                            "Idempotency key was already used for another prompt",
+                        ));
+                    }
+                    let sender = entry.get().response.clone();
+                    (sender.clone(), sender.subscribe(), false)
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    entry.insert(Insertion {
+                        prompt: p["prompt"].clone(),
+                        response: sender.clone(),
+                    });
+                    (sender, receiver, true)
+                }
+            }
+        };
+        if first {
+            let result = self.request(method, p, cx).await;
+            sender.send_replace(Some(result.clone()));
+            if result.is_err() {
+                self.insertions.lock().unwrap().remove(&(id, key));
+            }
+            result
+        } else {
+            loop {
+                if let Some(result) = receiver.borrow_and_update().clone() {
+                    return result;
+                }
+                receiver
+                    .changed()
+                    .await
+                    .map_err(|_| failure("Prompt insertion interrupted"))?;
+            }
+        }
+    }
+
     async fn request(
         self: &Arc<Self>,
         method: &str,
         p: Value,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
     ) -> Result<Value> {
+        if method != "initialize" && self.protocol.version() == 0 {
+            return Err(invalid("Initialize the ACP connection first"));
+        }
+        if cx.is_v2() && matches!(method, "session/load" | "session/set_mode" | "authenticate") {
+            return Err(Error::method_not_found());
+        }
+        if !cx.is_v2() && matches!(method, "auth/login" | "auth/logout") {
+            return Err(Error::method_not_found());
+        }
         if p["sessionId"]
             .as_str()
             .is_some_and(|id| self.children.lock().unwrap().contains_key(id))
@@ -161,32 +254,53 @@ impl Bridge {
         }
         match method {
             "initialize" => {
-                if p["protocolVersion"] != 1 {
-                    return Err(invalid("Only ACP v1 is supported"));
-                }
+                let version = self.protocol.negotiate(&p)?;
+                let v2 = version == 2;
+                let caps = &p[if v2 {
+                    "capabilities"
+                } else {
+                    "clientCapabilities"
+                }];
                 self.boolean_config.store(
-                    p["clientCapabilities"]["session"]["configOptions"]["boolean"].is_object(),
+                    v2 || caps["session"]["configOptions"]["boolean"].is_object(),
                     Ordering::Relaxed,
                 );
-                self.subagents.store(
-                    p["clientCapabilities"]["subagents"].is_object(),
-                    Ordering::Relaxed,
-                );
+                self.subagents
+                    .store(v2 || caps["subagents"].is_object(), Ordering::Relaxed);
                 self.compaction.store(
-                    p["clientCapabilities"]["session"]["compaction"].is_object(),
+                    v2 || caps["session"]["compaction"].is_object(),
                     Ordering::Relaxed,
                 );
                 self.rpc("initialize", json!({"clientInfo":{"name":"agentworks","title":"Agentworks","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
                 self.write(json!({"method":"initialized","params":{}}))
                     .await?;
-                let mut response = json!({"protocolVersion":1,"agentInfo":{"name":"agentworks-codex-acp","version":env!("CARGO_PKG_VERSION")},
-                    "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{"list":{},"close":{},"delete":{},"fork":{},"resume":{},"systemPrompt":{},"additionalDirectories":{},"subagents":{}}},
-                    "authMethods":[{"id":"api-key","name":"API key"}],
-                    "_meta":{"agentworks":{"modelDiscovery":true,"permissionModeOnOpen":true}}});
-                self.negotiate_tasks(&p, &mut response);
+                let mut response = if v2 {
+                    json!({
+                        "protocolVersion":2,
+                        "info":{"name":"agentworks-codex-acp","version":env!("CARGO_PKG_VERSION")},
+                        "capabilities":{
+                            "session":{
+                                "prompt":{"image":{},"embeddedContext":{}},
+                                "mcp":{"stdio":{},"http":{}},
+                                "delete":{},
+                                "fork":{},
+                                "additionalDirectories":{},
+                                "systemPrompt":{}
+                            }
+                        },
+                        "authMethods":[{"type":"agent","methodId":"api-key","name":"API key"}],
+                        "_meta":{"agentworks":{"modelDiscovery":true,"permissionModeOnOpen":true}}
+                    })
+                } else {
+                    json!({"protocolVersion":1,"agentInfo":{"name":"agentworks-codex-acp","version":env!("CARGO_PKG_VERSION")},
+                        "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{"list":{},"close":{},"delete":{},"fork":{},"resume":{},"systemPrompt":{},"additionalDirectories":{},"subagents":{}}},
+                        "authMethods":[{"id":"api-key","name":"API key"}],
+                        "_meta":{"agentworks":{"modelDiscovery":true,"permissionModeOnOpen":true}}})
+                };
+                self.negotiate_tasks(&p, &mut response, v2);
                 Ok(response)
             }
-            "authenticate" => {
+            "authenticate" | "auth/login" => {
                 if p["methodId"] != "api-key" {
                     return Err(invalid(
                         "Use the host Codex sign-in or api-key authentication",
@@ -205,36 +319,81 @@ impl Bridge {
                     .await?;
                 Ok(json!({}))
             }
+            "auth/logout" => {
+                self.rpc("account/logout", json!({})).await?;
+                Ok(json!({}))
+            }
             "_agentworks/models/list" => {
                 let response = self.rpc("model/list", json!({})).await?;
                 Ok(json!({"configOptions":[model_option(&response, Value::Null)?]}))
             }
             "session/new" | "session/load" | "session/resume" | "session/fork" => {
-                let prompt = system_prompt(&p)?; // Validate before touching native state.
-                let roots = workspace_roots(&p)?;
-                if method != "session/new"
-                    && self
-                        .sessions
-                        .lock()
-                        .unwrap()
-                        .get(field(&p, "sessionId")?)
-                        .is_some_and(|s| s.active.is_some() || s.configuring)
+                if cx.is_v2()
+                    && method == "session/resume"
+                    && !p["replayFrom"].is_null()
+                    && p["replayFrom"]["type"] != "start"
                 {
-                    return Err(invalid("Cannot load, resume or fork an active session"));
+                    return Err(invalid("Only replayFrom start is supported"));
                 }
-                // Codex ignores instruction overrides when rejoining a subscribed thread.
-                // Refuse rather than claiming to apply a prompt that it would drop.
-                if matches!(method, "session/load" | "session/resume")
-                    && prompt.is_some()
-                    && self
-                        .sessions
-                        .lock()
-                        .unwrap()
-                        .contains_key(field(&p, "sessionId")?)
-                {
-                    return Err(invalid(
-                        "Close the session before loading or resuming with a system prompt",
-                    ));
+                let replay_requested = method == "session/load"
+                    || (cx.is_v2() && method == "session/resume" && p["replayFrom"].is_object());
+                let prompt = system_prompt(&p, cx.is_v2())?; // Validate before touching native state.
+                let roots = workspace_roots(&p)?;
+                if method != "session/new" {
+                    let req_id = field(&p, "sessionId")?;
+                    let (busy, already_open) = {
+                        let mut sessions = self.sessions.lock().unwrap();
+                        match sessions.get_mut(req_id) {
+                            Some(s) if s.closed => {
+                                return Err(invalid(
+                                    "Cannot load, resume or fork while session is closing",
+                                ));
+                            }
+                            Some(s) => {
+                                let busy = s.active.is_some() || s.prompt_active || s.configuring;
+                                if cx.is_v2()
+                                    && method == "session/resume"
+                                    && s.roots.first() == roots.first()
+                                {
+                                    s.roots = roots.clone();
+                                }
+                                (busy, true)
+                            }
+                            None => (false, false),
+                        }
+                    };
+                    if busy && !(cx.is_v2() && method == "session/resume") {
+                        return Err(invalid("Cannot load, resume or fork an active session"));
+                    }
+                    // Codex ignores instruction overrides when rejoining a subscribed thread.
+                    // Refuse rather than claiming to apply a prompt that it would drop.
+                    if matches!(method, "session/load" | "session/resume")
+                        && prompt.is_some()
+                        && already_open
+                    {
+                        return Err(invalid(
+                            "Close the session before loading or resuming with a system prompt",
+                        ));
+                    }
+                    if cx.is_v2() && method == "session/resume" && already_open {
+                        if replay_requested {
+                            let gate = cx.replay(req_id)?;
+                            self.replay_tree(&gate, req_id).await?;
+                            gate.finish()?;
+                        }
+                        cx.state(req_id, &cx.current_state(req_id), None)?;
+                        let options = self.config_options(req_id).await?;
+                        if let Err(error) = self.refresh_skills(req_id, cx).await {
+                            eprintln!("Codex skill discovery failed: {error}");
+                            update(
+                                cx,
+                                req_id,
+                                json!({"sessionUpdate":"available_commands_update","availableCommands":commands::available()}),
+                            )?;
+                        }
+                        self.restore_tasks(cx, req_id).await;
+                        return Ok(json!({"sessionId":req_id,"configOptions":options}));
+                    }
                 }
                 let config = session_config(&p)?;
                 let mut params =
@@ -347,16 +506,31 @@ impl Bridge {
                         skills: Vec::new(),
                         resumed: method != "session/new",
                         configuring: false,
+                        closed: false,
+                        prompt_active: false,
+                        prompt_cancelled: false,
+                        default_message_id: uuid::Uuid::new_v4().to_string(),
                         usage: Value::Null,
                         last_completed: None,
                         output_tokens: (method == "session/new").then_some(0),
                         active: None,
+                        prompts: Arc::new(AsyncMutex::new(())),
+                        cancel_epoch: AtomicU64::new(0),
                     },
                 );
                 self.open_tasks(&id);
-                if method == "session/load" {
+                if replay_requested {
                     // History is replayed as ACP notifications; the app decides whether to display it.
-                    self.replay_tree(cx, &id).await?;
+                    if cx.is_v2() {
+                        let gate = cx.replay(&id)?;
+                        self.replay_tree(&gate, &id).await?;
+                        gate.finish()?;
+                    } else {
+                        self.replay_tree(cx, &id).await?;
+                    }
+                }
+                if cx.is_v2() {
+                    cx.state(&id, "idle", None)?;
                 }
                 let options = self.config_options(&id).await?;
                 // Discovery must not prevent opening a conversation if skills are unavailable.
@@ -373,27 +547,83 @@ impl Bridge {
             }
             "session/close" | "session/delete" => {
                 let id = field(&p, "sessionId")?;
-                if self
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .is_some_and(|s| s.active.is_some() || s.configuring)
-                {
-                    return Err(invalid(
-                        "Cancel the active turn before closing or deleting its session",
-                    ));
-                }
-                self.rpc(
-                    if method == "session/close" {
-                        "thread/unsubscribe"
+                let drain = {
+                    let mut sessions = self.sessions.lock().unwrap();
+                    if let Some(s) = sessions.get_mut(id) {
+                        if cx.is_v2() {
+                            if s.configuring {
+                                return Err(invalid(
+                                    "Cancel the active turn before closing or deleting its session",
+                                ));
+                            }
+                            s.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+                            s.closed = true;
+                            if s.prompt_active || s.active.is_some() {
+                                s.prompt_cancelled = true;
+                                let turn_id = s.active.as_mut().and_then(|active| {
+                                    active.cancelled = active.id.is_none();
+                                    active.id.clone()
+                                });
+                                Some((turn_id, s.prompts.clone()))
+                            } else {
+                                None
+                            }
+                        } else if s.active.is_some() || s.configuring {
+                            return Err(invalid(
+                                "Cancel the active turn before closing or deleting its session",
+                            ));
+                        } else {
+                            s.closed = true;
+                            None
+                        }
                     } else {
-                        "thread/delete"
-                    },
-                    json!({"threadId":id}),
-                )
-                .await?;
-                self.sessions.lock().unwrap().remove(id);
+                        None
+                    }
+                };
+                let restore_open = || {
+                    if let Some(s) = self.sessions.lock().unwrap().get_mut(id) {
+                        s.closed = false;
+                    }
+                };
+                if let Some((turn_id, prompts)) = drain {
+                    if let Some(turn_id) = turn_id {
+                        let _ = self
+                            .rpc("turn/interrupt", json!({"threadId":id,"turnId":turn_id}))
+                            .await;
+                    }
+                    if tokio::time::timeout(Duration::from_secs(5), prompts.lock())
+                        .await
+                        .is_err()
+                    {
+                        restore_open();
+                        return Err(failure("Codex did not finish cancellation"));
+                    }
+                }
+                if let Err(error) = self
+                    .rpc(
+                        if method == "session/close" {
+                            "thread/unsubscribe"
+                        } else {
+                            "thread/delete"
+                        },
+                        json!({"threadId":id}),
+                    )
+                    .await
+                {
+                    restore_open();
+                    return Err(error);
+                }
+                if method == "session/delete" {
+                    self.insertions
+                        .lock()
+                        .unwrap()
+                        .retain(|(session, _), _| session != id);
+                }
+                let mut sessions = self.sessions.lock().unwrap();
+                if sessions.get(id).is_some_and(|s| s.closed) {
+                    sessions.remove(id);
+                }
+                drop(sessions);
                 self.close_tasks(id);
                 self.forget_children(id);
                 Ok(json!({}))
@@ -411,77 +641,15 @@ impl Bridge {
                 } else {
                     &p["value"]
                 };
-                let options = self.config_options(id).await?;
-                if !options.as_array().unwrap().iter().any(|o| {
-                    o["id"] == key
-                        && ((o["type"] == "boolean" && value.is_boolean())
-                            || o["options"]
-                                .as_array()
-                                .is_some_and(|opts| opts.iter().any(|o| o["value"] == *value)))
-                }) {
-                    return Err(invalid("Unknown config value"));
-                }
-                let mut settings = {
-                    let mut sessions = self.sessions.lock().unwrap();
-                    let s = sessions
-                        .get_mut(id)
-                        .ok_or_else(|| invalid("Unknown session"))?;
-                    if s.active.is_some() || s.configuring {
-                        return Err(invalid("Cannot configure an active turn"));
-                    }
-                    let mut patch = match key {
-                        "model" => json!({"model":value}),
-                        "reasoning_effort" => json!({"effort":value}),
-                        "fast-mode" => {
-                            json!({"serviceTier":if value==true || value=="on" {json!("fast")}else{Value::Null}})
-                        }
-                        "collaboration_mode" => {
-                            json!({"collaborationMode":{"mode":value,"settings":{"model":s.settings["model"],"reasoning_effort":s.settings["effort"],"developer_instructions":null}}})
-                        }
-                        "mode" => {
-                            if value == "host" {
-                                s.host_policy.clone()
-                            } else {
-                                mode_policy(value.as_str().unwrap(), &s.roots)?
-                            }
-                        }
-                        _ => return Err(invalid("Unsupported config option")),
-                    };
-                    if matches!(key, "model" | "reasoning_effort")
-                        && s.settings["collaborationMode"].is_object()
-                    {
-                        let mut collaboration = s.settings["collaborationMode"].clone();
-                        collaboration["settings"][if key == "model" {
-                            "model"
-                        } else {
-                            "reasoning_effort"
-                        }] = value.clone();
-                        patch["collaborationMode"] = collaboration;
-                    }
-                    s.configuring = true;
-                    patch
-                };
-                settings["threadId"] = json!(id);
-                let result = self.rpc("thread/settings/update", settings.clone()).await;
-                {
-                    let mut sessions = self.sessions.lock().unwrap();
-                    let s = sessions.get_mut(id).unwrap();
-                    s.configuring = false;
-                    if result.is_ok() {
-                        settings.as_object_mut().unwrap().remove("threadId");
-                        s.settings
-                            .as_object_mut()
-                            .unwrap()
-                            .extend(settings.as_object().unwrap().clone());
-                    }
-                }
-                result?;
-                let options = self.config_options(id).await?;
-                update(
-                    cx,
-                    id,
-                    json!({"sessionUpdate":"config_option_update","configOptions":options}),
-                )?;
+                let options = self
+                    .set_config_option(
+                        id,
+                        key,
+                        value,
+                        (cx.is_v2() && method != "session/set_mode").then_some(&p["type"]),
+                        cx,
+                    )
+                    .await?;
                 if method == "session/set_mode" {
                     update(
                         cx,
@@ -495,29 +663,259 @@ impl Bridge {
             }
             "_session/async_task/stop" => self.stop_task(cx, &p).await,
             "session/prompt" => {
-                let id = field(&p, "sessionId")?;
-                let skill = commands::parse(&p["prompt"]).is_some_and(|(name, _)| {
-                    !commands::available().iter().any(|c| c["name"] == name)
-                        && self
-                            .sessions
-                            .lock()
-                            .unwrap()
-                            .get(id)
-                            .is_some_and(|s| s.skills.iter().any(|s| s["name"] == name))
-                });
-                if let Some((name, args)) = commands::parse(&p["prompt"]).filter(|_| !skill) {
+                let id = field(&p, "sessionId")?.to_owned();
+                let pre_epoch = p["_agentworksCancelEpoch"].as_u64();
+                if let Err(error) = self.check_prompt_session(&id, cx.is_v2()) {
+                    if pre_epoch.is_some() && !self.children.lock().unwrap().contains_key(&id) {
+                        return Err(Error::request_cancelled());
+                    }
+                    return Err(error);
+                }
+                let parsed_cmd =
+                    commands::parse(&p["prompt"]).map(|(n, a)| (n.to_owned(), a.to_owned()));
+                let skill =
+                    parsed_cmd.as_ref().is_some_and(|(name, _)| {
+                        !commands::available()
+                            .iter()
+                            .any(|c| c["name"] == name.as_str())
+                            && self.sessions.lock().unwrap().get(&id).is_some_and(|s| {
+                                s.skills.iter().any(|s| s["name"] == name.as_str())
+                            })
+                    });
+                let command = parsed_cmd.filter(|_| !skill);
+                if let Some((ref name, ref args)) = command {
                     if p["prompt"].as_array().is_some_and(|v| v.len() != 1) {
                         return Err(invalid(
                             "Send slash commands without attachments or extra context",
                         ));
                     }
-                    self.command(field(&p, "sessionId")?, name, args, cx).await
+                    Self::validate_command(name, args)?;
                 } else {
-                    self.prompt(p).await
+                    prompt_input(&p["prompt"])?;
                 }
+                if !cx.is_v2() {
+                    return if let Some((name, args)) = command {
+                        self.command(&id, &name, &args, cx).await
+                    } else {
+                        self.prompt(p).await
+                    };
+                }
+                let (prompts, epoch) = {
+                    let sessions = self.sessions.lock().unwrap();
+                    let s = match sessions.get(&id) {
+                        Some(s) if !s.closed => s,
+                        Some(_) | None if pre_epoch.is_some() => {
+                            return Err(Error::request_cancelled());
+                        }
+                        Some(_) | None => return Err(Error::resource_not_found(Some(id.clone()))),
+                    };
+                    if s.configuring {
+                        return Err(invalid("Cannot prompt while configuring session"));
+                    }
+                    (
+                        s.prompts.clone(),
+                        pre_epoch.unwrap_or_else(|| s.cancel_epoch.load(Ordering::SeqCst)),
+                    )
+                };
+                let serial = prompts.lock_owned().await;
+                {
+                    let mut sessions = self.sessions.lock().unwrap();
+                    let s = match sessions.get_mut(&id) {
+                        Some(s) => s,
+                        None if pre_epoch.is_some() => return Err(Error::request_cancelled()),
+                        None => return Err(Error::resource_not_found(Some(id.clone()))),
+                    };
+                    if epoch != s.cancel_epoch.load(Ordering::SeqCst) {
+                        return Err(Error::request_cancelled());
+                    }
+                    if s.closed {
+                        return Err(if pre_epoch.is_some() {
+                            Error::request_cancelled()
+                        } else {
+                            Error::resource_not_found(Some(id.clone()))
+                        });
+                    }
+                    if s.configuring {
+                        return Err(invalid("Cannot prompt while configuring session"));
+                    }
+                    s.prompt_active = true;
+                    s.prompt_cancelled = false;
+                    s.default_message_id = uuid::Uuid::new_v4().to_string();
+                }
+                let message_id = uuid::Uuid::new_v4().to_string();
+                if let Err(error) = update(
+                    cx,
+                    &id,
+                    json!({"sessionUpdate":"user_message","messageId":message_id,"content":p["prompt"]}),
+                )
+                .and_then(|()| cx.state(&id, "running", None))
+                {
+                    if let Some(s) = self.sessions.lock().unwrap().get_mut(&id) {
+                        s.prompt_active = false;
+                    }
+                    return Err(error);
+                }
+                let bridge = self.clone();
+                let client = cx.clone();
+                let session_id = id.clone();
+                let prompt_payload = p;
+                tokio::spawn(async move {
+                    let _serial = serial;
+                    let pre_cancelled = {
+                        let sessions = bridge.sessions.lock().unwrap();
+                        sessions.get(&session_id).is_none_or(|s| {
+                            s.closed
+                                || s.prompt_cancelled
+                                || epoch != s.cancel_epoch.load(Ordering::SeqCst)
+                        })
+                    };
+                    let outcome = if pre_cancelled {
+                        Ok(json!({"stopReason":"cancelled"}))
+                    } else if let Some((name, args)) = command {
+                        bridge.command(&session_id, &name, &args, &client).await
+                    } else {
+                        bridge.prompt(prompt_payload).await
+                    };
+                    let cancelled = {
+                        let mut sessions = bridge.sessions.lock().unwrap();
+                        sessions
+                            .get_mut(&session_id)
+                            .map(|s| {
+                                s.prompt_active = false;
+                                std::mem::take(&mut s.prompt_cancelled)
+                            })
+                            .unwrap_or(false)
+                    };
+                    let mut event = json!({"sessionUpdate":"state_update","state":"idle"});
+                    if cancelled && !matches!(&outcome, Ok(v) if v["stopReason"] == "end_turn") {
+                        event["stopReason"] = json!("cancelled");
+                    } else {
+                        match &outcome {
+                            Ok(value) => event["stopReason"] = value["stopReason"].clone(),
+                            Err(error) => {
+                                event["stopReason"] = json!("error");
+                                if let Ok(serialized) = serde_json::to_value(error) {
+                                    event["error"] = serialized;
+                                }
+                            }
+                        }
+                    }
+                    let _ = update(&client, &session_id, event);
+                });
+                Ok(json!({"messageId":message_id}))
             }
             _ => Err(Error::method_not_found()),
         }
+    }
+
+    async fn set_config_option(
+        &self,
+        id: &str,
+        key: &str,
+        value: &Value,
+        v2_type: Option<&Value>,
+        cx: &AgentConnection,
+    ) -> Result<Value> {
+        if cx.is_v2()
+            && !self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(id)
+                .is_some_and(|s| !s.closed)
+        {
+            return Err(Error::resource_not_found(Some(id.to_owned())));
+        }
+        let options = self.config_options(id).await?;
+        if !options.as_array().unwrap().iter().any(|o| {
+            o["id"] == key
+                && v2_type.is_none_or(|t| {
+                    *t == if o["type"] == "boolean" {
+                        "boolean"
+                    } else {
+                        "id"
+                    }
+                })
+                && ((o["type"] == "boolean" && value.is_boolean())
+                    || o["options"]
+                        .as_array()
+                        .is_some_and(|opts| opts.iter().any(|o| o["value"] == *value)))
+        }) {
+            return Err(invalid("Unknown config value"));
+        }
+        let mut settings = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let s = match sessions.get_mut(id) {
+                Some(s) if cx.is_v2() && s.closed => {
+                    return Err(Error::resource_not_found(Some(id.to_owned())));
+                }
+                Some(s) => s,
+                None if cx.is_v2() => return Err(Error::resource_not_found(Some(id.to_owned()))),
+                None => return Err(invalid("Unknown session")),
+            };
+            if s.active.is_some() || s.prompt_active || s.configuring {
+                return Err(invalid("Cannot configure an active turn"));
+            }
+            let mut patch = match key {
+                "model" => json!({"model":value}),
+                "reasoning_effort" => json!({"effort":value}),
+                "fast-mode" => {
+                    json!({"serviceTier":if value==true || value=="on" {json!("fast")}else{Value::Null}})
+                }
+                "collaboration_mode" => {
+                    json!({"collaborationMode":{"mode":value,"settings":{"model":s.settings["model"],"reasoning_effort":s.settings["effort"],"developer_instructions":null}}})
+                }
+                "mode" => {
+                    if value == "host" {
+                        s.host_policy.clone()
+                    } else {
+                        mode_policy(value.as_str().unwrap(), &s.roots)?
+                    }
+                }
+                _ => return Err(invalid("Unsupported config option")),
+            };
+            if matches!(key, "model" | "reasoning_effort")
+                && s.settings["collaborationMode"].is_object()
+            {
+                let mut collaboration = s.settings["collaborationMode"].clone();
+                collaboration["settings"][if key == "model" {
+                    "model"
+                } else {
+                    "reasoning_effort"
+                }] = value.clone();
+                patch["collaborationMode"] = collaboration;
+            }
+            s.configuring = true;
+            patch
+        };
+        settings["threadId"] = json!(id);
+        let result = self.rpc("thread/settings/update", settings.clone()).await;
+        let still_present = {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(s) = sessions.get_mut(id) {
+                s.configuring = false;
+                if result.is_ok() {
+                    settings.as_object_mut().unwrap().remove("threadId");
+                    s.settings
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(settings.as_object().unwrap().clone());
+                }
+                true
+            } else {
+                false
+            }
+        };
+        result?;
+        let options = self.config_options(id).await?;
+        if still_present {
+            update(
+                cx,
+                id,
+                json!({"sessionUpdate":"config_option_update","configOptions":options}),
+            )?;
+        }
+        Ok(options)
     }
 
     async fn list_sessions(&self, p: &Value) -> Result<Value> {
@@ -711,7 +1109,9 @@ impl Bridge {
         let response = match started {
             Ok(v) => v,
             Err(e) => {
-                self.sessions.lock().unwrap().get_mut(id).unwrap().active = None;
+                if let Some(s) = self.sessions.lock().unwrap().get_mut(id) {
+                    s.active = None;
+                }
                 return Err(e);
             }
         };
@@ -751,18 +1151,20 @@ impl Bridge {
         let id = field(&p, "sessionId")?;
         let turn = {
             let mut sessions = self.sessions.lock().unwrap();
-            sessions
-                .get_mut(id)
-                .and_then(|s| s.active.as_mut())
-                .and_then(|a| {
+            sessions.get_mut(id).and_then(|s| {
+                if s.prompt_active {
+                    s.prompt_cancelled = true;
+                }
+                s.active.as_mut().and_then(|a| {
                     a.cancelled = a.id.is_none();
                     a.id.clone()
                 })
+            })
         };
         Ok(turn.map(|turn| json!({"threadId":id,"turnId":turn})))
     }
 
-    async fn read(self: &Arc<Self>, output: ChildStdout, cx: ConnectionTo<Client>) -> Result<()> {
+    async fn read(self: &Arc<Self>, output: ChildStdout, cx: AgentConnection) -> Result<()> {
         let mut lines = BufReader::new(output).lines();
         while let Some(line) = lines.next_line().await.map_err(failure)? {
             let v: Value = serde_json::from_str(&line)?;
@@ -806,9 +1208,15 @@ impl Bridge {
                     self.observe_tasks(&cx, method, p)?;
                     let id = p["threadId"].as_str().unwrap_or("");
                     if self.children.lock().unwrap().contains_key(id) {
-                        if let Some(event) =
-                            event_update(method, p, self.compaction.load(Ordering::Relaxed))
-                                .filter(|_| self.subagents.load(Ordering::Relaxed))
+                        let fallback = format!("{id}-stream");
+                        if let Some(event) = event_update(
+                            method,
+                            p,
+                            self.compaction.load(Ordering::Relaxed),
+                            cx.is_v2(),
+                            &fallback,
+                        )
+                        .filter(|_| self.subagents.load(Ordering::Relaxed))
                         {
                             update(&cx, id, event)?;
                         }
@@ -877,8 +1285,15 @@ impl Bridge {
                             if !active.compaction
                                 && let Some(sample) = active.throughput.sample(&p["turn"]["id"])
                             {
-                                let mut event = self.sessions.lock().unwrap()[id].usage.clone();
+                                let event = self
+                                    .sessions
+                                    .lock()
+                                    .unwrap()
+                                    .get(id)
+                                    .map(|s| s.usage.clone())
+                                    .unwrap_or(Value::Null);
                                 if event.is_object() {
+                                    let mut event = event;
                                     if !event["_meta"].is_object() {
                                         event["_meta"] = json!({});
                                     }
@@ -899,9 +1314,21 @@ impl Bridge {
                                     .clone(),
                             );
                         }
-                        if let Some(mut event) =
-                            event_update(method, p, self.compaction.load(Ordering::Relaxed))
-                        {
+                        let fallback = self
+                            .sessions
+                            .lock()
+                            .unwrap()
+                            .get(id)
+                            .map(|s| s.default_message_id.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("{id}-stream"));
+                        if let Some(mut event) = event_update(
+                            method,
+                            p,
+                            self.compaction.load(Ordering::Relaxed),
+                            cx.is_v2(),
+                            &fallback,
+                        ) {
                             if event["sessionUpdate"] == "usage_update" {
                                 if let Some(s) = self.sessions.lock().unwrap().get_mut(id) {
                                     s.usage = event.clone();
@@ -924,8 +1351,8 @@ impl Bridge {
                         };
                         if completed_item.is_some() {
                             let mut sessions = self.sessions.lock().unwrap();
-                            let session = sessions.get_mut(id).unwrap();
-                            if session.active.as_ref().is_some_and(|a| a.compaction)
+                            if let Some(session) = sessions.get_mut(id)
+                                && session.active.as_ref().is_some_and(|a| a.compaction)
                                 && completed_item == Some("contextCompaction")
                             {
                                 let active = session.active.take().unwrap();
@@ -949,6 +1376,11 @@ impl Bridge {
                     Ok(v["result"].clone())
                 };
                 let _ = tx.send(result);
+            }
+        }
+        for session in self.sessions.lock().unwrap().values_mut() {
+            if let Some(active) = session.active.take() {
+                let _ = active.done.send(Err(failure("Codex app-server exited")));
             }
         }
         Err(failure("Codex app-server exited"))
@@ -1080,10 +1512,13 @@ fn observe_limits(cache: &mut Map<String, Value>, snapshot: &Value) {
 
 // ACP append has developer precedence; replacing Codex baseInstructions would
 // discard its tool guidance. Override and non-text content are not advertised.
-fn system_prompt(p: &Value) -> Result<Option<String>> {
+fn system_prompt(p: &Value, allow_null: bool) -> Result<Option<String>> {
     let Some(prompt) = p.get("systemPrompt") else {
         return Ok(None);
     };
+    if allow_null && prompt.is_null() {
+        return Ok(None);
+    }
     if prompt["mode"] != "append" {
         return Err(invalid("Codex supports append system prompts only"));
     }
@@ -1162,7 +1597,24 @@ fn prompt_input(blocks: &Value) -> Result<Vec<Value>> {
         Ok(json!({"type":"text","text":text,"text_elements":[]}))
     }).collect()
 }
-fn event_update(method: &str, p: &Value, compaction: bool) -> Option<Value> {
+fn non_empty_str<'a>(value: &'a Value, fallback: &'a str) -> &'a str {
+    value.as_str().filter(|s| !s.is_empty()).unwrap_or(fallback)
+}
+fn non_empty_id(value: &Value) -> String {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+fn event_update(
+    method: &str,
+    p: &Value,
+    compaction: bool,
+    v2: bool,
+    fallback_message_id: &str,
+) -> Option<Value> {
     match method {
         "item/started" | "item/completed"
             if compaction && p["item"]["type"] == "contextCompaction" =>
@@ -1170,17 +1622,20 @@ fn event_update(method: &str, p: &Value, compaction: bool) -> Option<Value> {
             Some(compaction_update(&p["item"], method == "item/completed"))
         }
         "item/completed" if p["item"]["type"] == "exitedReviewMode" => Some(
-            json!({"sessionUpdate":"agent_message_chunk","messageId":p["item"]["id"],"content":{"type":"text","text":p["item"]["review"]}}),
+            json!({"sessionUpdate":"agent_message_chunk","messageId":non_empty_str(&p["item"]["id"], fallback_message_id),"content":{"type":"text","text":p["item"]["review"]}}),
         ),
         "item/started" if p["item"]["type"] == "enteredReviewMode" => Some(
-            json!({"sessionUpdate":"agent_thought_chunk","messageId":p["item"]["id"],"content":{"type":"text","text":format!("Reviewing {}",p["item"]["review"].as_str().unwrap_or("changes"))}}),
+            json!({"sessionUpdate":"agent_thought_chunk","messageId":non_empty_str(&p["item"]["id"], fallback_message_id),"content":{"type":"text","text":format!("Reviewing {}",p["item"]["review"].as_str().unwrap_or("changes"))}}),
         ),
         "item/agentMessage/delta"
         | "item/reasoning/textDelta"
         | "item/reasoning/summaryTextDelta" => Some(
-            json!({"sessionUpdate":if method=="item/agentMessage/delta" {"agent_message_chunk"}else{"agent_thought_chunk"},"messageId":p["itemId"],"content":{"type":"text","text":p["delta"]}}),
+            json!({"sessionUpdate":if method=="item/agentMessage/delta" {"agent_message_chunk"}else{"agent_thought_chunk"},"messageId":non_empty_str(&p["itemId"], fallback_message_id),"content":{"type":"text","text":p["delta"]}}),
         ),
         "item/started" | "item/completed" => tool_update(&p["item"], method == "item/completed"),
+        "item/commandExecution/outputDelta" if v2 => Some(
+            json!({"sessionUpdate":"tool_call_content_chunk","toolCallId":p["itemId"],"content":{"type":"content","content":{"type":"text","text":p["delta"]}}}),
+        ),
         "item/commandExecution/outputDelta" => Some(
             json!({"sessionUpdate":"tool_call_update","toolCallId":p["itemId"],"content":[{"type":"content","content":{"type":"text","text":p["delta"]}}]}),
         ),
@@ -1201,7 +1656,7 @@ fn event_update(method: &str, p: &Value, compaction: bool) -> Option<Value> {
 }
 /// Status only: the item carries just its id, and Codex keeps the summary encrypted.
 fn compaction_update(item: &Value, done: bool) -> Value {
-    json!({"sessionUpdate":"compaction_update","compactionId":item["id"],"status":if done {"completed"} else {"in_progress"}})
+    json!({"sessionUpdate":"compaction_update","compactionId":non_empty_str(&item["id"], "compaction"),"status":if done {"completed"} else {"in_progress"}})
 }
 fn tool_update(item: &Value, done: bool) -> Option<Value> {
     let kind = match item["type"].as_str()? {
@@ -1229,21 +1684,25 @@ fn tool_update(item: &Value, done: bool) -> Option<Value> {
     }
     Some(result)
 }
-fn replay_item(cx: &ConnectionTo<Client>, id: &str, item: &Value, compaction: bool) -> Result<()> {
+fn replay_item(cx: &AgentConnection, id: &str, item: &Value, compaction: bool) -> Result<()> {
     match item["type"].as_str() {
         Some("contextCompaction") if compaction => update(cx, id, compaction_update(item, true)),
-        Some("agentMessage" | "exitedReviewMode") => update(
-            cx,
-            id,
-            json!({"sessionUpdate":"agent_message_chunk","messageId":item["id"],"content":{"type":"text","text":item.get("text").unwrap_or(&item["review"])}}),
-        ),
+        Some("agentMessage" | "exitedReviewMode") => {
+            let message_id = non_empty_id(&item["id"]);
+            update(
+                cx,
+                id,
+                json!({"sessionUpdate":"agent_message_chunk","messageId":message_id,"content":{"type":"text","text":item.get("text").unwrap_or(&item["review"])}}),
+            )
+        }
         Some("userMessage") => {
+            let message_id = non_empty_id(&item["id"]);
             for block in item["content"].as_array().into_iter().flatten() {
                 if block["type"] == "text" {
                     update(
                         cx,
                         id,
-                        json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":block["text"]}}),
+                        json!({"sessionUpdate":"user_message_chunk","messageId":message_id,"content":{"type":"text","text":block["text"]}}),
                     )?;
                 }
             }
@@ -1258,7 +1717,7 @@ fn replay_item(cx: &ConnectionTo<Client>, id: &str, item: &Value, compaction: bo
     }
 }
 
-async fn client_request(cx: &ConnectionTo<Client>, method: &str, p: &Value) -> Result<Value> {
+async fn client_request(cx: &AgentConnection, method: &str, p: &Value) -> Result<Value> {
     let session = field(p, "threadId")?;
     match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -1311,8 +1770,10 @@ pub async fn run() -> Result<()> {
         .kill_on_drop(true)
         .spawn()
         .map_err(failure)?;
-    let output = child.stdout.take().unwrap();
+    let output = Arc::new(Mutex::new(child.stdout.take()));
     let bridge = Arc::new(Bridge {
+        protocol: AgentProtocol::default(),
+        insertions: Mutex::default(),
         input: AsyncMutex::new(child.stdin.take().unwrap()),
         next: AtomicU64::new(1),
         pending: Mutex::default(),
@@ -1325,29 +1786,75 @@ pub async fn run() -> Result<()> {
         limits: Mutex::default(),
         async_tasks: Mutex::default(),
     });
+    let result = Agent
+        .protocol_router()
+        .with_v1(protocol_agent(bridge.clone(), output.clone(), false))
+        .with_v2(protocol_agent(bridge.clone(), output, true))
+        .connect_to(Stdio::new())
+        .await;
+    for (_, task) in bridge.questions.lock().unwrap().drain() {
+        task.abort();
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    result
+}
+
+fn protocol_agent(
+    bridge: Arc<Bridge>,
+    output: Arc<Mutex<Option<ChildStdout>>>,
+    v2: bool,
+) -> impl ConnectTo<Client> {
     let requests = bridge.clone();
     let notifications = bridge.clone();
     let reader = bridge.clone();
-    let result = Agent
-        .builder()
+    let builder = Agent.builder();
+    let builder = if v2 {
+        builder.with_v2_protocol_guard()
+    } else {
+        builder
+    };
+    builder
         .name("agentworks-codex-acp")
         .on_receive_request(
-            async move |request: UntypedMessage, responder, cx| {
+            async move |mut request: UntypedMessage, responder, cx| {
                 let bridge = requests.clone();
-                let client = cx.clone();
+                if request.method == "session/prompt"
+                    && bridge.protocol.version() == 2
+                    && let Some(id) = request.params["sessionId"].as_str()
+                    && let Some(session) = bridge.sessions.lock().unwrap().get(id)
+                    && !session.closed
+                {
+                    request.params["_agentworksCancelEpoch"] =
+                        json!(session.cancel_epoch.load(Ordering::SeqCst));
+                }
+                let client = AgentConnection::new(cx.clone(), bridge.protocol.clone());
                 cx.spawn(async move {
-                    responder.respond_with_result(
-                        bridge
-                            .request(&request.method, request.params, &client)
-                            .await,
-                    )
+                    let result = bridge
+                        .dispatch(&request.method, request.params, &client)
+                        .await
+                        .map(|mut value| {
+                            if client.is_v2() {
+                                wire::config(&mut value, true);
+                            }
+                            value
+                        });
+                    responder.respond_with_result(result)
                 })
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
             async move |notification: UntypedMessage, cx| {
+                if notifications.protocol.version() == 0 {
+                    return Ok(());
+                }
                 if notification.method == "session/cancel" {
+                    if let Some(id) = notification.params["sessionId"].as_str()
+                        && let Some(session) = notifications.sessions.lock().unwrap().get(id)
+                    {
+                        session.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+                    }
                     // Snapshot at receipt so an idle cancel cannot interrupt a later prompt.
                     if let Some(params) = notifications.cancel(notification.params)? {
                         let bridge = notifications.clone();
@@ -1360,19 +1867,16 @@ pub async fn run() -> Result<()> {
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .connect_with(Stdio::new(), move |cx: ConnectionTo<Client>| async move {
+        .with_spawned(move |cx: ConnectionTo<Client>| async move {
+            let Some(stdout) = output.lock().unwrap().take() else {
+                return Err(failure("Codex app-server output already attached"));
+            };
+            let client = AgentConnection::new(cx.clone(), reader.protocol.clone());
             tokio::select! {
-                result = reader.read(output, cx.clone()) => result,
+                result = reader.read(stdout, client) => result,
                 _ = cx.incoming_closed() => Ok(()),
             }
         })
-        .await;
-    for (_, task) in bridge.questions.lock().unwrap().drain() {
-        task.abort();
-    }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    result
 }
 
 #[cfg(test)]

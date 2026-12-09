@@ -26,6 +26,8 @@ use std::{
 // saved UI setting overrides it, including an explicit false.
 static CLAUDE_ACP_V2: LazyLock<AtomicBool> =
     LazyLock::new(|| AtomicBool::new(std::env::var("AGENTWORKS_ACP_V2").as_deref() == Ok("1")));
+static CODEX_ACP_V2: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(std::env::var("AGENTWORKS_ACP_V2").as_deref() == Ok("1")));
 
 pub fn claude_v2_enabled() -> bool {
     CLAUDE_ACP_V2.load(Ordering::Relaxed)
@@ -35,6 +37,16 @@ pub fn claude_v2_enabled() -> bool {
 /// their protocol version until their harness is restarted or resumed.
 pub fn set_claude_v2(enabled: bool) {
     CLAUDE_ACP_V2.store(enabled, Ordering::Relaxed);
+}
+
+pub fn codex_v2_enabled() -> bool {
+    CODEX_ACP_V2.load(Ordering::Relaxed)
+}
+
+/// Applies to subsequent initialization only; negotiated connections retain
+/// their protocol version until their harness is restarted or resumed.
+pub fn set_codex_v2(enabled: bool) {
+    CODEX_ACP_V2.store(enabled, Ordering::Relaxed);
 }
 
 pub fn initialize_request() -> InitializeRequest {
@@ -67,10 +79,11 @@ pub async fn initialize_on(
     provider: &str,
     api_key: bool,
 ) -> Result<Value, agent_client_protocol::Error> {
-    // Preview adoption is opt-in, initially limited to our native Claude bridge.
-    connection
-        .protocol()
-        .prefer_v2(provider == "claude-rust" && claude_v2_enabled());
+    // Preview adoption is opt-in, gated per native bridge.
+    connection.protocol().prefer_v2(
+        (provider == "claude-rust" && claude_v2_enabled())
+            || (matches!(provider, "codex" | "codex-rust") && codex_v2_enabled()),
+    );
     let init = connection
         .send_request(initialize_request())
         .block_task()
@@ -293,8 +306,20 @@ mod tests {
     use super::*;
     use agent_client_protocol::{AcpAgent, AcpAgentConfig};
 
+    static TEST_V2_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct RestoreCodexV2(bool);
+    impl Drop for RestoreCodexV2 {
+        fn drop(&mut self) {
+            set_codex_v2(self.0);
+        }
+    }
+
     #[tokio::test]
     async fn discovery_negotiates_threadless_listing_and_keeps_legacy_fallback() {
+        let _guard = TEST_V2_LOCK.lock().await;
+        let _restore = RestoreCodexV2(codex_v2_enabled());
+        set_codex_v2(false);
         for mode in ["extension", "legacy", "error"] {
             let script = r#"
 import json,sys
@@ -332,6 +357,60 @@ for line in sys.stdin:
             } else {
                 assert_eq!(result.unwrap()["options"][0]["value"], "test-model");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_v2_opt_in_negotiates_v2_and_api_key_login() {
+        let _guard = TEST_V2_LOCK.lock().await;
+        let _restore = RestoreCodexV2(codex_v2_enabled());
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+ r = json.loads(line); m = r['method']; p = r.get('params', {})
+ if m == 'initialize':
+  if p.get('protocolVersion') == 2:
+   out = {'protocolVersion': 2, 'capabilities': {}, 'authMethods': [{'methodId': 'api-key', 'name': 'OpenAI API Key'}], 'info': {'name': 'fake', 'version': '1'}}
+  else:
+   out = {'protocolVersion': 1, 'agentCapabilities': {}, 'authMethods': [{'id': 'api-key', 'name': 'OpenAI API Key'}]}
+ elif m in ('auth/login', 'authenticate'):
+  expected = 'auth/login' if sys.argv[1] == 'v2' else 'authenticate'
+  assert m == expected, f'Expected {expected}, got {m}'
+  assert p.get('methodId') == 'api-key'
+  out = {}
+ else:
+  raise Exception('Unexpected method ' + m)
+ print(json.dumps({'jsonrpc': '2.0', 'id': r['id'], 'result': out}), flush=True)
+"#;
+        for (provider, enabled, expected_mode, expected_version) in [
+            ("codex-rust", false, "v1", 1),
+            ("codex-rust", true, "v2", 2),
+            ("codex", true, "v2", 2),
+        ] {
+            set_codex_v2(enabled);
+            assert_eq!(codex_v2_enabled(), enabled);
+            let transport = DynConnectTo::new(AcpAgent::new(
+                AcpAgentConfig::new("python3")
+                    .arg("-c")
+                    .arg(script)
+                    .arg(expected_mode),
+            ));
+            let init = tokio::time::timeout(
+                Duration::from_secs(10),
+                Client.builder().without_acp_version_guard().connect_with(
+                    transport,
+                    move |connection: ConnectionTo<Agent>| async move {
+                        let connection =
+                            ClientConnection::new(connection, ClientProtocol::default());
+                        initialize_on(&connection, provider, true).await
+                    },
+                ),
+            )
+            .await
+            .expect("v2 opt-in check timed out")
+            .unwrap();
+            assert_eq!(init["protocolVersion"], expected_version);
+            assert_eq!(init["authMethods"][0]["id"], "api-key");
         }
     }
 }
