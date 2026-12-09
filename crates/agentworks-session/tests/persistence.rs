@@ -22,12 +22,14 @@ fn old_database_payloads_load_without_enabling_new_execution_policies() {
     assert!(!state.lifecycle.archived);
     assert!(state.lineage.parent_id.is_none());
     assert!(state.timeouts.is_none());
+    assert!(state.acp_protocol_version.is_none());
     assert!(state.worktree.is_none());
 }
 
 #[test]
 fn persisted_identities_and_uncertain_dispatch_survive_the_crate_boundary() {
     let mut saved = legacy();
+    saved["acp_protocol_version"] = json!(2);
     saved["inbox_turn"] = json!({"requestId":"inbox-r", "generation":3, "native":"native-saved"});
     saved["lifecycle"] =
         json!({"title":"Stored title", "archived":true, "suspended":true, "asleep":false});
@@ -47,6 +49,7 @@ fn persisted_identities_and_uncertain_dispatch_survive_the_crate_boundary() {
     state.storage_error = Some("transient failure".into());
     let encoded = serde_json::to_value(&state).unwrap();
     for key in [
+        "acp_protocol_version",
         "inbox_turn",
         "lifecycle",
         "initial_claude_permission_mode",
@@ -68,6 +71,7 @@ fn persisted_identities_and_uncertain_dispatch_survive_the_crate_boundary() {
         );
     }
     let mut restored: SessionData = serde_json::from_value(encoded).unwrap();
+    assert_eq!(restored.acp_protocol_version, Some(2));
     restored.continuation.reconcile();
     restored.input_queue.recover();
     assert_eq!(restored.continuation.phase.as_deref(), Some("uncertain"));

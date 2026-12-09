@@ -55,7 +55,7 @@ pub async fn stop(
 }
 
 pub async fn dispatch(
-    connection: &agent_client_protocol::ConnectionTo<agent_client_protocol::Agent>,
+    connection: &agentworks_runtime::acp::ClientConnection,
     s: &Arc<crate::Session>,
     provider_id: &str,
     id: String,

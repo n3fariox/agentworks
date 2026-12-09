@@ -12,13 +12,18 @@ async function api(path,body){
   expect(response.ok,await response.clone().text()).toBeTruthy();return response.json();
 }
 async function state(id,status){await expect.poll(async()=>(await api('/api/sessions/'+id)).session.status).toBe(status);}
-test.beforeAll(async()=>{
-  dir=await mkdtemp(join(tmpdir(),'agentworks-claude-rust-'));
-  server=spawn(resolve(process.env.AGENTWORKS_TEST_BINARY||'target/debug/agentworks'),[],{env:{...process.env,CLAUDE_CODE_EXECUTABLE:resolve('tests/claude-acp.test.py'),CLAUDE_CONFIG_DIR:join(dir,'claude'),AGENTWORKS_RUNTIME_DIR:dir,AGENTWORKS_BIND:'127.0.0.1',AGENTWORKS_PORT:'4497',AGENTWORKS_ROOTS:dir,AGENTWORKS_CATALOG_PATH:join(dir,'catalog.json'),AGENTWORKS_DB_PATH:join(dir,'sessions.sqlite3')},stdio:['ignore','pipe','pipe']});
+// Fake CLI fixtures use only their supplied environment, without interactive shell startup.
+async function startServer(extraEnv={}){
+  server=spawn(resolve(process.env.AGENTWORKS_TEST_BINARY||'target/debug/agentworks'),[],{env:{...process.env,...extraEnv,CLAUDE_CODE_EXECUTABLE:resolve('tests/claude-acp.test.py'),CLAUDE_CONFIG_DIR:join(dir,'claude'),AGENTWORKS_RUNTIME_DIR:dir,AGENTWORKS_LOGIN_ENV:'0',AGENTWORKS_BIND:'127.0.0.1',AGENTWORKS_PORT:'4497',AGENTWORKS_ROOTS:dir,AGENTWORKS_CATALOG_PATH:join(dir,'catalog.json'),AGENTWORKS_DB_PATH:join(dir,'sessions.sqlite3')},stdio:['ignore','pipe','pipe']});
   server.stdout.on('data',b=>output+=b);server.stderr.on('data',b=>output+=b);
   let error;server.on('error',e=>error=e);
   await expect.poll(async()=>{if(error)throw error;if(server.exitCode!==null)throw Error(output);return serverReady(server,base);},{timeout:10000}).toBe(true);
+}
+test.beforeAll(async()=>{
+  dir=await mkdtemp(join(tmpdir(),'agentworks-claude-rust-'));
+  await startServer();
 });
+
 test.afterAll(async()=>{await stopChild(server);await removeFixture(dir);});
 
 test('claude-rust background subagents get their own tab and approvals',async({page})=>{
@@ -129,4 +134,82 @@ test('claude-rust background commands become jobs that stop individually',async(
   expect((await api('/api/sessions/'+s.id)).session.status).toBe('idle');
   await page.reload();await expect(panel).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test('messages and plans render once through reload with either ACP version',async({page})=>{
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  const s=await api('/api/sessions',{provider:'claude-rust',cwd:dir});await state(s.id,'idle');
+  await page.goto(base);await page.evaluate(id=>localStorage.setItem('agentworks-session',id),s.id);await page.reload();
+  await api('/api/sessions/'+s.id+'/prompt',{text:'hello',requestId:'protocol-message'});await state(s.id,'idle');
+  await expect(page.locator('#messages')).toContainText('hello world');
+  await expect(page.locator('#messages .message.user')).toHaveCount(1);
+  await api('/api/sessions/'+s.id+'/prompt',{text:'tasks',requestId:'protocol-plan'});await state(s.id,'idle');
+  await expect(page.locator('#messages')).toContainText('Writing tests');
+  await page.reload();
+  await expect(page.locator('#messages')).toContainText('hello world');
+  await expect(page.locator('#messages')).toContainText('Writing tests');
+  await expect(page.locator('#messages .message.user')).toHaveCount(2);
+  expect(errors).toEqual([]);
+});
+
+
+test('Claude ACP toggle applies to new and restarted sessions without restarting the service',async({page})=>{
+  const initial=await api('/api/settings'),pid=server.pid;
+  async function save(settings){
+    const response=await fetch(base+'/api/settings',{method:'PUT',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify(settings)});
+    expect(response.ok,await response.clone().text()).toBeTruthy();return response.json();
+  }
+  async function toggle(enabled){
+    await page.locator('#nav-settings').click();await page.locator('#settings-tab-models').click();
+    await page.getByLabel('Use ACP v2 (Preview)',{exact:true}).setChecked(enabled);
+    await page.locator('#save-settings').click();await expect(page.locator('#settings-dialog')).toBeHidden();
+    expect((await api('/api/settings')).claudeAcpV2).toBe(enabled);
+  }
+  async function usesV2(id,requestId){
+    const before=(await api('/api/sessions/'+id)).events.at(-1)?.seq??0;
+    await api('/api/sessions/'+id+'/prompt',{text:'hello',requestId});await state(id,'idle');
+    const events=(await api('/api/sessions/'+id)).events.filter(e=>e.seq>before&&e.kind==='acp');
+    expect(events.length).toBeGreaterThan(0);
+    return events.some(e=>e.data.acpProtocolVersion===2);
+  }
+  try{
+    await save({...initial,claudeAcpV2:false});
+    const existing=await api('/api/sessions',{provider:'claude-rust',cwd:dir});await state(existing.id,'idle');
+    expect(await usesV2(existing.id,'toggle-before')).toBe(false);
+    await page.goto(base);await page.evaluate(id=>localStorage.setItem('agentworks-session',id),existing.id);await page.reload();
+    await expect(page.locator('#provider-protocol')).toHaveText('v1');
+    await expect(page.locator('#provider-label')).toContainText('Claude');
+    await toggle(true);
+    await expect(page.locator('#provider-protocol')).toHaveText('v1');
+    const saved=await api('/api/settings');delete saved.claudeAcpV2;
+    expect((await save(saved)).claudeAcpV2).toBe(true); // older forms preserve the choice
+    const fresh=await api('/api/sessions',{provider:'claude-rust',cwd:dir});await state(fresh.id,'idle');
+    expect(await usesV2(fresh.id,'toggle-new-v2')).toBe(true);
+    expect(await usesV2(existing.id,'toggle-live-stays-v1')).toBe(false);
+    await api('/api/sessions/'+existing.id+'/restart',{});await state(existing.id,'idle');
+    expect(await usesV2(existing.id,'toggle-restarted-v2')).toBe(true);
+    await expect(page.locator('#provider-protocol')).toHaveText('v2');
+    expect((await api('/api/sessions/'+existing.id)).session.acpProtocolVersion).toBe(2);
+    await page.reload();await expect(page.locator('#provider-protocol')).toHaveText('v2');
+    await page.locator('#conversation .session-bar').screenshot({path:'.cache/acp-v2-session-bar.png'});
+    await page.setViewportSize({width:390,height:844});
+    await expect(page.locator('#provider-protocol')).toBeVisible();
+    await page.setViewportSize({width:1280,height:720});
+    await toggle(false);
+    await expect(page.locator('#provider-protocol')).toHaveText('v2');
+    expect(await usesV2(fresh.id,'toggle-live-stays-v2')).toBe(true);
+    await api('/api/sessions/'+fresh.id+'/restart',{});await state(fresh.id,'idle');
+    expect(await usesV2(fresh.id,'toggle-restarted-v1')).toBe(false);
+    const legacy=await api('/api/sessions',{provider:'claude-rust',cwd:dir});await state(legacy.id,'idle');
+    expect(await usesV2(legacy.id,'toggle-new-v1')).toBe(false);
+    expect(server.pid).toBe(pid);expect(server.exitCode).toBeNull();
+    // Persistence also overrides the old environment opt-in on a later service start.
+    await stopChild(server);await startServer({AGENTWORKS_ACP_V2:'1'});
+    expect((await api('/api/settings')).claudeAcpV2).toBe(false);
+    await page.reload();await expect(page.locator('#provider-protocol')).toHaveText('v2');
+    await page.locator('#nav-settings').click();await page.locator('#settings-tab-models').click();
+    await expect(page.getByLabel('Use ACP v2 (Preview)',{exact:true})).not.toBeChecked();
+  }finally{
+    await save(initial);
+  }
 });

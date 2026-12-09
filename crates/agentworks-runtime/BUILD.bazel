@@ -30,6 +30,7 @@ rust_library(
     rustc_env_files = [":build_env"],
     version = "0.1.0",
     deps = [
+        "//crates/agentworks-acp",
         "//crates/agentworks-terminal",
         "//crates/agentworks-workspace",
     ] + all_crate_deps(normal = True),

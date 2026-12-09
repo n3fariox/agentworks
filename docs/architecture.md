@@ -10,6 +10,7 @@ The pinned Rust and Zig toolchains are selected by `mise exec -- cargo …` or
 | --- | --- |
 | `agentworks` | Executable, live application/session handles, HTTP and WebSocket handlers, MCP, persistence orchestration, authorization, and scheduling |
 | `agentworks-database` | Application SQLite schema, migrations, row encoding, session/event storage, mailbox and automation ledgers, script/role/controller records, and database snapshot verification |
+| `agentworks-acp` | Shared ACP v1/v2 wire boundary, configuration conversion, state-driven client completion, and native adapter replay ordering |
 | `agentworks-runtime` | Provider setup and executable discovery, ACP negotiation/model/history discovery, SSH supervision and transport, remote worker execution |
 | `agentworks-session` | Serialized session payloads and identities, input queue transitions, continuation decisions, timeout policies and activity clocks |
 | `agentworks-terminal` | PTY processes and cleanup, Ghostty emulation, presentation frames, incremental history, and terminal input |

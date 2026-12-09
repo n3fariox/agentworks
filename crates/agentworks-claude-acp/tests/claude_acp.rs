@@ -12,6 +12,15 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::{path::PathBuf, time::Duration};
 
+fn fixture(root: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(
+        option_env!("CLAUDE_ACP_FIXTURE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("tests/claude-acp.test.py")),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn native_bridge_works_with_typed_acp_client() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -20,10 +29,7 @@ async fn native_bridge_works_with_typed_acp_client() {
     let cwd = config_dir.join("work");
     std::fs::create_dir_all(&cwd).unwrap();
     let config = AcpAgentConfig::new(env!("CARGO_BIN_EXE_agentworks-claude-acp"))
-        .env(
-            "CLAUDE_CODE_EXECUTABLE",
-            root.join("tests/claude-acp.test.py").to_string_lossy(),
-        )
+        .env("CLAUDE_CODE_EXECUTABLE", fixture(&root).to_string_lossy())
         .env("CLAUDE_CONFIG_DIR", config_dir.to_string_lossy());
     let updates = Arc::new(Mutex::new(Vec::new()));
     let seen = updates.clone();
@@ -120,4 +126,87 @@ async fn native_bridge_works_with_typed_acp_client() {
             .any(|u| u["sessionUpdate"] == "session_info_update" && u["title"] == "Parser work")
     );
     let _ = std::fs::remove_dir_all(config_dir);
+}
+
+/// A v2 SDK peer, independent of our compatibility client, validates the wire.
+#[tokio::test]
+async fn native_bridge_accepts_v2_sdk_clients() {
+    use agent_client_protocol::schema::{ProtocolVersion, v2};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config_dir =
+        std::env::temp_dir().join(format!("agentworks-claude-v2-{}", uuid::Uuid::new_v4()));
+    let cwd = config_dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let config = AcpAgentConfig::new(env!("CARGO_BIN_EXE_agentworks-claude-acp"))
+        .env("CLAUDE_CODE_EXECUTABLE", fixture(&root).to_string_lossy())
+        .env("CLAUDE_CONFIG_DIR", config_dir.to_string_lossy());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        Client
+            .v2()
+            .on_receive_notification(
+                async move |n: v2::UpdateSessionNotification, _cx| {
+                    tx.send(n.update).unwrap();
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async |p: v2::RequestPermissionRequest, responder, _cx| {
+                    responder.respond(v2::RequestPermissionResponse::new(
+                        v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(
+                            p.options[0].option_id.clone(),
+                        )),
+                    ))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(
+                AcpAgent::new(config),
+                move |cx: agent_client_protocol::V2ConnectionTo<Agent>| async move {
+                    let init = cx
+                        .send_request(v2::InitializeRequest::new(
+                            ProtocolVersion::V2,
+                            v2::Implementation::new("test", "1"),
+                        ))
+                        .block_task()
+                        .await?;
+                    assert!(init.capabilities.session.is_some());
+                    let session = cx
+                        .send_request(v2::NewSessionRequest::new(cwd.clone()))
+                        .block_task()
+                        .await?;
+                    let id = session.session_id;
+                    assert!(!session.config_options.is_empty());
+                    for text in ["hello", "bash", "tasks"] {
+                        let accepted = cx
+                            .send_request(v2::PromptRequest::new(
+                                id.clone(),
+                                vec![v2::ContentBlock::from(text)],
+                            ))
+                            .block_task()
+                            .await?;
+                        assert!(!accepted.message_id.to_string().is_empty());
+                        loop {
+                            match rx.recv().await.unwrap() {
+                                v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(_)) => break,
+                                v2::SessionUpdate::Other(update) => {
+                                    panic!("Adapter emitted an unknown update: {update:?}")
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    cx.send_request(v2::CloseSessionRequest::new(id))
+                        .block_task()
+                        .await?;
+                    Ok(())
+                },
+            ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::remove_dir_all(config_dir).unwrap();
 }

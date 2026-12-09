@@ -10,7 +10,7 @@ The `agentworks-claude-acp` crate implements it; the Agentworks executable runs 
 as `agentworks claude-acp`. Each ACP session starts one native `claude` process in
 stream-json mode (`--input-format stream-json --output-format stream-json
 --permission-prompt-tool stdio`) and translates its messages and control requests
-into ACP v1. Set `CLAUDE_CODE_EXECUTABLE` to a native Claude Code executable, or put
+into ACP v1 or v2, negotiated per connection. Set `CLAUDE_CODE_EXECUTABLE` to a native Claude Code executable, or put
 `claude` on PATH. No npm package or Node interpreter is used. Host sign-in and
 explicit API-key isolation follow the existing provider launch configuration.
 
@@ -125,3 +125,70 @@ see later turns), deletion, and background jobs (two backgrounded Bash commands
 announced with their output files, one completing after the turn, the other stopped
 individually). AskUserQuestion, ExitPlanMode, MCP servers and remote
 execution have not yet been validated live.
+
+## ACP v2 Preview
+
+The bridge accepts both protocol versions. In **Settings → Harnesses → Claude**,
+enable **Use ACP v2 (Preview)** and click **Save** to request v2 for `claude-rust`.
+The harness pill in the session bar shows the negotiated `v1` or `v2` in a
+separate segment. This reports the session's actual version, including after a
+reload, rather than the default selected in Settings.
+
+The choice takes effect for new, restarted, and resumed harness connections without
+a service restart. Running connections keep their negotiated version. The setting
+persists across service restarts. Other providers stay on v1.
+
+Before a UI choice is saved, `AGENTWORKS_ACP_V2=1` supplies the initial default;
+a saved choice takes precedence, including switching v2 off when that variable is
+set. This also applies to Claude running on a remote
+worker: negotiation occurs at the service's ACP connection boundary. Older
+v1-only bridges can select v1; an explicit version/parameter rejection during
+initialization permits a v1 retry, without retrying any prompt.
+
+`agentworks-acp` owns the shared wire boundary. Existing application config and
+permission policies keep their internal representation. V2 messages preserve
+entity IDs, raw unknown fields, null-clearing patches, and whole-message updates.
+The service ends a prompted turn on its foreground idle transition rather than
+on the prompt acknowledgment. Repeated idle snapshots do not end another turn;
+completion arriving before acknowledgment is retained. Agent-initiated foreground
+work is also reflected in the session status.
+
+Claude inserts an ACP user message with an ID before handing it to the native
+CLI, acknowledges insertion without waiting for completion, and reports running,
+requires-action, idle, cancellation and post-insertion errors through updates.
+Prompts received during work wait in order; cancellation discards prompts not yet
+inserted. Optional idempotency keys deduplicate pending and accepted insertions
+on the adapter connection. The adapter does not automatically retry delivery
+across process restarts.
+
+`session/resume` supports no replay or `replayFrom: {type: "start"}`. Unsupported
+cursors fail explicitly. History reconstruction uses separate state and gates live
+updates until each included session's `replay_complete`; resume then synchronizes
+current foreground state. Close cancels and drains active work before replying.
+V2 configuration uses typed values and `configId`; native fork remains a v1
+feature and is not advertised in v2.
+
+Background-job controls remain available through the negotiated
+`capabilities._meta.agentworks.asyncTasks: 1` extension, acknowledged as
+`_meta.agentworks.asyncTasks: 1`. It uses `_agentworks/async_task_spawned`,
+`_agentworks/async_task_progress`, and `_agentworks/async_task_state_update`
+notifications and the existing `_session/async_task/stop` request. The client
+normalizes these into the existing job model. This is separate from standard v2
+background entity lists and per-item cancellation. Bash output currently travels
+in tool results; conversion to v2 display-only terminal entities is future work.
+
+Offline checks (no provider inference):
+
+```sh
+bazel test //crates/...
+scripts/mise-cargo.sh test --locked -p agentworks-acp -p agentworks-claude-acp
+CLAUDE_ACP_TEST_BIN=/path/to/agentworks-claude-acp python3 tests/claude-acp.test.py -v
+node --test tests/acp-v2.test.mjs tests/subagents.test.mjs tests/bazel-progress.test.mjs
+AGENTWORKS_ACP_V2=1 npx playwright test tests/claude-rust-subagents.spec.mjs
+```
+
+The wire suite covers v1 and v2, early acceptance, queued cancellation,
+idempotency, errors after acceptance, close, active-session replay, and background
+jobs. The SDK integration test uses an independent typed v2 client for messages,
+permissions, plans, configuration, and close. The Preview wire contract can still
+change upstream; enabling v2 remains an explicit rollout choice.

@@ -194,10 +194,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentworks-acp"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol 3.4.0",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "agentworks-claude-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol 3.4.0",
+ "agentworks-acp",
  "libc",
  "serde_json",
  "tokio",
@@ -281,6 +292,7 @@ name = "agentworks-runtime"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol 3.4.0",
+ "agentworks-acp",
  "agentworks-terminal",
  "agentworks-workspace",
  "base64 0.22.1",

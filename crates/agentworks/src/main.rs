@@ -443,7 +443,7 @@ impl Session {
         });
         json!({"id":self.id,"provider":self.provider,"cwd":self.cwd(),"additionalDirectories":data.additional_directories,"title":data.lifecycle.title.as_deref().unwrap_or(&self.title),"model":model,
             "archived":data.lifecycle.archived,"explicitlySuspended":data.lifecycle.suspended,"asleep":data.lifecycle.asleep,"created":self.created,"status":data.status,"turnRunning":data.turn_active,"lastUserSeq":data.last_prompt.as_ref().map(|e| &e["seq"]),
-            "projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None}})
+            "projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"acpProtocolVersion":data.acp_protocol_version,"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None}})
     }
     /// Full snapshot for the HTTP API, with every retained event as stored.
     fn snapshot(&self) -> Value {
@@ -498,10 +498,10 @@ impl Session {
         let data = self.data.lock().unwrap();
         let window = self.window(&data);
         let (events, resumed) = events(&window, data.seq);
-        json!({"kind":"snapshot","seq":data.seq,"resumed":resumed,"session":{"id":self.id,"provider":self.provider,
+        json!({"kind":"snapshot","seq":data.seq,"resumed":resumed,"session":{"id":self.id,"provider":self.provider,"acpProtocolVersion":data.acp_protocol_version,
             "cwd":self.cwd(),"additionalDirectories":data.additional_directories,"title":data.lifecycle.title.as_deref().unwrap_or(&self.title),"archived":data.lifecycle.archived,"explicitlySuspended":data.lifecycle.suspended,"asleep":data.lifecycle.asleep,"status":data.status,"projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"timeouts":data.timeouts,"effectiveTimeouts":timeouts::effective(data.timeouts.clone()),"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None},"inputQueue":data.input_queue,"lastUserSeq":data.last_prompt.as_ref().map(|e| &e["seq"]),"unacknowledged":unacknowledged,"startup":data.startup} ,"events":events,
             "truncated":window.front().is_some_and(|e|event_compaction::first_seq(e)>1),
-            "asyncTasks":data.async_tasks.snapshot(),"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"sessionConfig":data.session_config,"permissionModes":data.permission_modes,"models":data.models,"attachments":attachments::policy(&self.provider,&data.prompt_capabilities),"commands":data.available_commands,"storageError":data.storage_error,
+            "asyncTasks":data.async_tasks.snapshot(),"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"acpProtocolVersion":data.acp_protocol_version,"sessionConfig":data.session_config,"permissionModes":data.permission_modes,"models":data.models,"attachments":attachments::policy(&self.provider,&data.prompt_capabilities),"commands":data.available_commands,"storageError":data.storage_error,
             "approvals":approvals.iter().map(|(id,a)|a.event(id)).collect::<Vec<_>>(),
             "toolProgress":self.scripts.views(&self.id)})
     }
@@ -916,6 +916,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     {
         timeouts::set_default(policy);
     }
+    if let Some(enabled) = app.catalog.lock().unwrap().data.settings.claude_acp_v2 {
+        agentworks_runtime::acp::set_claude_v2(enabled);
+    }
     session_runtime::set_goose_tool_labels(
         app.catalog
             .lock()
@@ -1173,6 +1176,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     include_str!("../../../web/background-jobs.js"),
+                )
+            }),
+        )
+        .route(
+            "/acp-v2.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/acp-v2.js"),
                 )
             }),
         )
@@ -2222,7 +2234,7 @@ async fn get_settings(State(app): State<App>) -> Json<Value> {
     let roots = effective_roots(&app);
     let settings = app.catalog.lock().unwrap().data.settings.clone();
     Json(
-        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"gooseToolLabels":settings.goose_tool_labels.unwrap_or(false),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default(),"sessionMcpServers":settings.session_mcp_servers.unwrap_or_default()}),
+        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"gooseToolLabels":settings.goose_tool_labels.unwrap_or(false),"claudeAcpV2":agentworks_runtime::acp::claude_v2_enabled(),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default(),"sessionMcpServers":settings.session_mcp_servers.unwrap_or_default()}),
     )
 }
 
@@ -2397,6 +2409,7 @@ async fn save_settings(State(app): State<App>, Json(mut settings): Json<Settings
             .antigravity_default_permission_mode
             .or(current.antigravity_default_permission_mode);
         settings.goose_tool_labels = settings.goose_tool_labels.or(current.goose_tool_labels);
+        settings.claude_acp_v2 = settings.claude_acp_v2.or(current.claude_acp_v2);
         settings.default_communication_role = settings
             .default_communication_role
             .or(current.default_communication_role);
@@ -2497,12 +2510,16 @@ fn persist_settings(
     }
     let policy = next.timeouts.clone().unwrap_or_default();
     let goose_tool_labels = next.goose_tool_labels.unwrap_or(false);
+    let claude_acp_v2 = next
+        .claude_acp_v2
+        .unwrap_or_else(agentworks_runtime::acp::claude_v2_enabled);
     let session_servers = next.session_mcp_servers.clone().unwrap_or_default();
     catalog
         .settings(next)
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not save settings"))?;
     timeouts::set_default(policy);
     session_runtime::set_goose_tool_labels(goose_tool_labels);
+    agentworks_runtime::acp::set_claude_v2(claude_acp_v2);
     mcp::set_session_servers(session_servers);
     Ok(())
 }
@@ -3911,6 +3928,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
             permission_modes: Value::Null,
             session_config: Value::Null,
             agent_capabilities: Value::Null,
+            acp_protocol_version: None,
             async_tasks: Default::default(),
             provider_history_deleted: false,
             provider_history_delete_pending: false,

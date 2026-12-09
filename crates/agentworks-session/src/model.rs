@@ -57,6 +57,9 @@ pub struct SessionData {
     pub session_config: Value,
     #[serde(default)]
     pub agent_capabilities: Value,
+    /// Most recently negotiated ACP version; unknown until initialization succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_protocol_version: Option<u16>,
     #[serde(default)]
     pub async_tasks: crate::async_tasks::State,
     #[serde(default)]
