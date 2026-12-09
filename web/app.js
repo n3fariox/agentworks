@@ -123,7 +123,11 @@ let currentUserSeq=null;
 let sidePanel=null;
 setInterval(()=>usageStatus.render(),60000);
 let timeoutControls=null,parserScripts=null,secrets=null,sessionSecrets=null,secretsLock=null;
-let messageEntities=new Map(),planEntities=new Map();
+let messageEntities=new Map(),planEntities=new Map(),seenNotices=new Set();
+const DISMISSED_NOTICES_KEY='agentworks-dismissed-notices';
+function readDismissedNotices(){try{return new Set(JSON.parse(sessionStorage.getItem(DISMISSED_NOTICES_KEY)||'[]'));}catch{return new Set();}}
+function isNoticeDismissed(id){return readDismissedNotices().has(id);}
+function markNoticeDismissed(id){try{const next=[...readDismissedNotices(),id].slice(-100);sessionStorage.setItem(DISMISSED_NOTICES_KEY,JSON.stringify(next));}catch{}}
 let transcript=[], tools=new Map(), compactions=new Map(), approvals=new Map(), assistant=null, status='starting';
 const backgroundJobs=createBackgroundJobs({root:$('background-jobs'),api,getActive:()=>active,isConnected:()=>connected,onChange:()=>scheduleDraw()});
 const subagents=createSubagents({storage:localStorage,getSessionId:()=>active?.id,jobResult:job=>[`${job.name||'Background job'} · ${backgroundJobs.label(job.state)}`,...jobResultLines(job)].join('\n'),append:()=>{},tabs:$('session-tabs'),panel:$('subagent-view'),messages:$('messages'),onSelect:view=>{sessionTerminal.select(view);scheduleDraw();},uuid,applyToolUpdate,renderToolActivity,renderMessage:(body,item)=>{if(item.role==='Agent')updateMarkdown(item,body);else body.textContent=item.text;},el});
@@ -794,7 +798,7 @@ function openProjectDialog(project=null){
   projectDirectory.open({directories:projectDirectories(project)});
   policyEditor.open(editingProject);$('project-dialog').showModal();$('project-name').focus();
 }
-function resetTranscript(){messageEntities=new Map();planEntities=new Map();eventSeq=null;backgroundJobs.reset();subagents.reset();transcript=[];tools=new Map();compactions=new Map();approvals=new Map();assistant=null;nodes.clear();turnEnds=new Map();workLogs?.reset();$('messages').replaceChildren();$('approval-area').replaceChildren();}
+function resetTranscript(){messageEntities=new Map();planEntities=new Map();seenNotices=new Set();eventSeq=null;backgroundJobs.reset();subagents.reset();transcript=[];tools=new Map();compactions=new Map();approvals=new Map();assistant=null;nodes.clear();turnEnds=new Map();workLogs?.reset();$('messages').replaceChildren();$('approval-area').replaceChildren();}
 // Keep the session identity in sync across desktop and phone layouts.
 function setTitle(title){$('header-title').textContent=title;$('session-heading-title').textContent=title;$('session-location-title').textContent=title;$('session-location-title').title=title;}
 // Phone navigation: the session browser and a chat are separate history
@@ -942,6 +946,7 @@ function applySocketMessage(text){
         const kept=Number.isSafeInteger(first)&&Number.isSafeInteger(last)&&last>=first-1?storedEvents.filter(item=>item.seq<first):[];
         storedEvents=[...kept,...e.events];if(!kept.length)older={mode:e.truncated?'more':'none',loading:false,error:''};
         replay(e.session.lastUserSeq);
+        for(const notice of e.liveNotices||[])consume({kind:'acp',data:notice});
       }else{
         eventSeq=e.seq;currentUserSeq=e.session.lastUserSeq??null;status=e.session.status;Object.assign(active,e.session);showPlace();
         const last=storedEvents.at(-1)?.seq??0;
@@ -1295,10 +1300,13 @@ function consume(e,live=false){
         transcript.push({id:itemId(),type:'plan',text});break;
       }
       case 'notice':{
+        const noticeId=typeof d._noticeId==='string'?d._noticeId:null;
+        if(noticeId&&(seenNotices.has(noticeId)||isNoticeDismissed(noticeId)))break;
         if(typeof d.title==='string'&&d.title){
+          if(noticeId)seenNotices.add(noticeId);
           assistant=null;
           const description=typeof d.description==='string'&&d.description.trim()?d.description:null;
-          transcript.push({id:itemId(),type:'notice',severity:typeof d.severity==='string'?d.severity:'info',title:d.title,description,text:description?`${d.title}\n${description}`:d.title});
+          transcript.push({id:itemId(),type:'notice',noticeId,severity:typeof d.severity==='string'?d.severity:'info',title:d.title,description,text:description?`${d.title}\n${description}`:d.title});
         }break;
       }
       default:break;
@@ -1561,6 +1569,7 @@ function draw(){
         dismiss.type='button';dismiss.setAttribute('aria-label','Dismiss notice');dismiss.title='Dismiss until session restarts';
         dismiss.onclick=event=>{
           event.preventDefault();event.stopPropagation();
+          if(item.noticeId)markNoticeDismissed(item.noticeId);
           transcript=transcript.filter(v=>v!==item);
           nodes.delete(item.id);node.remove();draw();
         };

@@ -18,10 +18,19 @@ test.afterAll(async()=>{await new Promise(ok=>server.close(ok));});
 
 const acp=(seq,data)=>({kind:'acp',seq,data});
 
-test('ACP multi-server MCP notices collapse to one line and expand on click',async({page})=>{
+test('ACP multi-server MCP notices collapse, deliver across snapshot/live, and stay dismissed until restart',async({page})=>{
   const session={id:'notice-fixture',title:'Notice fixture',provider:'claude-rust',cwd:'/fixture',status:'running',hostId:'local'};
-  const history=[];let socket;
-  const snapshot=()=>({kind:'snapshot',seq:100,session,events:history,approvals:[],commands:[],permissionModes:{options:[]},toolProgress:{}});
+  const twenty=Array.from({length:20},(_,i)=>i<14?`• corp-svc-${i+1} (needs-auth)`:`• tool-${i+1} (failed: spawn ENOENT)`).join('\n');
+  let liveNotices=[{sessionUpdate:'notice',_noticeId:'run-1',severity:'warning',title:'20 MCP servers unavailable (14 need authentication, 6 failed)',description:twenty}];
+  const history=[
+    {kind:'user',seq:1,data:{text:'Hello'}},
+    acp(2,{sessionUpdate:'tool_call',toolCallId:'t1',title:'Read file',kind:'read',status:'completed'}),
+    acp(3,{sessionUpdate:'agent_message_chunk',messageId:'m1',content:{type:'text',text:'Done.'}}),
+    {kind:'status',seq:4,data:{status:'idle'}},
+  ];
+  session.status='idle';
+  let socket;
+  const snapshot=()=>({kind:'snapshot',seq:100,session,events:history,liveNotices,approvals:[],commands:[],permissionModes:{options:[]},toolProgress:{}});
   await page.addInitScript(()=>localStorage.setItem('agentworks-session','notice-fixture'));
   await page.routeWebSocket('**/api/sessions/*/events',ws=>{socket=ws;ws.send(JSON.stringify(snapshot()));});
   await page.route('**/api/**',async route=>{
@@ -35,23 +44,15 @@ test('ACP multi-server MCP notices collapse to one line and expand on click',asy
     return json({});
   });
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  const send=e=>{if(Number.isSafeInteger(e.seq))history.push(e);socket.send(JSON.stringify(e));};
   await page.goto(base);await expect(page.locator('#header-title')).toHaveText('Notice fixture');
-  const twenty=Array.from({length:20},(_,i)=>i<14?`• corp-svc-${i+1} (needs-auth)`:`• tool-${i+1} (failed: spawn ENOENT)`).join('\n');
-  send({kind:'acp',data:{sessionUpdate:'notice',severity:'warning',title:'20 MCP servers unavailable (14 need authentication, 6 failed)',description:twenty}});
-  send({kind:'user',seq:1,data:{text:'Hello'}});
-  send(acp(2,{sessionUpdate:'tool_call',toolCallId:'t1',title:'Read file',kind:'read',status:'completed'}));
-  send(acp(3,{sessionUpdate:'agent_message_chunk',messageId:'m1',content:{type:'text',text:'Done.'}}));
-  send({kind:'status',seq:4,data:{status:'idle'}});session.status='idle';
 
   const card=page.locator('details.notice-card.notice-warning');
   await expect(card).toHaveCount(1);
   await expect(card).not.toHaveAttribute('open','');
   await expect(card.locator('.notice-title')).toHaveText('20 MCP servers unavailable (14 need authentication, 6 failed)');
-  await expect(page.locator('.message.assistant')).toHaveCount(1);
-  await expect(page.locator('.message.assistant')).toHaveText(/Done\./);
-  await expect(page.locator('.work-log .notice-card')).toHaveCount(0);
-  await page.screenshot({path:'.cache/screenshots/mcp-notice.png'});
+  // Duplicate live delivery of the same _noticeId does not render a second banner.
+  socket.send(JSON.stringify({kind:'acp',data:liveNotices[0]}));
+  await expect(card).toHaveCount(1);
 
   await card.locator('summary').click();
   await expect(card).toHaveAttribute('open','');
@@ -59,6 +60,16 @@ test('ACP multi-server MCP notices collapse to one line and expand on click',asy
   await expect(card.locator('.notice-description')).toContainText('tool-20 (failed: spawn ENOENT)');
   await card.locator('.notice-dismiss').click();
   await expect(card).toHaveCount(0);
+
+  // Reloading while the same harness run is active keeps the dismissed notice hidden.
+  await page.reload();
   await expect(page.locator('.message.assistant')).toHaveText(/Done\./);
+  await expect(card).toHaveCount(0);
+
+  // A restarted harness run assigns a new _noticeId and shows the notice again.
+  liveNotices=[{sessionUpdate:'notice',_noticeId:'run-2',severity:'warning',title:'20 MCP servers unavailable (14 need authentication, 6 failed)',description:twenty}];
+  await page.reload();
+  await expect(card).toHaveCount(1);
+  await expect(page.locator('.work-log .notice-card')).toHaveCount(0);
   expect(errors).toEqual([]);
 });
