@@ -48,3 +48,13 @@ test('tool content chunks append without patching tool metadata',()=>{
   apply({sessionUpdate:'tool_call_update',toolCallId:'t',_meta:{keep:null,nested:{b:2}},content:null},3);
   assert.deepEqual(tool._meta,{nested:{b:2}});assert.equal(tool.content,null);
 });
+
+
+test('restoring a live v2 terminal clears an exit reconstructed from history',()=>{
+  const tool={};
+  applyToolUpdate(tool,{acpProtocolVersion:2,sessionUpdate:'tool_call_update',toolCallId:'t',_meta:{terminal_output:{terminal_id:'term',data:'old'},terminal_exit:{terminal_id:'term',exit_code:0}}},1);
+  assert.equal(tool.activityOutput.exit.exit_code,0);
+  applyToolUpdate(tool,{acpProtocolVersion:2,sessionUpdate:'tool_call_update',toolCallId:'t',_meta:{terminal_output:{terminal_id:'term',data:'live'},terminal_exit:null}},2);
+  assert.equal(tool.activityOutput.exit,undefined);
+  assert.equal(tool.activityOutput.streams.get('terminal:term').raw,'live');
+});

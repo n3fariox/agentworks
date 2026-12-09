@@ -5,6 +5,7 @@ Build first: cargo build -p agentworks-claude-acp
 This file also acts as the fake native Claude Code executable (stream-json mode).
 """
 import json
+import base64
 import os
 from pathlib import Path
 import queue
@@ -93,6 +94,11 @@ def harness():
             elif r["subtype"] == "set_model" and r["model"] == "refuse":
                 send(type="control_response", response=dict(subtype="error", request_id=v["request_id"], error="Model refused"))
             elif r["subtype"] == "stop_task":
+                if Path("delayed-stop").exists():
+                    ok(v["request_id"])
+                    time.sleep(0.3)
+                    send(type="system", subtype="task_notification", task_id=r["task_id"], tool_use_id="tool-b", status="stopped", summary="Build stopped", output_file="")
+                    return True
                 # Like Claude Code, the task's own notification can beat the response.
                 send(type="system", subtype="task_notification", task_id=r["task_id"], tool_use_id="tool-b", status="stopped", summary="Build stopped", output_file="")
                 ok(v["request_id"])
@@ -229,6 +235,17 @@ def harness():
             send(type="system", subtype="task_notification", task_id="t1", tool_use_id="tool-a", status="completed", summary="Found 3 files")
             text("msg-a2", "done")
             result()
+        elif prompt == "detached":
+            tool("Agent", "tool-detached", dict(description="Detached", prompt="Check", subagent_type="general-purpose"))
+            send(type="system", subtype="task_started", task_id="detached1", tool_use_id="tool-detached", is_backgrounded=True, description="Detached", subagent_type="general-purpose")
+            send(type="user", parent_tool_use_id=None, message=dict(role="user", content=[dict(type="tool_result", tool_use_id="tool-detached", content="Async agent launched")]))
+            text("msg-detached", "Working in background")
+            result()
+            send(type="system", subtype="session_state_changed", state="idle")
+            send(type="assistant", parent_tool_use_id="tool-detached", message=dict(id="sub-detached", model="claude-haiku-test", content=[dict(type="tool_use", id="tool-child", name="Bash", input=dict(command="ls"))]))
+            ask("perm", subtype="can_use_tool", tool_name="Bash", input=dict(command="ls"), tool_use_id="tool-child", agent_id="detached1")
+            send(type="system", subtype="task_notification", task_id="detached1", tool_use_id="tool-detached", status="completed", summary="Done")
+            result()
         elif prompt == "background":
             # A backgrounded command: Claude names its task, then the result names it too.
             tool("Bash", "tool-b", dict(command="make", description="Build", run_in_background=True))
@@ -350,7 +367,7 @@ class BridgeFixture(unittest.TestCase):
 
         threading.Thread(target=read, daemon=True).start()
         if getattr(self, "protocol_version", 1) == 2:
-            init = self.call("initialize", dict(protocolVersion=2, info=dict(name="wire-test", version="1"), capabilities=dict(elicitation=dict(form={}), _meta=dict(agentworks=dict(asyncTasks=1)))))
+            init = self.call("initialize", dict(protocolVersion=2, info=dict(name="wire-test", version="1"), capabilities=dict(elicitation=dict(form={}))))
             self.assertEqual(init["protocolVersion"], 2)
             self.assertIn("session", init["capabilities"])
         else:
@@ -983,16 +1000,113 @@ class V2Tests(BridgeFixture):
         self.send("session/cancel", dict(sessionId=self.id), request=False)
         self.assertEqual(self.idle()["stopReason"], "cancelled")
 
-    def test_background_extension_keeps_jobs_and_individual_stopping(self):
+    def test_standard_background_entities_and_individual_stopping(self):
+        # No custom extension is required on v2.
         self.session()
         self.prompt("background")
         self.idle()
-        jobs = self.updates("_agentworks/async_task_spawned")
-        self.assertEqual([job["asyncTaskId"] for job in jobs], ["b1", "f1"])
-        result = self.call("_session/async_task/stop", dict(sessionId=self.id, asyncTaskId="b1"))
-        self.assertEqual(result, dict(stopped=True))
-        ended = self.updates("_agentworks/async_task_state_update")
-        self.assertEqual(ended[-1]["state"], "stopped")
+        live = self.updates("state_update")[-1]["background"]
+        self.assertEqual(live, [dict(type="terminal", terminalId="tool-b"), dict(type="terminal", terminalId="tool-f")])
+        self.assertEqual(self.updates("_agentworks/async_task_spawned"), [])
+        announced = self.updates("terminal_update")
+        self.assertTrue(any(t["terminalId"] == "tool-b" and t.get("capabilities", {}).get("cancel") == {} for t in announced if t.get("capabilities")))
+        # Foreground cancellation leaves listed background work intact.
+        self.send("session/cancel", dict(sessionId=self.id), request=False)
+        self.call("session/resume", dict(sessionId=self.id, cwd=self.cwd))
+        self.assertEqual(self.updates("state_update")[-1]["background"], live)
+        self.call("terminal/cancel", dict(sessionId=self.id, terminalId="tool-b"))
+        updates = self.updates()
+        exit_index = next(i for i,u in enumerate(updates) if u["sessionUpdate"] == "terminal_update" and u["terminalId"] == "tool-b" and u.get("exitStatus") is not None)
+        removed = next(i for i,u in enumerate(updates) if i > exit_index and u["sessionUpdate"] == "state_update" and dict(type="terminal", terminalId="tool-b") not in u["background"])
+        self.assertLess(exit_index, removed)
+        self.assertIn(dict(type="terminal", terminalId="tool-f"), updates[removed]["background"])
+        self.assertEqual(self.response(self.send("terminal/cancel", dict(sessionId=self.id, terminalId="tool-b")))["error"]["code"], -32602)
+        self.assertEqual(self.response(self.send("terminal/cancel", dict(sessionId="foreign", terminalId="tool-f")))["error"]["code"], -32602)
+
+    def test_detached_subagent_survives_foreground_idle_and_cancel(self):
+        self.session()
+        self.prompt("detached")
+        idle = self.idle()
+        self.assertEqual(idle["background"], [dict(type="subagent", sessionId="detached1")])
+        question = self.permission()
+        self.assertEqual(question["params"]["sessionId"], "detached1")
+        self.send("session/cancel", dict(sessionId=self.id), request=False)
+        self.call("session/resume", dict(sessionId=self.id, cwd=self.cwd))
+        self.assertEqual(self.updates("state_update")[-1]["background"], idle["background"])
+        self.write(dict(jsonrpc="2.0", id=question["id"], result=dict(outcome=dict(outcome="selected", optionId="allow-once"))))
+        self.until(lambda v: v.get("method") == "session/update" and v["params"].get("sessionId") == self.id and v["params"]["update"].get("sessionUpdate") == "state_update" and v["params"]["update"].get("background") == [])
+        self.assertTrue(any(v.get("method") == "session/update" and v["params"].get("sessionId") == "detached1" and v["params"]["update"].get("stopReason") == "end_turn" for v in self.seen))
+
+    def test_cancel_acceptance_does_not_manufacture_a_terminal_exit(self):
+        self.session()
+        self.prompt("background")
+        self.idle()
+        Path(self.cwd, "delayed-stop").touch()
+        self.call("terminal/cancel", dict(sessionId=self.id, terminalId="tool-b"))
+        self.assertFalse(any(u["terminalId"] == "tool-b" and u.get("exitStatus") is not None for u in self.updates("terminal_update")))
+        self.assertIn(dict(type="terminal", terminalId="tool-b"), self.updates("state_update")[-1]["background"])
+        self.until(lambda v: v.get("method") == "session/update" and v["params"]["update"].get("sessionUpdate") == "state_update" and dict(type="terminal", terminalId="tool-b") not in v["params"]["update"]["background"])
+
+    def test_standard_workflow_cancellation(self):
+        self.session()
+        self.prompt("later")
+        self.idle()
+        self.assertEqual(self.updates("state_update")[-1]["background"], [dict(type="tool_call", toolCallId="task:w1")])
+        self.call("tool_call/cancel", dict(sessionId=self.id, toolCallId="task:w1"))
+        self.assertEqual(self.updates("tool_call_update")[-1]["status"], "cancelled")
+        self.assertEqual(self.updates("state_update")[-1]["background"], [])
+
+    def test_foreground_terminal_streaming_replacement_and_exit(self):
+        self.session()
+        self.prompt("fg-stream")
+        self.idle()
+        chunks = self.updates("terminal_output_chunk")
+        self.assertEqual(b"".join(base64.b64decode(c["data"]) for c in chunks), b"line1\nline2\nline3\n")
+        terminals = self.updates("terminal_update")
+        replacement = next(t for t in terminals if "output" in t)
+        self.assertEqual(base64.b64decode(replacement["output"]["data"]), b"line1\nline2\nline3\nline4\n")
+        self.assertEqual(terminals[-1]["exitStatus"], dict(exitCode=0))
+        self.assertIsNone(terminals[-1]["capabilities"])
+        self.assertFalse(any("terminal_output_delta" in t.get("_meta", {}) for t in self.updates()))
+        self.assertEqual(self.updates("state_update")[-1]["background"], [])
+
+    def test_background_tail_flushes_before_exit_and_removal(self):
+        self.session()
+        self.prompt("bg-tail")
+        self.idle()
+        updates = self.updates()
+        tail = b""
+        for u in updates:
+            if u["sessionUpdate"] == "terminal_output_chunk": tail += base64.b64decode(u["data"])
+            elif u["sessionUpdate"] == "terminal_update" and "output" in u: tail = base64.b64decode(u["output"]["data"])
+        self.assertEqual(tail, b"part1\npart2\npart3\n")
+        final_chunk = max(i for i,u in enumerate(updates) if u["sessionUpdate"] == "terminal_output_chunk" and b"part3" in base64.b64decode(u["data"]))
+        exit_index = next(i for i,u in enumerate(updates) if u["sessionUpdate"] == "terminal_update" and u.get("exitStatus") is not None)
+        self.assertLess(final_chunk, exit_index)
+        self.assertEqual(self.updates("state_update")[-1]["background"], [])
+
+    def test_native_v2_fork_is_resumable_and_keeps_source(self):
+        path = self.write_transcript(transcript(cwd=self.cwd), cwd=self.cwd)
+        source = path.read_text()
+        fork = self.call("session/fork", dict(sessionId="11111111-1111-4111-8111-111111111111", cwd=self.cwd))
+        self.assertNotIn("modes", fork)
+        self.assertIn("availableCommands", fork)
+        self.assertNotEqual(fork["sessionId"], "11111111-1111-4111-8111-111111111111")
+        self.assertEqual(path.read_text(), source)
+        child_path = path.with_name(fork["sessionId"] + ".jsonl")
+        self.assertTrue(child_path.exists())
+        self.call("session/close", dict(sessionId=fork["sessionId"]))
+        self.call("session/resume", dict(sessionId=fork["sessionId"], cwd=self.cwd, replayFrom=dict(type="start")))
+        self.assertGreater(len(self.updates("agent_message_chunk")), 0)
+
+    def test_v2_fork_refuses_active_source(self):
+        self.session()
+        self.prompt("wait")
+        self.permission()
+        response = self.response(self.send("session/fork", dict(sessionId=self.id, cwd=self.cwd)))
+        self.assertEqual(response["error"]["code"], -32602)
+        self.send("session/cancel", dict(sessionId=self.id), request=False)
+        self.idle()
 
     def test_native_exit_after_acceptance_reports_idle_error(self):
         self.session()

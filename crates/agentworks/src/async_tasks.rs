@@ -71,7 +71,11 @@ pub async fn dispatch(
         std::time::Duration::from_secs(10),
         connection
             .send_request(agentworks_runtime::async_tasks::StopRequest {
-                session_id: provider_id.to_owned(),
+                session_id: if connection.protocol().is_v2() {
+                    owner
+                } else {
+                    provider_id.to_owned()
+                },
                 async_task_id: id,
             })
             .block_task(),

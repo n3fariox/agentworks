@@ -165,17 +165,38 @@ across process restarts.
 cursors fail explicitly. History reconstruction uses separate state and gates live
 updates until each included session's `replay_complete`; resume then synchronizes
 current foreground state. Close cancels and drains active work before replying.
-V2 configuration uses typed values and `configId`; native fork remains a v1
-feature and is not advertised in v2.
+V2 configuration uses typed values and `configId`. New, resumed and forked
+sessions return their initial configuration and commands in the response.
 
-Background-job controls remain available through the negotiated
-`capabilities._meta.agentworks.asyncTasks: 1` extension, acknowledged as
-`_meta.agentworks.asyncTasks: 1`. It uses `_agentworks/async_task_spawned`,
-`_agentworks/async_task_progress`, and `_agentworks/async_task_state_update`
-notifications and the existing `_session/async_task/stop` request. The client
-normalizes these into the existing job model. This is separate from standard v2
-background entity lists and per-item cancellation. Bash output currently travels
-in tool results; conversion to v2 display-only terminal entities is future work.
+V2 advertises native `session/fork`. It copies the recorded conversation into a
+new resumable transcript without modifying the source, preserving whole-message
+boundaries and transcript parent links. An omitted boundary copies the latest
+recorded history; the existing Agentworks message-boundary metadata can select an
+earlier assistant message. Active sources and direct subagent forks are rejected.
+The pinned SDK does not expose the newer optional cursor extension: `cursorId`
+is rejected explicitly rather than silently forking newer history.
+
+Bash and PowerShell use standard display terminal references, `terminal_update`
+snapshots, and base64 `terminal_output_chunk` events. Foreground polling and
+background file tails share the native output decoder. Replacement snapshots do
+not append duplicate output; final tails are flushed before exit and background
+removal. Terminal output and capabilities are restored after historical replay,
+before buffered live chunks are applied once.
+
+Every v2 `state_update` includes a complete `background` list. Process-backed jobs
+reference their terminals; workflows reference separate tool-call entities;
+detached subagents reference their child sessions. Entities are announced before
+being listed and finish before being removed. Foreground completion or cancellation
+preserves listed background work, its approvals, and output streams. Session close
+and process exit end those jobs and revoke their controls.
+
+The bridge advertises per-entity cancellation only when a native task can be
+stopped independently. `terminal/cancel` and `tool_call/cancel` route to that task's
+`stop_task` control; unknown, finished, mismatched-session, and noncancellable
+entities fail explicitly. Standard entities feed Agentworks' existing job panel,
+including progress, output paths, and Stop buttons. V2 does not require the custom
+async-task extension. V1 retains the negotiated AIR asyncTasks and terminal-output
+metadata contracts.
 
 Offline checks (no provider inference):
 
@@ -189,6 +210,7 @@ AGENTWORKS_ACP_V2=1 npx playwright test tests/claude-rust-subagents.spec.mjs
 
 The wire suite covers v1 and v2, early acceptance, queued cancellation,
 idempotency, errors after acceptance, close, active-session replay, and background
-jobs. The SDK integration test uses an independent typed v2 client for messages,
+jobs, native forks, terminal streaming, output replacement, detached subagents, and
+standard per-entity cancellation. The SDK integration test uses an independent typed v2 client for messages,
 permissions, plans, configuration, and close. The Preview wire contract can still
 change upstream; enabling v2 remains an explicit rollout choice.

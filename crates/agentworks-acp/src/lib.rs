@@ -5,6 +5,7 @@
 //! semantics rather than being flattened into v1 chunks.
 mod agent;
 mod client;
+mod entities;
 pub mod wire;
 pub use agent::{AgentConnection, AgentProtocol};
 pub use client::{ClientConnection, ClientProtocol};

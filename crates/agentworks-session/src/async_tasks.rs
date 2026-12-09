@@ -168,7 +168,7 @@ impl State {
                 t["asyncTaskId"] == id
                     && t["acpSessionId"] == owner
                     && t["canStop"] == true
-                    && t["state"] == "running"
+                    && matches!(t["state"].as_str(), Some("running" | "paused"))
             })
     }
     pub fn snapshot(&self) -> Value {
