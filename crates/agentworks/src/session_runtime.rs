@@ -595,6 +595,7 @@ pub async fn run(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let started = Instant::now();
     s.unpark()?;
+    s.data.lock().unwrap().live_notices.clear();
     if s.host_id == "local" {
         prepare(&s.provider)?;
     }
@@ -740,10 +741,9 @@ pub async fn run(
                 // transcript content and need not be persisted a second time.
                 continue;
             } else if !is_child && update["sessionUpdate"] == "notice" {
-                // Notices are transient live events rather than persistent session history.
-                if !notify_replaying.load(Ordering::SeqCst) {
-                    let _ = notify_s.tx.send(json!({"kind":"acp","data":update}));
-                }
+                // Notices are transient live events rather than persistent session history,
+                // but must survive startup/resume races before the browser connects.
+                notify_s.live_notice(update);
                 continue;
             }
             if import_pending && notify_replaying.load(Ordering::SeqCst) {

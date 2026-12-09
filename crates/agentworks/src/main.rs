@@ -388,6 +388,20 @@ impl Session {
         self.data.lock().unwrap().startup = Some(step.into());
         let _ = self.tx.send(json!({"kind":"startup","data":{"step":step}}));
     }
+    /// Delivers a transient live notice (e.g., failed MCP servers) to connected
+    /// browsers and keeps it in memory only for the active harness run.
+    fn live_notice(&self, mut update: Value) {
+        update["_noticeId"] = json!(Uuid::new_v4().to_string());
+        {
+            let mut data = self.data.lock().unwrap();
+            if data.live_notices.len() >= 20 {
+                let extra = data.live_notices.len() - 19;
+                data.live_notices.drain(..extra);
+            }
+            data.live_notices.push(update.clone());
+        }
+        let _ = self.tx.send(json!({"kind":"acp","data":update}));
+    }
     fn status(&self, status: &str) {
         let mut startup_failed = false;
         {
@@ -404,6 +418,9 @@ impl Session {
                 data.turn_active = false;
                 data.inbox_turn = None;
                 data.native_rename = false;
+            }
+            if matches!(status, "error" | "closed" | "suspended") {
+                data.live_notices.clear();
             }
             // Under this lock, so input queued during startup always sees the outcome.
             if data.input_queue.after_startup {
@@ -501,6 +518,7 @@ impl Session {
         json!({"kind":"snapshot","seq":data.seq,"resumed":resumed,"session":{"id":self.id,"provider":self.provider,"acpProtocolVersion":data.acp_protocol_version,
             "cwd":self.cwd(),"additionalDirectories":data.additional_directories,"title":data.lifecycle.title.as_deref().unwrap_or(&self.title),"archived":data.lifecycle.archived,"explicitlySuspended":data.lifecycle.suspended,"asleep":data.lifecycle.asleep,"status":data.status,"projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"timeouts":data.timeouts,"effectiveTimeouts":timeouts::effective(data.timeouts.clone()),"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None},"inputQueue":data.input_queue,"lastUserSeq":data.last_prompt.as_ref().map(|e| &e["seq"]),"unacknowledged":unacknowledged,"startup":data.startup} ,"events":events,
             "truncated":window.front().is_some_and(|e|event_compaction::first_seq(e)>1),
+            "liveNotices":if resumed.is_none() { &data.live_notices[..] } else { &[] },
             "asyncTasks":data.async_tasks.snapshot(),"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"acpProtocolVersion":data.acp_protocol_version,"sessionConfig":data.session_config,"permissionModes":data.permission_modes,"models":data.models,"attachments":attachments::policy(&self.provider,&data.prompt_capabilities),"commands":data.available_commands,"storageError":data.storage_error,
             "approvals":approvals.iter().map(|(id,a)|a.event(id)).collect::<Vec<_>>(),
             "toolProgress":self.scripts.views(&self.id)})
@@ -534,6 +552,7 @@ impl Session {
             .is_none_or(|worker| worker.is_finished());
         if released && !data.parked && data.storage_error.is_none() {
             data.events = VecDeque::new();
+            data.live_notices.clear();
             data.bytes = 0;
             data.parked = true;
         }
@@ -3961,6 +3980,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
             status: "starting".into(),
             seq: 0,
             events: VecDeque::new(),
+            live_notices: Vec::new(),
             bytes: 0,
             parked: false,
             requests: HashSet::new(),
@@ -4843,6 +4863,31 @@ async fn socket_message(value: &Value, gzip: bool) -> Message {
         Err(_) => Message::Text(value.to_string().into()),
     }
 }
+fn should_forward_event(event: &Value, seq: &mut u64) -> bool {
+    let n = event["seq"].as_u64().unwrap_or(0);
+    // L-05 hook: queue state is broadcast unsequenced (not stored in event history).
+    // U-05: derived tool progress and headers reuse their source event's seq and are never stored.
+    // Transient ACP notices are broadcast unsequenced so they are never persisted as transcript history.
+    if matches!(
+        event["kind"].as_str(),
+        Some(
+            "input_queue"
+                | "tool_progress"
+                | "tool_header"
+                | "session_badges"
+                | "github_event"
+                | "github_context"
+        )
+    ) || (event["kind"] == "acp" && event["data"]["sessionUpdate"] == "notice")
+    {
+        return true;
+    }
+    if n <= *seq {
+        return false;
+    }
+    *seq = n;
+    true
+}
 async fn event_socket(socket: WebSocket, s: Arc<Session>, after: Option<u64>, gzip: bool) {
     let mut rx = s.tx.subscribe();
     let (mut sink, mut stream) = socket.split();
@@ -4859,13 +4904,18 @@ async fn event_socket(socket: WebSocket, s: Arc<Session>, after: Option<u64>, gz
         tokio::select! {
             next=rx.recv()=>{
                 let event=match next {Ok(event)=>event,Err(broadcast::error::RecvError::Lagged(_))=>s.browser_snapshot(None),Err(_)=>break};
-                let n=event["seq"].as_u64().unwrap_or(0);
-                // L-05 hook: queue state is broadcast unsequenced (not stored in event history).
-                // U-05: derived tool progress and headers reuse their source event's seq and are never stored.
-                if !matches!(event["kind"].as_str(),Some("input_queue"|"tool_progress"|"tool_header"|"session_badges"|"github_event"|"github_context")) {if n<=seq {continue;} seq=n;}
-                let closed=event["kind"]=="status" && (event["data"]["status"]=="closed" || event["data"]["status"]=="suspended");
-                if sink.send(socket_message(&event,gzip).await).await.is_err(){break;}
-                if closed {let _=sink.send(Message::Close(None)).await;break;}
+                if should_forward_event(&event, &mut seq) {
+                    let closed = event["kind"] == "status"
+                        && (event["data"]["status"] == "closed"
+                            || event["data"]["status"] == "suspended");
+                    if sink.send(socket_message(&event, gzip).await).await.is_err() {
+                        break;
+                    }
+                    if closed {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
             }
             incoming=stream.next()=>match incoming {
                 Some(Ok(Message::Ping(data)))=>{if sink.send(Message::Pong(data)).await.is_err(){break;}}
@@ -5266,5 +5316,21 @@ mod tests {
         assert!(!allowed_host("", network, 4317, false));
         assert!(allowed_host("agentbox", network, 443, true));
         assert!(!allowed_host("agentbox", network, 443, false));
+    }
+
+    #[test]
+    fn unsequenced_acp_notices_forward_over_event_socket_without_clobbering_seq() {
+        let mut seq = 5;
+        let notice = json!({"kind":"acp","data":{"sessionUpdate":"notice","_noticeId":"n1","severity":"warning","title":"2 MCP servers unavailable"}});
+        assert!(should_forward_event(&notice, &mut seq));
+        assert_eq!(seq, 5);
+
+        let stale_acp =
+            json!({"seq":5,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk"}});
+        assert!(!should_forward_event(&stale_acp, &mut seq));
+
+        let next_acp = json!({"seq":6,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk"}});
+        assert!(should_forward_event(&next_acp, &mut seq));
+        assert_eq!(seq, 6);
     }
 }

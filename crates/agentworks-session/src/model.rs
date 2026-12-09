@@ -27,6 +27,8 @@ pub struct SessionData {
     #[serde(skip)]
     pub events: VecDeque<Value>,
     #[serde(skip)]
+    pub live_notices: Vec<Value>,
+    #[serde(skip)]
     pub bytes: usize,
     /// No harness is attached, so `events` stays empty and reads go to the store.
     #[serde(skip)]

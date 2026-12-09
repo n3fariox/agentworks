@@ -924,6 +924,7 @@ impl Store {
                 status: "suspended".into(),
                 seq: snapshot["seq"].as_u64().unwrap_or(0),
                 events: VecDeque::new(),
+                live_notices: Vec::new(),
                 bytes: 0,
                 parked: false,
                 requests: events
@@ -1373,6 +1374,7 @@ mod tests {
             status: "starting".into(),
             seq: 0,
             events: VecDeque::new(),
+            live_notices: Vec::new(),
             bytes: 0,
             parked: false,
             requests: Default::default(),
