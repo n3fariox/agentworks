@@ -122,10 +122,7 @@ fn is_windows_absolute(path: &str) -> bool {
     {
         return !rest.is_empty();
     }
-    if let Some(rest) = path
-        .strip_prefix(r"\\")
-        .or_else(|| path.strip_prefix("//"))
-    {
+    if let Some(rest) = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//")) {
         let sep = |c| c == '\\' || c == '/';
         if let Some((server, share)) = rest.split_once(sep) {
             return !server.is_empty() && !share.is_empty() && !share.starts_with(sep);
@@ -824,15 +821,39 @@ mod tests {
 
         for (platform, command, endpoint) in [
             ("windows-x86_64", "agentworks-worker.exe", "127.0.0.1:45123"),
-            ("windows-x86_64", r"C:agentworks-worker.exe", "127.0.0.1:45123"),
-            ("windows-x86_64", r"\agentworks-worker.exe", "127.0.0.1:45123"),
-            ("windows-x86_64", "/usr/local/bin/agentworks", "127.0.0.1:45123"),
+            (
+                "windows-x86_64",
+                r"C:agentworks-worker.exe",
+                "127.0.0.1:45123",
+            ),
+            (
+                "windows-x86_64",
+                r"\agentworks-worker.exe",
+                "127.0.0.1:45123",
+            ),
+            (
+                "windows-x86_64",
+                "/usr/local/bin/agentworks",
+                "127.0.0.1:45123",
+            ),
             ("windows-x86_64", r"\\server\", "127.0.0.1:45123"),
             ("windows-x86_64", r"\\?\", "127.0.0.1:45123"),
-            ("linux-x86_64", r"C:\agentworks-worker.exe", "127.0.0.1:45123"),
+            (
+                "linux-x86_64",
+                r"C:\agentworks-worker.exe",
+                "127.0.0.1:45123",
+            ),
             ("linux-x86_64", "agentworks", "127.0.0.1:45123"),
-            ("windows-x86_64", "C:\\agentworks-worker.exe\0", "127.0.0.1:45123"),
-            ("windows-x86_64", r"C:\agentworks-worker.exe", "10.0.0.2:45123"),
+            (
+                "windows-x86_64",
+                "C:\\agentworks-worker.exe\0",
+                "127.0.0.1:45123",
+            ),
+            (
+                "windows-x86_64",
+                r"C:\agentworks-worker.exe",
+                "10.0.0.2:45123",
+            ),
         ] {
             let worker = json!({
                 "platform": platform,
