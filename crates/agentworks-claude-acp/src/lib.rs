@@ -1,7 +1,8 @@
-//! Small ACP v1 bridge to the native Claude Code CLI. Each ACP session runs one
+//! ACP v1/v2 bridge to the native Claude Code CLI. Each ACP session runs one
 //! `claude` process speaking the stream-json control protocol; Claude owns the agent
 //! loop, permission policy and transcripts. History is read from those transcripts.
-use agent_client_protocol::{Agent, Client, ConnectionTo, Error, Stdio, UntypedMessage};
+use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Error, Stdio, UntypedMessage};
+use agentworks_acp::{AgentConnection, AgentProtocol, wire};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -39,7 +40,7 @@ fn message(method: &str, params: Value) -> UntypedMessage {
         params,
     }
 }
-fn update(cx: &ConnectionTo<Client>, id: &str, update: Value) -> Result<()> {
+fn update(cx: &AgentConnection, id: &str, update: Value) -> Result<()> {
     cx.send_notification(message(
         "session/update",
         json!({"sessionId":id,"update":update}),
@@ -248,15 +249,19 @@ impl Job {
 struct Session {
     id: String,
     cwd: String,
-    input: AsyncMutex<ChildStdin>,
-    child: AsyncMutex<Child>,
+    input: Arc<AsyncMutex<ChildStdin>>,
+    child: Arc<AsyncMutex<Child>>,
     next: AtomicU64,
     pending: Mutex<HashMap<String, Reply>>,
     // Dropping an SDK request sends $/cancel_request, withdrawing the client's UI.
     questions: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     state: Mutex<State>,
+    prompts: Arc<AsyncMutex<()>>,
+    cancel_epoch: AtomicU64,
 }
 struct Bridge {
+    protocol: AgentProtocol,
+    insertions: Mutex<HashMap<(String, String), Insertion>>,
     form: AtomicBool,
     terminal_output: AtomicBool,
     terminal_output_delta: AtomicBool,
@@ -378,7 +383,7 @@ impl TailWorker {
             stop: tokio::sync::Notify::new(),
         })
     }
-    fn poll_once(&self, cx: &ConnectionTo<Client>, to_end: bool) -> Result<()> {
+    fn poll_once(&self, cx: &AgentConnection, to_end: bool) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
         let mut st = self.state.lock().unwrap();
         if st.stopped && !to_end {
@@ -437,7 +442,7 @@ impl TailWorker {
         }
         Ok(())
     }
-    fn finish(&self, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn finish(&self, cx: &AgentConnection) -> Result<()> {
         self.state.lock().unwrap().stopped = true;
         self.stop.notify_waiters();
         self.poll_once(cx, true)
@@ -508,6 +513,12 @@ fn compute_task_output_delta(
     Some((output.to_owned(), true))
 }
 
+/// Idempotency belongs to the ACP conversation, not a particular native turn.
+struct Insertion {
+    prompt: Value,
+    response: tokio::sync::watch::Sender<Option<Result<Value>>>,
+}
+
 impl Session {
     async fn write(&self, value: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
@@ -570,12 +581,7 @@ impl Session {
         let _ = child.wait().await;
     }
 
-    async fn read(
-        self: Arc<Self>,
-        output: ChildStdout,
-        cx: ConnectionTo<Client>,
-        bridge: Arc<Bridge>,
-    ) {
+    async fn read(self: Arc<Self>, output: ChildStdout, cx: AgentConnection, bridge: Arc<Bridge>) {
         let mut lines = BufReader::new(output).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -672,6 +678,13 @@ impl Session {
             error.message = format!(
                 "Claude Code exited during this turn{status}. It was not retried; resume the session and check the last tool result before continuing."
             );
+            if cx.is_v2() {
+                let _ = update(
+                    &cx,
+                    &self.id,
+                    json!({"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":error}),
+                );
+            }
             let _ = turn.done.send(Err(error));
         }
         if unexpected {
@@ -684,7 +697,7 @@ impl Session {
     }
 
     /// Present a CLI request (permission, question, MCP form) to the ACP client.
-    async fn answer(&self, r: &Value, cx: &ConnectionTo<Client>, bridge: &Bridge) -> Result<Value> {
+    async fn answer(&self, r: &Value, cx: &AgentConnection, bridge: &Bridge) -> Result<Value> {
         match r["subtype"].as_str() {
             Some("can_use_tool") => {
                 let name = field(r, "tool_name")?;
@@ -793,7 +806,7 @@ impl Session {
         tool_id: &str,
         session: &str,
         interrupt_on_cancel: bool,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
     ) -> Result<Value> {
         let questions: Vec<&Value> = input["questions"]
             .as_array()
@@ -918,7 +931,7 @@ impl Session {
         let s = self.state.lock().unwrap();
         model_info(&s).is_some_and(|m| m["supportsAutoMode"] == true)
     }
-    fn set_mode_state(&self, mode: &str, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn set_mode_state(&self, mode: &str, cx: &AgentConnection) -> Result<()> {
         let options = {
             let mut s = self.state.lock().unwrap();
             if s.mode == mode {
@@ -938,7 +951,7 @@ impl Session {
             json!({"sessionUpdate":"config_option_update","configOptions":options}),
         )
     }
-    fn warn_failed_mcp(&self, servers: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn warn_failed_mcp(&self, servers: &Value, cx: &AgentConnection) -> Result<()> {
         let Some(servers) = servers.as_array() else {
             return Ok(());
         };
@@ -961,12 +974,12 @@ impl Session {
             update(
                 cx,
                 &self.id,
-                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":lines.concat()}}),
+                json!({"sessionUpdate":"agent_message_chunk","messageId":uuid::Uuid::new_v4().to_string(),"content":{"type":"text","text":lines.concat()}}),
             )?;
         }
         Ok(())
     }
-    fn usage(&self, cx: &ConnectionTo<Client>, extra: Value) -> Result<()> {
+    fn usage(&self, cx: &AgentConnection, extra: Value) -> Result<()> {
         let event = {
             let s = self.state.lock().unwrap();
             let mut event =
@@ -992,13 +1005,7 @@ impl Session {
         update(cx, &self.id, event)
     }
     /// Upsert compaction `id`; `patch` adds summary, error or `_meta`.
-    fn compaction(
-        &self,
-        id: &str,
-        status: &str,
-        patch: Value,
-        cx: &ConnectionTo<Client>,
-    ) -> Result<()> {
+    fn compaction(&self, id: &str, status: &str, patch: Value, cx: &AgentConnection) -> Result<()> {
         let mut event =
             json!({"sessionUpdate":"compaction_update","compactionId":id,"status":status});
         event
@@ -1008,7 +1015,7 @@ impl Session {
         update(cx, &self.id, event)
     }
     /// Claude reports a compaction as statuses, then a boundary, then its summary message.
-    fn compaction_status(&self, v: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn compaction_status(&self, v: &Value, cx: &AgentConnection) -> Result<()> {
         if v["status"] == "compacting" {
             // Automatic compaction repeats the status as its summary streams.
             let started = {
@@ -1033,7 +1040,7 @@ impl Session {
         }
         Ok(())
     }
-    fn publish_plan(&self, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn publish_plan(&self, cx: &AgentConnection) -> Result<()> {
         let entries: Vec<Value> = self
             .state
             .lock()
@@ -1057,12 +1064,7 @@ impl Session {
     }
 
     /// Translate one stream-json message into ACP session updates.
-    fn event(
-        self: &Arc<Self>,
-        v: &Value,
-        cx: &ConnectionTo<Client>,
-        bridge: &Bridge,
-    ) -> Result<()> {
+    fn event(self: &Arc<Self>, v: &Value, cx: &AgentConnection, bridge: &Bridge) -> Result<()> {
         let id = &self.id;
         let parent = v["parent_tool_use_id"].as_str();
         match v["type"].as_str() {
@@ -1215,6 +1217,9 @@ impl Session {
                             _ => false,
                         }
                     };
+                    if v["state"] == "running" && self.state.lock().unwrap().turn.is_none() {
+                        cx.state(id, "running", None)?;
+                    }
                     if settle {
                         self.settle(cx)?;
                     }
@@ -1401,7 +1406,7 @@ impl Session {
         &self,
         block: &Value,
         parent: Option<&str>,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         bridge: &Bridge,
     ) -> Result<()> {
         let tool_id = block["id"].as_str().unwrap_or_default();
@@ -1471,7 +1476,7 @@ impl Session {
         &self,
         block: &Value,
         structured: &Value,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         bridge: &Bridge,
         replaying: bool,
     ) -> Result<()> {
@@ -1568,7 +1573,7 @@ impl Session {
         Ok(())
     }
 
-    fn finish(&self, v: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn finish(&self, v: &Value, cx: &AgentConnection) -> Result<()> {
         let (cancelled, delivered, last_error) = {
             let mut s = self.state.lock().unwrap();
             let model = s.last_model.clone();
@@ -1669,7 +1674,7 @@ impl Session {
     }
 
     /// End the prompt: close what never finished and report the latest outcome.
-    fn settle(&self, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn settle(&self, cx: &AgentConnection) -> Result<()> {
         let (turn, open, agents) = {
             let mut s = self.state.lock().unwrap();
             let agents: Vec<String> = s
@@ -1725,7 +1730,20 @@ impl Session {
                 Some(outcome) => outcome,
                 None => Ok(json!({"stopReason":"end_turn"})),
             };
+            if cx.is_v2() {
+                let mut event = json!({"sessionUpdate":"state_update","state":"idle"});
+                match &outcome {
+                    Ok(value) => event["stopReason"] = value["stopReason"].clone(),
+                    Err(error) => {
+                        event["stopReason"] = json!("error");
+                        event["error"] = serde_json::to_value(error)?;
+                    }
+                }
+                update(cx, &self.id, event)?;
+            }
             let _ = turn.done.send(outcome);
+        } else {
+            cx.state(&self.id, "idle", Some("end_turn"))?;
         }
         Ok(())
     }
@@ -1734,7 +1752,7 @@ impl Session {
     fn with_job(
         &self,
         task: &str,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         change: impl FnOnce(&mut Job) -> Vec<Value>,
     ) -> Result<()> {
         let (owner, updates) = {
@@ -1752,7 +1770,7 @@ impl Session {
     }
     /// Record a background task other than a subagent, and announce it once it runs
     /// in the background. Monitor tasks only feed the model, so they stay hidden.
-    fn job_started(&self, v: &Value, cx: &ConnectionTo<Client>, bridge: &Bridge) -> Result<()> {
+    fn job_started(&self, v: &Value, cx: &AgentConnection, bridge: &Bridge) -> Result<()> {
         let kind = v["task_type"].as_str();
         let Some(task) = nonblank(&v["task_id"]) else {
             return Ok(());
@@ -1803,7 +1821,7 @@ impl Session {
         }
         Ok(())
     }
-    fn job_progress(&self, v: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn job_progress(&self, v: &Value, cx: &AgentConnection) -> Result<()> {
         let task = v["task_id"].as_str().unwrap_or_default();
         self.with_job(task, cx, |job| {
             if !job.announced || terminal(&job.state) {
@@ -1837,7 +1855,7 @@ impl Session {
         })
     }
     /// `task_updated`: a task moved to the background, paused, resumed or ended.
-    fn job_patch(&self, v: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn job_patch(&self, v: &Value, cx: &AgentConnection) -> Result<()> {
         let task = v["task_id"].as_str().unwrap_or_default();
         let patch = &v["patch"];
         let state = patch["status"].as_str().and_then(job_state);
@@ -1866,7 +1884,7 @@ impl Session {
     }
     /// `background_tasks_changed` lists every live background task: a known task in
     /// it went to the background, and an announced task missing from it has ended.
-    fn jobs_level(&self, v: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn jobs_level(&self, v: &Value, cx: &AgentConnection) -> Result<()> {
         let live: HashSet<&str> = v["tasks"]
             .as_array()
             .into_iter()
@@ -1905,7 +1923,7 @@ impl Session {
         state: &str,
         summary: Option<&str>,
         level: bool,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
     ) -> Result<()> {
         self.with_job(task, cx, |job| {
             if terminal(&job.state) && (level || !job.by_level) {
@@ -1921,7 +1939,7 @@ impl Session {
         })
     }
     /// The CLI is going away, and its background tasks with it.
-    fn end_jobs(&self, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn end_jobs(&self, cx: &AgentConnection) -> Result<()> {
         let live: Vec<String> = {
             let s = self.state.lock().unwrap();
             s.jobs
@@ -1946,7 +1964,7 @@ impl Session {
         }
         Ok(())
     }
-    fn spawn_tail_worker(worker: Arc<TailWorker>, cx: ConnectionTo<Client>) {
+    fn spawn_tail_worker(worker: Arc<TailWorker>, cx: AgentConnection) {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1962,12 +1980,7 @@ impl Session {
             }
         });
     }
-    fn start_command_streams(
-        self: &Arc<Self>,
-        v: &Value,
-        cx: &ConnectionTo<Client>,
-        bridge: &Bridge,
-    ) {
+    fn start_command_streams(self: &Arc<Self>, v: &Value, cx: &AgentConnection, bridge: &Bridge) {
         if v["task_type"] != "local_bash" {
             return;
         }
@@ -2110,7 +2123,7 @@ impl Session {
         tool: &Value,
         tool_id: &str,
         output_path: Option<String>,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
     ) {
         let spawn = {
             let mut s = self.state.lock().unwrap();
@@ -2145,7 +2158,7 @@ impl Session {
             Self::spawn_tail_worker(worker, cx.clone());
         }
     }
-    fn attach_tail_output(&self, task: &str, path: &str, cx: &ConnectionTo<Client>) {
+    fn attach_tail_output(&self, task: &str, path: &str, cx: &AgentConnection) {
         let spawn = {
             let mut s = self.state.lock().unwrap();
             let Some(entry) = s.bg_tails.get_mut(task) else {
@@ -2171,7 +2184,7 @@ impl Session {
             Self::spawn_tail_worker(worker, cx.clone());
         }
     }
-    fn reconcile_tails(&self, v: &Value, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn reconcile_tails(&self, v: &Value, cx: &AgentConnection) -> Result<()> {
         let live: HashSet<&str> = v["tasks"]
             .as_array()
             .into_iter()
@@ -2196,7 +2209,7 @@ impl Session {
         &self,
         task: &str,
         output_file: Option<&str>,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
     ) -> Result<()> {
         let tail = {
             let mut s = self.state.lock().unwrap();
@@ -2244,7 +2257,7 @@ impl Session {
         tool_id: &str,
         block: &Value,
         structured: &Value,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         bridge: &Bridge,
     ) -> Result<bool> {
         if !bridge.async_tasks.load(Ordering::Relaxed)
@@ -2302,7 +2315,7 @@ impl Session {
         Ok(backgrounded)
     }
 
-    fn agent_text(&self, parent: &str, text: &str, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn agent_text(&self, parent: &str, text: &str, cx: &AgentConnection) -> Result<()> {
         let known = {
             let mut s = self.state.lock().unwrap();
             s.agents.get_mut(parent).map(|a| {
@@ -2318,7 +2331,7 @@ impl Session {
         }
     }
     /// The Agent tool card: its prompt, then what the subagent has said so far.
-    fn agent_card(&self, id: &str, status: &str, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn agent_card(&self, id: &str, status: &str, cx: &AgentConnection) -> Result<()> {
         let (owner, content): (String, Vec<Value>) = {
             let s = self.state.lock().unwrap();
             let Some(agent) = s.agents.get(id) else {
@@ -2346,7 +2359,7 @@ impl Session {
         task: &str,
         title: Option<&str>,
         prompt: Option<&str>,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
     ) -> Result<bool> {
         let announcement = {
             let mut s = self.state.lock().unwrap();
@@ -2363,10 +2376,11 @@ impl Session {
             return Ok(false);
         };
         update(cx, &owner, announcement)?;
+        cx.state(task, "running", None)?;
         Ok(true)
     }
     /// Report a native child session idle once; it stays a readable tab.
-    fn end_child(&self, tool: &str, stop: &str, cx: &ConnectionTo<Client>) -> Result<()> {
+    fn end_child(&self, tool: &str, stop: &str, cx: &AgentConnection) -> Result<()> {
         let ended = {
             let mut s = self.state.lock().unwrap();
             s.agents.get_mut(tool).and_then(|a| {
@@ -2379,11 +2393,14 @@ impl Session {
             })
         };
         match ended {
-            Some((owner, child)) => update(
-                cx,
-                &owner,
-                json!({"sessionUpdate":"subagent_update","sessionId":child,"state":{"state":"idle","stopReason":stop}}),
-            ),
+            Some((owner, child)) => {
+                cx.state(&child, "idle", Some(stop))?;
+                update(
+                    cx,
+                    &owner,
+                    json!({"sessionUpdate":"subagent_update","sessionId":child,"state":{"state":"idle","stopReason":stop}}),
+                )
+            }
             None => Ok(()),
         }
     }
@@ -2404,6 +2421,9 @@ impl Bridge {
     fn session(&self, p: &Value) -> Result<Arc<Session>> {
         let id = field(p, "sessionId")?;
         if let Some(session) = self.sessions.lock().unwrap().get(id).cloned() {
+            if self.protocol.version() == 2 && session.state.lock().unwrap().closed {
+                return Err(Error::resource_not_found(Some(id.to_owned())));
+            }
             return Ok(session);
         }
         if self.is_subagent(id) {
@@ -2412,35 +2432,114 @@ impl Bridge {
         Err(Error::resource_not_found(Some(id.to_owned())))
     }
 
+    async fn dispatch(
+        self: &Arc<Self>,
+        method: &str,
+        p: Value,
+        cx: &AgentConnection,
+    ) -> Result<Value> {
+        if !cx.is_v2() || method != "session/prompt" || p["idempotencyKey"].is_null() {
+            return self.request(method, p, cx).await;
+        }
+        let id = field(&p, "sessionId")?.to_owned();
+        let key = field(&p, "idempotencyKey")?.to_owned();
+        // Idempotency never reactivates a closed or deleted session.
+        self.session(&p)?;
+        let (sender, mut receiver, first) = {
+            let mut insertions = self.insertions.lock().unwrap();
+            match insertions.entry((id.clone(), key.clone())) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    if entry.get().prompt != p["prompt"] {
+                        return Err(invalid(
+                            "Idempotency key was already used for another prompt",
+                        ));
+                    }
+                    let sender = entry.get().response.clone();
+                    (sender.clone(), sender.subscribe(), false)
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    entry.insert(Insertion {
+                        prompt: p["prompt"].clone(),
+                        response: sender.clone(),
+                    });
+                    (sender, receiver, true)
+                }
+            }
+        };
+        if first {
+            let result = self.request(method, p, cx).await;
+            sender.send_replace(Some(result.clone()));
+            // Rejections before insertion may be corrected and retried.
+            if result.is_err() {
+                self.insertions.lock().unwrap().remove(&(id, key));
+            }
+            result
+        } else {
+            loop {
+                if let Some(result) = receiver.borrow_and_update().clone() {
+                    return result;
+                }
+                receiver
+                    .changed()
+                    .await
+                    .map_err(|_| failure("Prompt insertion interrupted"))?;
+            }
+        }
+    }
+
     async fn request(
         self: &Arc<Self>,
         method: &str,
         p: Value,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
     ) -> Result<Value> {
+        if method != "initialize" && self.protocol.version() == 0 {
+            return Err(invalid("Initialize the ACP connection first"));
+        }
+        if cx.is_v2()
+            && matches!(
+                method,
+                "session/load" | "session/set_mode" | "authenticate" | "session/fork"
+            )
+        {
+            return Err(Error::method_not_found());
+        }
         match method {
             "initialize" => {
-                if p["protocolVersion"] != 1 {
-                    return Err(invalid("Only ACP v1 is supported"));
-                }
-                let caps = &p["clientCapabilities"];
+                let version = self.protocol.negotiate(&p)?;
+                let v2 = version == 2;
+                let caps = &p[if v2 {
+                    "capabilities"
+                } else {
+                    "clientCapabilities"
+                }];
                 self.form
                     .store(caps["elicitation"]["form"].is_object(), Ordering::Relaxed);
-                self.terminal_output
-                    .store(caps["_meta"]["terminal_output"] == true, Ordering::Relaxed);
+                self.terminal_output.store(
+                    caps["_meta"]["terminal_output"] == true && !v2,
+                    Ordering::Relaxed,
+                );
                 self.terminal_output_delta.store(
-                    caps["_meta"]["terminal_output_delta"] == true,
+                    caps["_meta"]["terminal_output_delta"] == true && !v2,
                     Ordering::Relaxed,
                 );
                 self.subagents
-                    .store(caps["subagents"].is_object(), Ordering::Relaxed);
-                self.compaction
-                    .store(caps["session"]["compaction"].is_object(), Ordering::Relaxed);
+                    .store(v2 || caps["subagents"].is_object(), Ordering::Relaxed);
+                self.compaction.store(
+                    v2 || caps["session"]["compaction"].is_object(),
+                    Ordering::Relaxed,
+                );
                 let air = &caps["_meta"]["jetbrains"]["air"];
                 let async_tasks = air["version"].as_u64().is_some_and(|v| v >= 1)
                     && air["capabilities"]
                         .as_array()
                         .is_some_and(|c| c.iter().any(|c| c == "asyncTasks"));
+                let async_tasks = if v2 {
+                    caps["_meta"]["agentworks"]["asyncTasks"] == 1
+                } else {
+                    async_tasks
+                };
                 self.async_tasks.store(async_tasks, Ordering::Relaxed);
                 let mut response = json!({"protocolVersion":1,"agentInfo":{"name":"agentworks-claude-acp","title":"Claude Agent","version":env!("CARGO_PKG_VERSION")},
                     "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true},
@@ -2449,6 +2548,13 @@ impl Bridge {
                 if async_tasks {
                     response["_meta"] =
                         json!({"jetbrains":{"air":{"version":1,"capabilities":["asyncTasks"]}}});
+                }
+                if v2 {
+                    response = json!({"protocolVersion":2,"info":response["agentInfo"],
+                        "capabilities":{"session":{"prompt":{"image":{},"embeddedContext":{}},"mcp":{"stdio":{},"http":{}},"delete":{},"additionalDirectories":{},"systemPrompt":{"mode":{"override":{}}}}},"authMethods":[]});
+                    if async_tasks {
+                        response["_meta"] = json!({"agentworks":{"asyncTasks":1}});
+                    }
                 }
                 Ok(response)
             }
@@ -2462,25 +2568,46 @@ impl Bridge {
                 let id = field(&p, "sessionId")?;
                 let live = self.sessions.lock().unwrap().get(id).cloned();
                 if let Some(live) = live {
+                    live.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+                    if cx.is_v2() {
+                        live.state.lock().unwrap().closed = true;
+                    }
                     if live.busy() {
-                        return Err(invalid(
-                            "Cancel the active turn before closing or deleting its session",
-                        ));
+                        if !cx.is_v2() {
+                            return Err(invalid(
+                                "Cancel the active turn before closing or deleting its session",
+                            ));
+                        }
+                        if let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
+                            turn.cancelled = true;
+                        }
+                        live.control("interrupt", json!({})).await?;
+                        let _drained =
+                            tokio::time::timeout(Duration::from_secs(5), live.prompts.lock())
+                                .await
+                                .map_err(|_| failure("Claude did not finish cancellation"))?;
                     }
                     self.sessions.lock().unwrap().remove(id);
                     let _ = live.end_jobs(cx);
                     live.kill().await;
                 }
-                if method == "session/delete"
-                    && let Some(path) = find_transcript(id)
-                {
-                    std::fs::remove_file(&path).map_err(failure)?;
-                    let _ = std::fs::remove_dir_all(path.with_extension(""));
+                if method == "session/delete" {
+                    self.insertions
+                        .lock()
+                        .unwrap()
+                        .retain(|(session, _), _| session != id);
+                    if let Some(path) = find_transcript(id) {
+                        std::fs::remove_file(&path).map_err(failure)?;
+                        let _ = std::fs::remove_dir_all(path.with_extension(""));
+                    }
                 }
                 Ok(json!({}))
             }
             "session/list" => list_sessions(p["cwd"].as_str(), p["cursor"].as_str()),
             "session/set_config_option" | "session/set_mode" => {
+                if cx.is_v2() && p["type"] != "id" {
+                    return Err(invalid("Claude config options require type id"));
+                }
                 let s = self.session(&p)?;
                 let (key, value) = if method == "session/set_mode" {
                     ("mode", p["modeId"].clone())
@@ -2579,6 +2706,17 @@ impl Bridge {
             "session/prompt" => {
                 let s = self.session(&p)?;
                 let content = prompt_content(&p["prompt"])?;
+                let epoch = p["_agentworksCancelEpoch"]
+                    .as_u64()
+                    .unwrap_or_else(|| s.cancel_epoch.load(Ordering::SeqCst));
+                let serial = if cx.is_v2() {
+                    Some(s.prompts.clone().lock_owned().await)
+                } else {
+                    None
+                };
+                if epoch != s.cancel_epoch.load(Ordering::SeqCst) {
+                    return Err(Error::request_cancelled());
+                }
                 let (tx, rx) = oneshot::channel();
                 {
                     let mut st = s.state.lock().unwrap();
@@ -2597,13 +2735,41 @@ impl Bridge {
                     st.delivered = false;
                     st.last_error = None;
                 }
-                let sent = s.write(json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null,"session_id":s.id,"origin":{"kind":"human"}})).await;
+                let message_id = uuid::Uuid::new_v4().to_string();
+                if cx.is_v2() {
+                    update(
+                        cx,
+                        &s.id,
+                        json!({"sessionUpdate":"user_message","messageId":message_id,"content":p["prompt"]}),
+                    )?;
+                    cx.state(&s.id, "running", None)?;
+                }
+                let sent = s.write(json!({"type":"user","uuid":message_id,"message":{"role":"user","content":content},"parent_tool_use_id":null,"session_id":s.id,"origin":{"kind":"human"}})).await;
                 if let Err(e) = sent {
                     s.state.lock().unwrap().turn = None;
+                    if cx.is_v2() {
+                        update(
+                            cx,
+                            &s.id,
+                            json!({"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":serde_json::to_value(&e)?}),
+                        )?;
+                        return Ok(json!({"messageId":message_id}));
+                    }
                     return Err(e);
                 }
-                rx.await.map_err(|_| failure("Claude turn disconnected"))?
+                if cx.is_v2() {
+                    // Keep the queue lock until native completion, independently
+                    // of the acceptance response's lifetime.
+                    tokio::spawn(async move {
+                        let _serial = serial;
+                        let _ = rx.await;
+                    });
+                    Ok(json!({"messageId":message_id}))
+                } else {
+                    rx.await.map_err(|_| failure("Claude turn disconnected"))?
+                }
             }
+
             "_session/async_task/stop" => {
                 let s = self.session(&p)?;
                 let task = field(&p, "asyncTaskId")?.to_owned();
@@ -2631,12 +2797,16 @@ impl Bridge {
         }
     }
 
-    async fn open(
-        self: &Arc<Self>,
-        method: &str,
-        p: Value,
-        cx: &ConnectionTo<Client>,
-    ) -> Result<Value> {
+    async fn open(self: &Arc<Self>, method: &str, p: Value, cx: &AgentConnection) -> Result<Value> {
+        if cx.is_v2()
+            && method == "session/resume"
+            && !p["replayFrom"].is_null()
+            && p["replayFrom"] != json!({"type":"start"})
+        {
+            return Err(invalid("Only replayFrom start is supported"));
+        }
+        let replay_requested = method == "session/load"
+            || (cx.is_v2() && method == "session/resume" && p["replayFrom"].is_object());
         let roots = workspace_roots(&p)?;
         let cwd = roots[0].clone();
         if !Path::new(&cwd).is_dir() {
@@ -2660,12 +2830,13 @@ impl Bridge {
                 }
                 let live = self.sessions.lock().unwrap().get(&id).cloned();
                 if let Some(live) = live {
-                    if live.busy() {
-                        return Err(invalid("Cannot load an active session"));
+                    if live.busy() && !cx.is_v2() {
+                        return Err(invalid("Cannot replay an active session"));
                     }
-                    if method == "session/load" {
+                    if replay_requested {
                         replay(&live, cx, self)?;
                     }
+                    cx.state(&live.id, &cx.current_state(&live.id), None)?;
                     return Ok(session_response(&live));
                 }
                 if !project_dir(&cwd).join(format!("{id}.jsonl")).is_file()
@@ -2732,11 +2903,13 @@ impl Bridge {
         let session = Arc::new(Session {
             id: id.clone(),
             cwd: cwd.clone(),
-            input: AsyncMutex::new(child.stdin.take().unwrap()),
-            child: AsyncMutex::new(child),
+            input: Arc::new(AsyncMutex::new(child.stdin.take().unwrap())),
+            child: Arc::new(AsyncMutex::new(child)),
             next: AtomicU64::new(1),
             pending: Mutex::default(),
             questions: Mutex::default(),
+            prompts: Arc::new(AsyncMutex::new(())),
+            cancel_epoch: AtomicU64::new(0),
             state: Mutex::new(State {
                 allow_bypass,
                 effort: "default".into(),
@@ -2792,8 +2965,11 @@ impl Bridge {
             .unwrap()
             .insert(id.clone(), session.clone());
         session.refresh_window();
-        if method == "session/load" {
+        if replay_requested {
             replay(&session, cx, self)?;
+        }
+        if method == "session/resume" {
+            cx.state(&id, "idle", None)?;
         }
         session.warn_failed_mcp(&init["mcp_servers"], cx)?;
         let available = {
@@ -2801,6 +2977,7 @@ impl Bridge {
             st.commands = init["commands"].as_array().cloned().unwrap_or_default();
             commands(&st.commands, &st.terminal_commands)
         };
+
         update(
             cx,
             &id,
@@ -3514,7 +3691,40 @@ fn chain<'a>(entries: &'a [Value], leaf: Option<&'a Value>) -> Vec<&'a Value> {
     out
 }
 
-fn replay(s: &Session, cx: &ConnectionTo<Client>, bridge: &Bridge) -> Result<()> {
+fn replay(s: &Session, cx: &AgentConnection, bridge: &Bridge) -> Result<()> {
+    if cx.is_v2() {
+        let gate = cx.replay(&s.id)?;
+        let state = {
+            let live = s.state.lock().unwrap();
+            State {
+                models: live.models.clone(),
+                model: live.model.clone(),
+                mode: live.mode.clone(),
+                effort: live.effort.clone(),
+                allow_bypass: live.allow_bypass,
+                size: live.size,
+                ..Default::default()
+            }
+        };
+        let history = Session {
+            id: s.id.clone(),
+            cwd: s.cwd.clone(),
+            input: s.input.clone(),
+            child: s.child.clone(),
+            next: AtomicU64::new(1),
+            pending: Mutex::default(),
+            questions: Mutex::default(),
+            state: Mutex::new(state),
+            prompts: s.prompts.clone(),
+            cancel_epoch: AtomicU64::new(0),
+        };
+        replay_history(&history, &gate, bridge)?;
+        gate.finish()?;
+        return Ok(());
+    }
+    replay_history(s, cx, bridge)
+}
+fn replay_history(s: &Session, cx: &AgentConnection, bridge: &Bridge) -> Result<()> {
     let Some(path) = find_transcript(&s.id) else {
         return Ok(());
     };
@@ -3597,7 +3807,7 @@ fn replay_entries(
     entries: &[&Value],
     parent: Option<&str>,
     agents: &HashMap<String, (String, Value, PathBuf)>,
-    cx: &ConnectionTo<Client>,
+    cx: &AgentConnection,
     bridge: &Bridge,
 ) -> Result<()> {
     let target = s.route(parent);
@@ -3958,6 +4168,8 @@ fn rfc3339(time: std::time::SystemTime) -> String {
 /// Run as a separate stdio process; stdout is reserved for ACP.
 pub async fn run() -> Result<()> {
     let bridge = Arc::new(Bridge {
+        protocol: AgentProtocol::default(),
+        insertions: Mutex::default(),
         form: AtomicBool::new(false),
         terminal_output: AtomicBool::new(false),
         terminal_output_delta: AtomicBool::new(false),
@@ -3968,30 +4180,78 @@ pub async fn run() -> Result<()> {
         exited: tokio::sync::Notify::new(),
         exit_reason: Mutex::default(),
     });
+    let result = Agent
+        .protocol_router()
+        .with_v1(protocol_agent(bridge.clone(), false))
+        .with_v2(protocol_agent(bridge.clone(), true))
+        .connect_to(Stdio::new())
+        .await;
+    let sessions: Vec<_> = bridge
+        .sessions
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, s)| s)
+        .collect();
+    for session in sessions {
+        session.kill().await;
+    }
+    result
+}
+
+fn protocol_agent(bridge: Arc<Bridge>, v2: bool) -> impl ConnectTo<Client> {
     let requests = bridge.clone();
     let watcher = bridge.clone();
     let notifications = bridge.clone();
-    let result = Agent
-        .builder()
+    let builder = Agent.builder();
+    let builder = if v2 {
+        builder.with_v2_protocol_guard()
+    } else {
+        builder
+    };
+    builder
         .name("agentworks-claude-acp")
         .on_receive_request(
-            async move |request: UntypedMessage, responder, cx| {
+            async move |mut request: UntypedMessage, responder, cx| {
                 let bridge = requests.clone();
-                let client = cx.clone();
+                // Capture cancellation generation in receive order, before any
+                // spawned prompt task can be delayed behind a later cancel.
+                if request.method == "session/prompt"
+                    && bridge.protocol.version() == 2
+                    && let Ok(session) = bridge.session(&request.params)
+                {
+                    request.params["_agentworksCancelEpoch"] =
+                        json!(session.cancel_epoch.load(Ordering::SeqCst));
+                }
+                let client = AgentConnection::new(cx.clone(), bridge.protocol.clone());
                 cx.spawn(async move {
-                    responder.respond_with_result(
-                        bridge
-                            .request(&request.method, request.params, &client)
-                            .await,
-                    )
+                    let result = bridge
+                        .dispatch(&request.method, request.params, &client)
+                        .await
+                        .map(|mut value| {
+                            if client.is_v2() {
+                                wire::config(&mut value, true);
+                                if let Some(object) = value.as_object_mut() {
+                                    object.remove("modes");
+                                }
+                            }
+                            value
+                        });
+                    responder.respond_with_result(result)
                 })
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
             async move |notification: UntypedMessage, cx| {
+                if notifications.protocol.version() == 0 {
+                    return Ok(());
+                }
                 if notification.method == "session/cancel" {
                     // Snapshot at receipt so an idle cancel cannot interrupt a later prompt.
+                    if let Ok(session) = notifications.session(&notification.params) {
+                        session.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+                    }
                     let live = notifications
                         .session(&notification.params)
                         .ok()
@@ -4013,7 +4273,7 @@ pub async fn run() -> Result<()> {
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .connect_with(Stdio::new(), move |cx: ConnectionTo<Client>| async move {
+        .with_spawned(move |cx: ConnectionTo<Client>| async move {
             tokio::select! {
                 _ = cx.incoming_closed() => Ok(()),
                 _ = watcher.exited.notified() => {
@@ -4023,18 +4283,6 @@ pub async fn run() -> Result<()> {
                 }
             }
         })
-        .await;
-    let sessions: Vec<_> = bridge
-        .sessions
-        .lock()
-        .unwrap()
-        .drain()
-        .map(|(_, s)| s)
-        .collect();
-    for session in sessions {
-        session.kill().await;
-    }
-    result
 }
 
 #[cfg(test)]

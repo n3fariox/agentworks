@@ -108,7 +108,7 @@ def harness():
             # Like Claude Code, persist the conversation once it has a prompt.
             project_dir(os.getcwd()).mkdir(parents=True, exist_ok=True)
             with open(project_dir(os.getcwd()) / f"{session}.jsonl", "a") as transcript:
-                transcript.write(json.dumps(dict(type="user", uuid=f"u-{time.time_ns()}", parentUuid=None, sessionId=session, cwd=os.getcwd(), isSidechain=False, message=v["message"])) + "\n")
+                transcript.write(json.dumps(dict(type="user", uuid=v.get("uuid", f"u-{time.time_ns()}"), parentUuid=None, sessionId=session, cwd=os.getcwd(), isSidechain=False, message=v["message"])) + "\n")
             if prompt == "exit":
                 sys.exit(0)
             if states:
@@ -328,7 +328,7 @@ def subagent_history(config, cwd, session="33333333-3333-4333-8333-333333333333"
     return session
 
 
-class BridgeTests(unittest.TestCase):
+class BridgeFixture(unittest.TestCase):
     def setUp(self):
         root = Path(__file__).resolve().parents[1]
         binary = os.environ.get("CLAUDE_ACP_TEST_BIN", str(root / "target/debug/agentworks-claude-acp"))
@@ -349,10 +349,15 @@ class BridgeTests(unittest.TestCase):
             self.messages.put(None)
 
         threading.Thread(target=read, daemon=True).start()
-        init = self.call("initialize", dict(protocolVersion=1, clientCapabilities=dict(elicitation=dict(form={}), session=dict(compaction={}), _meta=dict(terminal_output=True, terminal_output_delta=True))))
-        caps = init["agentCapabilities"]
-        self.assertTrue(caps["loadSession"])
-        self.assertTrue(all(k in caps["sessionCapabilities"] for k in ["resume", "fork", "list", "close", "delete"]))
+        if getattr(self, "protocol_version", 1) == 2:
+            init = self.call("initialize", dict(protocolVersion=2, info=dict(name="wire-test", version="1"), capabilities=dict(elicitation=dict(form={}), _meta=dict(agentworks=dict(asyncTasks=1)))))
+            self.assertEqual(init["protocolVersion"], 2)
+            self.assertIn("session", init["capabilities"])
+        else:
+            init = self.call("initialize", dict(protocolVersion=1, clientCapabilities=dict(elicitation=dict(form={}), session=dict(compaction={}), _meta=dict(terminal_output=True, terminal_output_delta=True))))
+            caps = init["agentCapabilities"]
+            self.assertTrue(caps["loadSession"])
+            self.assertTrue(all(k in caps["sessionCapabilities"] for k in ["resume", "fork", "list", "close", "delete"]))
 
     def close(self):
         try:
@@ -420,6 +425,7 @@ class BridgeTests(unittest.TestCase):
         (directory / f"{session}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         return directory / f"{session}.jsonl"
 
+class BridgeTests(BridgeFixture):
     def test_streaming_usage_and_commands(self):
         options = self.session()["configOptions"]
         self.assertEqual([o["id"] for o in options], ["mode", "model", "effort"])
@@ -894,6 +900,117 @@ class BridgeTests(unittest.TestCase):
         self.prompt("term-cmds")
         updated = [c["name"] for c in self.updates("available_commands_update")[-1]["availableCommands"]]
         self.assertEqual(updated, ["usage", "cost", "todos"])
+
+
+class V2Tests(BridgeFixture):
+    protocol_version = 2
+
+    def permission(self):
+        # Updates and interactive requests may precede the prompt acknowledgment.
+        return next((v for v in reversed(self.seen) if v.get("method") == "session/request_permission"), None) or self.until(lambda v: v.get("method") == "session/request_permission")
+
+    def idle(self):
+        match = lambda v: v.get("method") == "session/update" and v["params"].get("sessionId") == self.id and v["params"]["update"].get("sessionUpdate") == "state_update" and v["params"]["update"].get("state") == "idle"
+        item = next((v for v in reversed(self.seen) if match(v)), None) or self.until(match)
+        return item["params"]["update"]
+
+    def test_acceptance_is_separate_from_completion_and_cancel(self):
+        options = self.session()["configOptions"]
+        self.assertEqual([o["configId"] for o in options], ["mode", "model", "effort"])
+        self.call("session/set_config_option", dict(sessionId=self.id, configId="effort", type="id", value="high"))
+        accepted = self.prompt("wait")
+        self.assertIsInstance(accepted["messageId"], str)
+        self.assertNotIn("stopReason", accepted)
+        permission = self.permission()["params"]
+        self.assertEqual(permission["subject"]["type"], "tool_call")
+        self.assertIsInstance(permission["title"], str)
+        self.assertEqual(self.updates("user_message")[0]["messageId"], accepted["messageId"])
+        self.assertFalse(any(u.get("state") == "idle" for u in self.updates("state_update")))
+        self.send("session/cancel", dict(sessionId=self.id), request=False)
+        self.assertEqual(self.idle()["stopReason"], "cancelled")
+
+    def test_idempotent_retries_do_not_insert_twice(self):
+        self.session()
+        accepted = self.prompt("wait", idempotencyKey="first")
+        permission = self.permission()
+        duplicate = self.prompt("wait", idempotencyKey="first")
+        self.assertEqual(duplicate, accepted)
+        self.assertEqual(len(self.updates("user_message")), 1)
+        conflict = self.response(self.send("session/prompt", dict(sessionId=self.id, prompt=[dict(type="text", text="different")], idempotencyKey="first")))
+        self.assertEqual(conflict["error"]["code"], -32602)
+        self.send("session/cancel", dict(sessionId=self.id), request=False)
+        self.assertEqual(self.idle()["stopReason"], "cancelled")
+
+    def test_close_cancels_foreground_before_response(self):
+        self.session()
+        self.prompt("wait")
+        self.permission()
+        closed = self.call("session/close", dict(sessionId=self.id))
+        self.assertEqual(closed, {})
+        self.assertEqual(self.updates("state_update")[-1]["stopReason"], "cancelled")
+        self.assertIn("error", self.response(self.send("session/prompt", dict(sessionId=self.id, prompt=[dict(type="text", text="hello")]))))
+
+    def test_resume_replay_has_boundary_before_state_and_response(self):
+        self.write_transcript(transcript(cwd=self.cwd), cwd=self.cwd)
+        self.id = "11111111-1111-4111-8111-111111111111"
+        self.call("session/resume", dict(sessionId=self.id, cwd=self.cwd, replayFrom=dict(type="start")))
+        updates = self.updates()
+        boundary = next(i for i,u in enumerate(updates) if u["sessionUpdate"] == "replay_complete")
+        self.assertGreater(boundary, 0)
+        self.assertEqual(updates[boundary + 1]["sessionUpdate"], "state_update")
+        self.assertEqual(updates[boundary + 1]["state"], "idle")
+        self.assertEqual(len(self.updates("tool_call")), 0)
+        self.assertGreater(len(self.updates("tool_call_update")), 0)
+        unsupported = self.response(self.send("session/resume", dict(sessionId=self.id, cwd=self.cwd, replayFrom=dict(type="unrecognized"))))
+        self.assertEqual(unsupported["error"]["code"], -32602)
+
+    def test_cancel_discards_queued_uninserted_prompts(self):
+        self.session()
+        self.prompt("wait")
+        self.permission()
+        queued = self.send("session/prompt", dict(sessionId=self.id, prompt=[dict(type="text", text="hello")]))
+        self.send("session/cancel", dict(sessionId=self.id), request=False)
+        response = self.response(queued)
+        self.assertEqual(response["error"]["code"], -32800)
+        self.assertEqual(len(self.updates("user_message")), 1)
+
+    def test_resume_during_active_foreground_preserves_it(self):
+        self.session()
+        self.prompt("wait")
+        self.permission()
+        self.call("session/resume", dict(sessionId=self.id, cwd=self.cwd, replayFrom=dict(type="start")))
+        self.assertEqual(self.updates("state_update")[-1]["state"], "requires_action")
+        self.send("session/cancel", dict(sessionId=self.id), request=False)
+        self.assertEqual(self.idle()["stopReason"], "cancelled")
+
+    def test_background_extension_keeps_jobs_and_individual_stopping(self):
+        self.session()
+        self.prompt("background")
+        self.idle()
+        jobs = self.updates("_agentworks/async_task_spawned")
+        self.assertEqual([job["asyncTaskId"] for job in jobs], ["b1", "f1"])
+        result = self.call("_session/async_task/stop", dict(sessionId=self.id, asyncTaskId="b1"))
+        self.assertEqual(result, dict(stopped=True))
+        ended = self.updates("_agentworks/async_task_state_update")
+        self.assertEqual(ended[-1]["state"], "stopped")
+
+    def test_native_exit_after_acceptance_reports_idle_error(self):
+        self.session()
+        accepted = self.prompt("exit")
+        idle = next((u for u in self.updates("state_update") if u.get("state") == "idle"), None) or self.idle()
+        self.assertIsInstance(accepted["messageId"], str)
+        self.assertEqual(idle["stopReason"], "error")
+        self.assertEqual(idle["error"]["data"]["errorKind"], "transport_lost")
+        self.assertIn("not retried", idle["error"]["message"])
+
+    def test_errors_after_acceptance_are_idle_errors(self):
+        self.session()
+        accepted = self.prompt("limit")
+        # The state may already have arrived before a very fast acknowledgment.
+        idle = next((u for u in self.updates("state_update") if u.get("state") == "idle"), None) or self.idle()
+        self.assertIsInstance(accepted["messageId"], str)
+        self.assertEqual(idle["stopReason"], "error")
+        self.assertEqual(idle["error"]["data"]["errorKind"], "rate_limit")
 
 
 if __name__ == "__main__":

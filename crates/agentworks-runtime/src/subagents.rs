@@ -15,6 +15,8 @@ pub struct Notification {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Update {
+    /// Raw first: preserve unknown fields even on recognized variants.
+    Raw(Value),
     Current(Box<SessionUpdate>),
     Legacy(LegacyUpdate),
     Async(crate::async_tasks::Update),

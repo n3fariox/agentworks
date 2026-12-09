@@ -20,7 +20,7 @@ pub fn is_tool(event: &Value) -> bool {
     event["kind"] == "acp"
         && matches!(
             event["data"]["sessionUpdate"].as_str(),
-            Some("tool_call" | "tool_call_update")
+            Some("tool_call" | "tool_call_update" | "tool_call_content_chunk")
         )
 }
 

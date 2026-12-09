@@ -3,7 +3,9 @@ use crate::{ApiResult, App, Session, fail, session};
 use agent_client_protocol::schema::v1::{
     SessionConfigOptionValue, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
+#[cfg(test)]
 use agent_client_protocol::{Agent, ConnectionTo};
+use agentworks_runtime::acp::ClientConnection;
 use axum::{
     Json,
     extract::{Path, State},
@@ -90,7 +92,7 @@ pub fn publish(s: &Session, update: &Value) {
 }
 
 pub async fn select(
-    connection: &ConnectionTo<Agent>,
+    connection: &ClientConnection,
     session_id: &str,
     config: &Value,
     id: &str,
@@ -149,7 +151,7 @@ pub async fn select(
 /// Reapply saved additional settings only when the provider still advertises a
 /// compatible value. Each response can change the choices for the next setting.
 pub async fn restore(
-    connection: &ConnectionTo<Agent>,
+    connection: &ClientConnection,
     session_id: &str,
     mut config: Value,
     saved: &Value,
@@ -361,6 +363,7 @@ for line in sys.stdin:
         Client
             .builder()
             .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
+                let connection = ClientConnection::new(connection, Default::default());
                 connection
                     .send_request(agentworks_runtime::acp::initialize_request())
                     .block_task()

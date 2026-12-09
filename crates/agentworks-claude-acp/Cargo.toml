@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+agentworks-acp = { path = "../agentworks-acp" }
 agent-client-protocol = { workspace = true, features = ["stdio"] }
 libc.workspace = true
 serde_json.workspace = true

@@ -41,6 +41,14 @@ scripts/mise-cargo.sh --config 'build.build-dir=".cache/rust-build"' test --lock
 
 `--target-dir` alone does not override a configured `build.build-dir`.
 
+## ACP version compatibility
+
+`bazel test //crates/agentworks-acp:unit_test //crates/agentworks-claude-acp:protocol_test`
+checks the shared v2 boundary and the native Claude bridge against typed v1/v2
+SDK clients. `node --test tests/acp-v2.test.mjs` checks entity upserts and patches.
+See [Claude v2 Preview](RUST-CLAUDE-ACP.md#acp-v2-preview) for the rollout flag and
+native CLI wire/browser checks.
+
 ## Checks
 
 Use `mise exec --` before direct Cargo commands to select the pinned Rust and Zig toolchains. For example, `mise exec -- cargo test --locked`.

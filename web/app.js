@@ -1,3 +1,4 @@
+import {applyMessage,applyPlan,patchMetadata} from './acp-v2.js';
 import {createBackgroundJobs,jobResultLines} from './background-jobs.js';
 import {createSubagents} from './subagents.js';
 import {setupTerminal} from './terminal.js';
@@ -119,6 +120,7 @@ let currentUserSeq=null;
 let sidePanel=null;
 setInterval(()=>usageStatus.render(),60000);
 let timeoutControls=null,parserScripts=null,secrets=null,sessionSecrets=null,secretsLock=null;
+let messageEntities=new Map(),planEntities=new Map();
 let transcript=[], tools=new Map(), compactions=new Map(), approvals=new Map(), assistant=null, status='starting';
 const backgroundJobs=createBackgroundJobs({root:$('background-jobs'),api,getActive:()=>active,isConnected:()=>connected,onChange:()=>scheduleDraw()});
 const subagents=createSubagents({storage:localStorage,getSessionId:()=>active?.id,jobResult:job=>[`${job.name||'Background job'} · ${backgroundJobs.label(job.state)}`,...jobResultLines(job)].join('\n'),append:()=>{},tabs:$('session-tabs'),panel:$('subagent-view'),messages:$('messages'),onSelect:view=>{sessionTerminal.select(view);scheduleDraw();},uuid,applyToolUpdate,renderToolActivity,renderMessage:(body,item)=>{if(item.role==='Agent')updateMarkdown(item,body);else body.textContent=item.text;},el});
@@ -789,7 +791,7 @@ function openProjectDialog(project=null){
   projectDirectory.open({directories:projectDirectories(project)});
   policyEditor.open(editingProject);$('project-dialog').showModal();$('project-name').focus();
 }
-function resetTranscript(){eventSeq=null;backgroundJobs.reset();subagents.reset();transcript=[];tools=new Map();compactions=new Map();approvals=new Map();assistant=null;nodes.clear();turnEnds=new Map();workLogs?.reset();$('messages').replaceChildren();$('approval-area').replaceChildren();}
+function resetTranscript(){messageEntities=new Map();planEntities=new Map();eventSeq=null;backgroundJobs.reset();subagents.reset();transcript=[];tools=new Map();compactions=new Map();approvals=new Map();assistant=null;nodes.clear();turnEnds=new Map();workLogs?.reset();$('messages').replaceChildren();$('approval-area').replaceChildren();}
 // Keep the session identity in sync across desktop and phone layouts.
 function setTitle(title){$('header-title').textContent=title;$('session-heading-title').textContent=title;$('session-location-title').textContent=title;$('session-location-title').title=title;}
 // Phone navigation: the session browser and a chat are separate history
@@ -864,10 +866,18 @@ function selectSession(s) {
   localStorage.setItem('agentworks-session',s.id);$('welcome').hidden=true;$('conversation').hidden=false;
   try{localStorage.setItem('agentworks-recent-sessions',JSON.stringify(rememberVisit(readStorage(localStorage,'agentworks-recent-sessions',[]),s.id)));}catch{}
   github.sessionChanged();refreshCommunicates(s.id);
-  setTitle(s.title);$('provider-label').textContent=labels[s.provider];$('project-path').textContent=s.cwd;showPlace();
+  setTitle(s.title);renderProviderPill();$('project-path').textContent=s.cwd;showPlace();
   $('session-notice').hidden=true;document.body.classList.remove('menu-open');sidebarPin.close();sidebar();updateControls();connect(generation);
   workspace?.sessionSelected(s);sidePanel?.sessionChanged();sessionTerminal?.sessionChanged();promptResize.size();renderComposer();
   // Opening a dormant session only loads its transcript; the first message resumes it.
+}
+function renderProviderPill(){
+  $('provider-name').textContent=labels[active?.provider]||active?.provider||'';
+  const version=active?.acpProtocolVersion,segment=$('provider-protocol');
+  segment.hidden=!Number.isInteger(version)||version<1;
+  segment.textContent=segment.hidden?'':`v${version}`;
+  segment.title=segment.hidden?'':`ACP v${version}`;
+  if(!segment.hidden)segment.setAttribute('aria-label',`ACP version ${version}`);else segment.removeAttribute('aria-label');
 }
 // Released but not deliberately stopped (asleep, or suspended by a server restart): sending resumes it.
 function dormant(){return status==='suspended'&&!!active&&!active.explicitlySuspended&&!active.archived&&!active.providerHistoryDeletion;}
@@ -943,7 +953,7 @@ function applySocketMessage(text){
         subagents.setHeaders(e.toolHeaders);
       }
       for(const [id,view] of Object.entries(e.toolProgress||{}))applyToolProgress(tools.get(id),view,view.seq);
-      Object.assign(active,e.session);setTitle(active.title);renderUnread();
+      Object.assign(active,e.session);renderProviderPill();setTitle(active.title);renderUnread();
       active.continuation=e.session.continuation;
       approvals=new Map(e.approvals.map(a=>[a.id,a]));status=e.session.status;modelConfig=e.models;syncModelLabel();permissionModes=e.permissionModes;sessionConfig=e.sessionConfig;active.providerCapabilities=e.providerCapabilities;attachments.setPolicy(e.attachments);availableCommands=e.commands||[];renderCommands();inputQueue.set(e.session.inputQueue);inputQueue.observe(status,{live:false});
       if(active.providerHistoryDeletion){$('session-notice').textContent=active.providerHistoryDeletion==='deleted'?'Provider history was deleted. This Agentworks transcript remains because local cleanup did not finish; retry Delete everywhere or delete this transcript.':'Provider-history deletion was not confirmed. This transcript is retained and resume is blocked; inspect provider history, then retry Delete everywhere or delete only this transcript.';$('session-notice').hidden=false;}
@@ -1027,7 +1037,13 @@ function applyToolUpdate(tool,update,seq,observedAt=null){
   // two identical chunks can be real output. Session snapshots rebuild all derived state.
   if(Number.isSafeInteger(seq)&&output.seq!==null&&seq<=output.seq)return false;
   if(Number.isSafeInteger(seq))output.seq=seq;
+  const metadata=update.acpProtocolVersion===2?patchMetadata(tool._meta,update.sessionUpdate==='tool_call_content_chunk'?undefined:update._meta):update._meta;
+  if(update.sessionUpdate==='tool_call_content_chunk'){
+    const content=[...(Array.isArray(tool.content)?tool.content:[]),update.content];
+    update={...update,content};delete update._meta; // chunk metadata belongs to the chunk
+  }
   Object.assign(tool,update,{type:'tool'});
+  if(update.acpProtocolVersion===2)tool._meta=metadata;
   function write(key,data,delta){
     if(typeof data!=='string')return;
     let stream=output.streams.get(key);
@@ -1176,13 +1192,14 @@ function consume(e,live=false){
   {const t=timeoutControls?.notice(e.kind,d)??sessionSecrets?.notice(e.kind,d);if(t){transcript.push({id:itemId(),type:'notice',text:t});assistant=null;}}
   if(rebuilding&&['session_updated','continuation','models','permission_modes','attachment_policy','commands','status','storage_error'].includes(e.kind)){}
   else if(e.kind==='session_updated'){
-    Object.assign(active,d);showPlace();sessionTerminal?.sessionUpdated();setTitle(active.title);const row=sessions.find(s=>s.id===active.id);if(row)Object.assign(row,d);sidebar();
+    Object.assign(active,d);renderProviderPill();showPlace();sessionTerminal?.sessionUpdated();setTitle(active.title);const row=sessions.find(s=>s.id===active.id);if(row)Object.assign(row,d);sidebar();
   }
   else if(e.kind==='continuation'){renderContinuation();}
   else if(e.kind==='models'){modelConfig=d;syncModelLabel();}
   else if(e.kind==='model_provider'){transcript.push({id:itemId(),type:'notice',text:`Model provider changed; restarting with model ${d.model}.`});assistant=null;}
   else if(e.kind==='permission_modes'){permissionModes=d;}
   else if(e.kind==='session_config'){sessionConfig=d;}
+  else if(e.kind==='acp_protocol'){if(!replaying&&!rebuilding){active.acpProtocolVersion=d.version;renderProviderPill();}}
   else if(e.kind==='provider_capabilities'){active.providerCapabilities=d;}
   else if(e.kind==='provider_history_delete_requested'){active.providerHistoryDeletion='pending';$('session-notice').textContent='Deleting provider history. This transcript is retained until deletion is confirmed.';$('session-notice').hidden=false;}
   else if(e.kind==='provider_history_deleted'){active.providerHistoryDeletion='deleted';}
@@ -1219,6 +1236,24 @@ function consume(e,live=false){
   else if(e.kind==='fork_mode'){assistant=null;transcript.push({id:itemId(),type:'notice',text:d.mode==='native'?'Provider native fork created at the recorded boundary.':`${d.detail}${d.truncated?' Available source history is truncated.':''}`});}
   else if(e.kind==='carried_context'){assistant=null;transcript.push({id:itemId(),type:'notice',text:'Context handoff dispatched with this message; interrupted delivery requires inspection.'});}
   else if(e.kind==='acp'){
+    if(d.acpProtocolVersion===2&&['user_message','agent_message','agent_thought','user_message_chunk','agent_message_chunk','agent_thought_chunk'].includes(d.sessionUpdate)){
+      let localText;
+      const item=applyMessage(messageEntities,d,kind=>{
+        const role=kind==='user_message'?'user':'assistant';
+        if(kind==='agent_thought')return {text:''}; // retained without exposing private reasoning
+        if(role==='user'){
+          const optimistic=[...transcript].reverse().find(item=>item.role==='user'&&!item.providerMessageId);
+          if(optimistic){localText=optimistic.text;return optimistic;}
+        }
+        const item=addMessage(role,'');item.seq=e.seq;if(role==='user'){item.replayed=true;item.time=null;}return item;
+      });
+      if(item&&localText!==undefined)item.text=localText;
+      if(item&&d.sessionUpdate.startsWith('agent_message'))assistant=item;
+      return;
+    }
+    if(['plan_update','plan_removed'].includes(d.sessionUpdate)){
+      applyPlan(planEntities,d,()=>{const item={id:itemId(),type:'plan',text:''};transcript.push(item);return item;},item=>{transcript=transcript.filter(value=>value!==item);});return;
+    }
     switch(d.sessionUpdate){
       case 'user_message_chunk':{
         assistant=null;if(d.content?.type==='text'){
@@ -1239,6 +1274,7 @@ function consume(e,live=false){
       case 'tool_call':{
         assistant=null;let tool=tools.get(d.toolCallId);if(!tool){tool={id:d.toolCallId,type:'tool'};tools.set(d.toolCallId,tool);transcript.push(tool);}if(applyToolUpdate(tool,d,e.seq,live&&!replaying?Date.now():null))observeTool(tool,{live:live&&!replaying});break;
       }
+      case 'tool_call_content_chunk':
       case 'tool_call_update':{
         let tool=tools.get(d.toolCallId);
         if(!tool){tool={id:d.toolCallId,type:'tool',title:'Tool activity'};tools.set(d.toolCallId,tool);transcript.push(tool);}if(applyToolUpdate(tool,d,e.seq,live&&!replaying?Date.now():null))observeTool(tool,{live:live&&!replaying});break;
@@ -2165,6 +2201,10 @@ async function openSettings(){
         body.append(labelWithInfo(modeLabel,"Applies only to new Codex sessions. Full access allows unrestricted file and network access in the Codex harness. Existing sessions keep their saved mode. If the adapter does not advertise your choice, its current mode is kept and a note appears in Session options. This does not change Agentworks MCP/controller grants or host controls.","Codex sandbox and permission details"),mode);
       }
       if(provider.id==='claude-rust'){
+        const row=el('label','workspace-check'),v2=el('input');v2.type='checkbox';v2.id='claude-acp-v2';v2.checked=!!settings.claudeAcpV2;
+        v2.setAttribute('aria-describedby','claude-acp-v2-note');row.append(v2,document.createTextNode(' Use ACP v2 (Preview)'));
+        const note=el('div','field-note','After Save, new and restarted Claude sessions use this choice. Running sessions keep their current protocol.');note.id='claude-acp-v2-note';
+        body.append(row,note);
         const modeLabel=el('label','','Default permission mode');modeLabel.htmlFor='claude-default-permission-mode';
         const mode=el('select');mode.id='claude-default-permission-mode';
         for(const [value,name] of [['auto','Auto'],['default','Default'],['acceptEdits','Accept edits'],['plan','Plan']]){
@@ -2198,7 +2238,7 @@ $('settings-form').onsubmit=async event=>{
     const defaultModels={};for(const input of $('default-model-fields').querySelectorAll('input[data-provider]')){if(input.value.trim())defaultModels[input.dataset.provider]=input.value.trim();}
     const hiddenProviders=[...$('default-model-fields').querySelectorAll('[data-visible]')].filter(power=>power.getAttribute('aria-checked')!=='true').map(power=>power.dataset.visible);
     const timeouts=timeoutControls.pendingDefault();
-    const settings=await api('/api/settings',{method:'PUT',body:JSON.stringify({git:gitSettings.value(),roots:rootValues().filter(Boolean),defaultModels,defaultModelProvider:$('default-model-provider')?.value||null,claudeDefaultPermissionMode:$('claude-default-permission-mode')?.value,codexDefaultPermissionMode:$('codex-default-permission-mode')?.value,antigravityDefaultPermissionMode:$('antigravity-default-permission-mode')?.value,gooseToolLabels:$('goose-tool-labels')?.checked,hiddenProviders,defaultCommunicationRole:$('default-communication-role').value,sessionRouting:readRoutingSettings(),maxActiveSessions:Number.isInteger($('max-active-sessions').valueAsNumber)?$('max-active-sessions').valueAsNumber:undefined,idleSleepMinutes:Number.isFinite($('idle-sleep-hours').valueAsNumber)?Math.round($('idle-sleep-hours').valueAsNumber*60):undefined,...(timeouts?{timeouts}:{})})});
+    const settings=await api('/api/settings',{method:'PUT',body:JSON.stringify({git:gitSettings.value(),roots:rootValues().filter(Boolean),defaultModels,defaultModelProvider:$('default-model-provider')?.value||null,claudeDefaultPermissionMode:$('claude-default-permission-mode')?.value,codexDefaultPermissionMode:$('codex-default-permission-mode')?.value,antigravityDefaultPermissionMode:$('antigravity-default-permission-mode')?.value,gooseToolLabels:$('goose-tool-labels')?.checked,claudeAcpV2:$('claude-acp-v2')?.checked,hiddenProviders,defaultCommunicationRole:$('default-communication-role').value,sessionRouting:readRoutingSettings(),maxActiveSessions:Number.isInteger($('max-active-sessions').valueAsNumber)?$('max-active-sessions').valueAsNumber:undefined,idleSleepMinutes:Number.isFinite($('idle-sleep-hours').valueAsNumber)?Math.round($('idle-sleep-hours').valueAsNumber*60):undefined,...(timeouts?{timeouts}:{})})});
     if(timeouts)timeoutControls.acceptDefault(timeouts);
     config.roots=settings.roots;config.defaultModels=settings.defaultModels;config.defaultModelProvider=settings.defaultModelProvider;for(const p of config.providers)p.hidden=settings.hiddenProviders.includes(p.id);config.defaultCommunicationRole=settings.defaultCommunicationRole||'participant';config.sessionRouting=settings.sessionRouting;applyRoots();
     $('settings-dialog').close();toast('Settings saved. They apply to new sessions.','success');

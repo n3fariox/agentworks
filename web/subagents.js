@@ -1,3 +1,4 @@
+import {applyMessage,applyPlan} from './acp-v2.js';
 // Native ACP child sessions share a connection, but have independent transcripts
 // and tool ID namespaces. Both released-adapter and current draft events work.
 export function activityLabel(state,rootBusy){
@@ -26,7 +27,7 @@ export function createSubagents({jobResult,append,uuid,applyToolUpdate,renderToo
   function ensure(id,parent,seq,live){
     let child=children.get(id);
     if(!child){
-      child={id:uuid(),sessionId:id,parentSessionId:parent,type:'subagent',title:null,description:null,state:null,items:[],tools:new Map(),sessionMessages:new Map(),nodes:new Map(),message:null};
+      child={id:uuid(),sessionId:id,parentSessionId:parent,type:'subagent',title:null,description:null,state:null,items:[],tools:new Map(),sessionMessages:new Map(),messageEntities:new Map(),plans:new Map(),nodes:new Map(),message:null};
       children.set(id,child);
       append(child);
     }
@@ -68,7 +69,12 @@ export function createSubagents({jobResult,append,uuid,applyToolUpdate,renderToo
     }
     if(typeof d?.parentSessionId!=='string')return false;
     const child=ensure(d.acpSessionId,d.parentSessionId,e.seq,live);
-    if(['agent_message_chunk','agent_thought_chunk','user_message_chunk'].includes(kind)){
+    if(kind==='state_update'){child.state={state:d.state,stopReason:d.stopReason};}
+    else if(d.acpProtocolVersion===2&&['user_message','agent_message','agent_thought','user_message_chunk','agent_message_chunk','agent_thought_chunk'].includes(kind)){
+      applyMessage(child.messageEntities,d,kind=>{const item={id:uuid(),type:'text',role:kind==='user_message'?'Instruction':kind==='agent_thought'?'Thinking':'Agent',text:''};child.items.push(item);return item;});
+    }else if(['plan_update','plan_removed'].includes(kind)){
+      applyPlan(child.plans,d,()=>{const item={id:uuid(),type:'text',role:'Plan',text:''};child.items.push(item);return item;},item=>{child.items=child.items.filter(value=>value!==item);});
+    }else if(['agent_message_chunk','agent_thought_chunk','user_message_chunk'].includes(kind)){
       const role=kind==='user_message_chunk'?'Instruction':kind==='agent_thought_chunk'?'Thinking':'Agent';
       if(d.content?.type==='text'){
         if(!child.message||child.message.role!==role||child.message.messageId!==d.messageId){
@@ -86,7 +92,7 @@ export function createSubagents({jobResult,append,uuid,applyToolUpdate,renderToo
       const text=blocks=>(blocks||[]).filter(c=>c.type==='text').map(c=>c.text).join('\n');
       if(kind==='session_message_chunk')message.text+=text([d.content]);
       else if(Object.hasOwn(d,'content'))message.text=text(d.content);
-    }else if(kind==='tool_call'||kind==='tool_call_update'){
+    }else if(kind==='tool_call'||kind==='tool_call_update'||kind==='tool_call_content_chunk'){
       child.message=null;
       let tool=child.tools.get(d.toolCallId);
       if(!tool){tool={id:uuid(),type:'tool'};child.tools.set(d.toolCallId,tool);child.items.push(tool);}

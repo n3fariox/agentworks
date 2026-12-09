@@ -5,14 +5,14 @@ use agent_client_protocol::schema::v1::{
     CancelNotification, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
     ElicitationAction, EmbeddedResource, EmbeddedResourceResource, ForkSessionRequest,
     ImageContent, LoadSessionRequest, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-    SelectedPermissionOutcome, SessionConfigOptionValue, SetSessionConfigOptionRequest,
-    SystemPrompt, TextContent, TextResourceContents,
+    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
+    SessionConfigOptionValue, SetSessionConfigOptionRequest, SystemPrompt, TextContent,
+    TextResourceContents,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, DynConnectTo};
-use agentworks_runtime::acp::initialize_on;
 #[cfg(test)]
 use agentworks_runtime::acp::initialize_request;
+use agentworks_runtime::acp::{ClientConnection, ClientProtocol, initialize_on};
 use agentworks_runtime::log::ms;
 use agentworks_runtime::provider::parse_model_config;
 use agentworks_runtime::provider::{
@@ -257,7 +257,7 @@ fn role_prompt(
 }
 
 async fn open_session(
-    connection: &ConnectionTo<Agent>,
+    connection: &ClientConnection,
     s: &Session,
 ) -> Result<(Value, bool), agent_client_protocol::Error> {
     let res = {
@@ -297,11 +297,19 @@ async fn open_session(
 /// Creates, forks, loads or resumes the provider session once `initialize` has
 /// answered with the agent's capabilities.
 async fn open_initialized(
-    connection: &ConnectionTo<Agent>,
+    connection: &ClientConnection,
     s: &Session,
     init: Value,
 ) -> Result<Value, agent_client_protocol::Error> {
-    s.data.lock().unwrap().agent_capabilities = init["agentCapabilities"].clone();
+    let version = init["protocolVersion"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok());
+    {
+        let mut data = s.data.lock().unwrap();
+        data.agent_capabilities = init["agentCapabilities"].clone();
+        data.acp_protocol_version = version;
+    }
+    s.emit("acp_protocol", json!({"version":version}));
     s.emit(
         "async_task_connection",
         json!({"supported":agentworks_runtime::async_tasks::supported(&init)}),
@@ -703,8 +711,15 @@ pub async fn run(
     };
     let history = Arc::new(std::sync::Mutex::new((Vec::<Value>::new(), 0usize, false)));
     let notify_history = history.clone();
-    Client.builder()
-        .on_receive_notification(async move |notification:Notification,_cx| {
+    let autonomous = Arc::new(AtomicBool::new(false));
+    let notify_autonomous = autonomous.clone();
+    let protocol = ClientProtocol::default();
+    let incoming_protocol = protocol.clone();
+    Client.builder().without_acp_version_guard()
+        .on_receive_notification(async move |mut notification:Notification,_cx| {
+            let mut raw = serde_json::to_value(&notification)?;
+            incoming_protocol.update(&mut raw);
+            notification = serde_json::from_value(raw)?;
             let Some((update,is_child))=notify_sessions.lock().unwrap().route(notification) else {return Ok(());};
             if !is_child && update["sessionUpdate"]=="available_commands_update" {
                 notify_s.set_commands(update["availableCommands"].clone());
@@ -723,13 +738,30 @@ pub async fn run(
                 if staged.1>32*1024*1024 || staged.0.len()>=50000 {staged.2=true;}else{staged.0.push(update.clone());}
             }
             if !notify_replaying.load(Ordering::SeqCst) || (!import_pending && update["sessionUpdate"].as_str().is_some_and(|kind| kind.starts_with("async_task_"))) {
+                if !is_child && update["acpProtocolVersion"] == 2 && update["sessionUpdate"] == "state_update" {
+                    match update["state"].as_str() {
+                        Some("running"|"requires_action") => {
+                            let mut data = notify_s.data.lock().unwrap();
+                            if !data.turn_active {notify_autonomous.store(true,Ordering::SeqCst);data.turn_active=true;}
+                            drop(data);
+                            if notify_autonomous.load(Ordering::SeqCst) {notify_s.status(if update["state"]=="requires_action" {"waiting"} else {"running"});}
+                        }
+                        Some("idle") if notify_autonomous.swap(false,Ordering::SeqCst) => {
+                            notify_s.clear_approvals();
+                            if update["stopReason"]=="error" {notify_s.emit("error",json!({"message":update["error"]["message"]}));}
+                            notify_s.emit("turn_end",json!({"stopReason":update["stopReason"],"agentInitiated":true}));
+                            notify_s.status("idle");
+                        }
+                        _=>{},
+                    }
+                }
                 if !is_child {crate::limit_resume::observe(&notify_s, &update);crate::native_rename::observe(&notify_s, &update);}
                 crate::timeouts::observe(&notify_s.id,&update,crate::timeouts::now_ms());
                 notify_s.emit("acp",update);
             }
             Ok(())
         },agent_client_protocol::on_receive_notification!())
-        .on_receive_request(async move |request:RequestPermissionRequest,responder,_cx| {
+        .on_receive_request(async move |request:agentworks_runtime::acp::IncomingPermission,responder,_cx| {
             let id=Uuid::new_v4().to_string();
             let value=serde_json::to_value(&request).unwrap_or(Value::Null);
             if !permission_sessions.lock().unwrap().contains(&request.session_id.to_string()) {
@@ -803,6 +835,7 @@ pub async fn run(
             cx.spawn(async move { responder.respond_with_result(codex_token(&session, &request).await) })
         },agent_client_protocol::on_receive_request!())
         .connect_with(transport,move |connection:ConnectionTo<Agent>|async move {
+            let connection = ClientConnection::new(connection, protocol);
             let (created,model_discovery)=tokio::time::timeout(Duration::from_secs(75),open_session(&connection,&s))
                 .await.map_err(|_|agent_client_protocol::Error::internal_error().data("Session initialization timed out"))??;
             if import_pending && s.provider=="opencode"
@@ -913,13 +946,17 @@ pub async fn run(
             // event durably saves this marker before any prompt can be accepted.
             s.data.lock().unwrap().goose_binding_pending=false;
             s.emit("ready",json!({"providerSessionId":provider_id,"configuration":serde_json::to_value(&created).unwrap_or(Value::Null)}));
-            if !s.start_queued_prompt().map_err(|e|agent_client_protocol::Error::internal_error().data(e))? {s.status("idle");}
+            if !autonomous.load(Ordering::SeqCst) && !s.start_queued_prompt().map_err(|e|agent_client_protocol::Error::internal_error().data(e))? {s.status("idle");}
             while let Some(command)=commands.recv().await {
                 match command {
                     Command::Close(reply)=>{
                         let capabilities=s.data.lock().unwrap().agent_capabilities.clone();
                         let result=agentworks_runtime::acp::close_session(&connection,&provider_id,&capabilities).await.map_err(|e|safe_error(&e.to_string()));
                         let _=reply.send(result);return Ok(());
+                    },
+                    Command::Cancel if autonomous.load(Ordering::SeqCst) => {
+                        connection.send_notification(CancelNotification::new(provider_id.clone()))?;
+                        s.clear_approvals();s.status("cancelling");
                     },
                     Command::Cancel | Command::CancelInbox(_)=>{},
                     Command::StopAsyncTask{id,owner,reply}=>crate::async_tasks::dispatch(&connection,&s,&provider_id,id,owner,reply).await,
@@ -988,6 +1025,7 @@ pub async fn run(
                         let mut timed_out:Option<&str>=None;
                         loop {
                             tokio::select! {
+                                biased;
                                 result=&mut request=>{
                                     s.clear_approvals();
                                     let outcome=match (&result,timed_out) {
@@ -1291,6 +1329,7 @@ for line in sys.stdin:
             Client
                 .builder()
                 .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
+                    let connection = ClientConnection::new(connection, ClientProtocol::default());
                     let first = open_session(&connection, &s).await;
                     assert_eq!(first.is_err(), reject);
                     assert_eq!(
@@ -1417,6 +1456,7 @@ for line in sys.stdin:
             Client
                 .builder()
                 .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
+                    let connection = ClientConnection::new(connection, ClientProtocol::default());
                     let first = open_session(&connection, &s).await;
                     if supports {
                         assert_eq!(first.unwrap().0["sessionId"], "native");

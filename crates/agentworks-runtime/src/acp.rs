@@ -11,8 +11,32 @@ use agent_client_protocol::schema::{
     },
 };
 use agent_client_protocol::{Agent, Client, ConnectionTo, DynConnectTo};
+pub use agentworks_acp::{ClientConnection, ClientProtocol};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+// The environment remains an initial default for existing installations. A
+// saved UI setting overrides it, including an explicit false.
+static CLAUDE_ACP_V2: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(std::env::var("AGENTWORKS_ACP_V2").as_deref() == Ok("1")));
+
+pub fn claude_v2_enabled() -> bool {
+    CLAUDE_ACP_V2.load(Ordering::Relaxed)
+}
+
+/// Applies to subsequent initialization only; negotiated connections retain
+/// their protocol version until their harness is restarted or resumed.
+pub fn set_claude_v2(enabled: bool) {
+    CLAUDE_ACP_V2.store(enabled, Ordering::Relaxed);
+}
+
 pub fn initialize_request() -> InitializeRequest {
     // Receive adapter-owned output only. This does not advertise terminal/* process hosting.
     // Support ACP forms, but not URL elicitations that could send users to arbitrary sites.
@@ -39,18 +63,24 @@ pub fn initialize_request() -> InitializeRequest {
 }
 
 pub async fn initialize_on(
-    connection: &ConnectionTo<Agent>,
+    connection: &ClientConnection,
     provider: &str,
     api_key: bool,
 ) -> Result<Value, agent_client_protocol::Error> {
+    // Preview adoption is opt-in, initially limited to our native Claude bridge.
+    connection
+        .protocol()
+        .prefer_v2(provider == "claude-rust" && claude_v2_enabled());
     let init = connection
         .send_request(initialize_request())
         .block_task()
         .await?;
-    if init.protocol_version != ProtocolVersion::V1 {
-        return Err(
-            agent_client_protocol::Error::internal_error().data("Adapter did not negotiate ACP v1")
-        );
+    if !matches!(
+        init.protocol_version,
+        ProtocolVersion::V1 | ProtocolVersion::V2
+    ) {
+        return Err(agent_client_protocol::Error::internal_error()
+            .data("Adapter did not negotiate a supported ACP version"));
     }
     if crate::provider::cli_provider(provider) == "codex"
         && api_key
@@ -67,7 +97,7 @@ pub async fn initialize_on(
     Ok(serde_json::to_value(init).unwrap_or(Value::Null))
 }
 async fn discovery_config(
-    connection: &ConnectionTo<Agent>,
+    connection: &ClientConnection,
     provider: &str,
     cwd: PathBuf,
     api_key: bool,
@@ -118,6 +148,7 @@ pub async fn discover_models(
         Duration::from_secs(75),
         Client
             .builder()
+            .without_acp_version_guard()
             .on_receive_request(
                 async move |_request: RequestPermissionRequest, responder, _cx| {
                     responder.respond(RequestPermissionResponse::new(
@@ -129,6 +160,7 @@ pub async fn discover_models(
             .connect_with(
                 transport,
                 move |connection: ConnectionTo<Agent>| async move {
+                    let connection = ClientConnection::new(connection, ClientProtocol::default());
                     let (created, capabilities) =
                         discovery_config(&connection, &provider, cwd, api_key).await?;
                     let config = parse_model_config(&created, free_only);
@@ -159,9 +191,10 @@ pub async fn list_sessions(
     let provider = provider.to_owned();
     let result = tokio::time::timeout(
         Duration::from_secs(45),
-        Client.builder().connect_with(
+        Client.builder().without_acp_version_guard().connect_with(
             transport,
             move |connection: ConnectionTo<Agent>| async move {
+                let connection = ClientConnection::new(connection, ClientProtocol::default());
                 let init = initialize_on(&connection, &provider, api_key).await?;
                 if !init["agentCapabilities"]["sessionCapabilities"]["list"].is_object() {
                     return Err(agent_client_protocol::Error::internal_error()
@@ -185,8 +218,9 @@ pub async fn list_sessions(
 pub async fn probe(provider: &str) -> Result<(), Box<dyn std::error::Error>> {
     crate::provider::prepare(provider)?;
     let name = provider.to_string();
-    let result=tokio::time::timeout(Duration::from_secs(30),Client.builder()
+    let result=tokio::time::timeout(Duration::from_secs(30),Client.builder().without_acp_version_guard()
         .connect_with(agent_client_protocol::AcpAgent::new(crate::provider::agent_config(provider, crate::provider::use_api_key(), false)), move |connection:ConnectionTo<Agent>|async move {
+            let connection = ClientConnection::new(connection, ClientProtocol::default());
             let init=connection.send_request(initialize_request()).block_task().await?;
             println!("{}",json!({"provider":name,"protocolVersion":init.protocol_version,"agentInfo":init.agent_info,
                 "capabilities":init.agent_capabilities,"authMethods":init.auth_methods}));
@@ -202,7 +236,7 @@ pub async fn probe(provider: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// Gracefully release a live session when the agent advertises the operation.
 /// Closing never deletes the provider's durable conversation.
 pub async fn close_session(
-    connection: &ConnectionTo<Agent>,
+    connection: &ClientConnection,
     session_id: &str,
     capabilities: &Value,
 ) -> Result<(), agent_client_protocol::Error> {
@@ -235,8 +269,9 @@ pub async fn delete_session(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let provider = provider.to_owned();
     let session_id = session_id.to_owned();
-    tokio::time::timeout(Duration::from_secs(45), Client.builder().connect_with(
+    tokio::time::timeout(Duration::from_secs(45), Client.builder().without_acp_version_guard().connect_with(
         transport, move |connection: ConnectionTo<Agent>| async move {
+                    let connection = ClientConnection::new(connection, ClientProtocol::default());
             let init = initialize_on(&connection, &provider, api_key).await?;
             if !init["agentCapabilities"]["sessionCapabilities"]["delete"].is_object() {
                 return Err(agent_client_protocol::Error::invalid_params().data("This harness does not advertise provider-history deletion; the Agentworks transcript was retained"));
@@ -298,5 +333,34 @@ for line in sys.stdin:
                 assert_eq!(result.unwrap()["options"][0]["value"], "test-model");
             }
         }
+    }
+}
+
+/// Permission envelopes vary by wire version; the approval policy consumes a
+/// common representation without discarding the original v2 subject.
+#[derive(
+    Clone, Debug, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[request(method = "session/request_permission", response = RequestPermissionResponse)]
+#[serde(try_from = "Value", into = "Value")]
+pub struct IncomingPermission(pub RequestPermissionRequest);
+impl std::ops::Deref for IncomingPermission {
+    type Target = RequestPermissionRequest;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl TryFrom<Value> for IncomingPermission {
+    type Error = serde_json::Error;
+    fn try_from(mut value: Value) -> Result<Self, Self::Error> {
+        if !value["toolCall"].is_object() {
+            value = agentworks_acp::wire::permission(value, false);
+        }
+        serde_json::from_value(value).map(Self)
+    }
+}
+impl From<IncomingPermission> for Value {
+    fn from(value: IncomingPermission) -> Value {
+        serde_json::to_value(value.0).unwrap_or(Value::Null)
     }
 }
