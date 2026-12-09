@@ -145,6 +145,36 @@ async fn auxiliary(cwd: &FsPath, root: &FsPath, args: &[&str]) -> Value {
         Err(message) => json!({"files":[],"unavailable":message}),
     }
 }
+async fn working_changes(cwd: &FsPath, root: &FsPath, staged: bool) -> Value {
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--ignore-submodules=all",
+        "--numstat",
+        "-z",
+    ];
+    if staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    let result = run(cwd, root, &args, NUMSTAT_LIMIT).await;
+    match result
+        .as_deref()
+        .map_err(Clone::clone)
+        .and_then(parse_numstat)
+    {
+        Ok((files, added, removed, stats)) => json!({
+            "files":files.iter().take(2000).collect::<Vec<_>>(),
+            "stats":{"added":added,"removed":removed,"files":stats},
+            "unavailable":if files.len()>2000 { Some("Only the first 2000 paths are shown") } else { None },
+        }),
+        Err(message) => json!({"files":[],"unavailable":message}),
+    }
+}
+
 pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value, String> {
     let mode = if req.mode.is_empty() {
         "unstaged"
@@ -166,6 +196,7 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
     let mut merge_base = None;
     let mut resolved_base = None;
     let mut root_commit = false;
+    let mut commit_title = None;
     match mode {
         "unstaged" => {}
         "staged" => {
@@ -203,6 +234,15 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
         }
         "commit" => {
             let commit = resolve(cwd, root, req.commit.as_deref().unwrap_or("HEAD")).await?;
+            commit_title = run(
+                cwd,
+                root,
+                &["show", "-s", "--format=%s", &commit, "--"],
+                LIST_LIMIT,
+            )
+            .await
+            .ok()
+            .map(|value| value.trim_end().to_owned());
             // A merge commit is compared to its first parent; an initial commit to the empty tree.
             let parents = run(
                 cwd,
@@ -260,39 +300,8 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
             Err(message) => patch_unavailable = Some(message),
         }
     }
-    let unstaged = auxiliary(
-        cwd,
-        root,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--ignore-submodules=all",
-            "--name-only",
-            "-z",
-            "--",
-        ],
-    )
-    .await;
-    let staged = auxiliary(
-        cwd,
-        root,
-        &[
-            "diff",
-            "--cached",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--ignore-submodules=all",
-            "--name-only",
-            "-z",
-            "--",
-        ],
-    )
-    .await;
+    let unstaged = working_changes(cwd, root, false).await;
+    let staged = working_changes(cwd, root, true).await;
     let untracked = auxiliary(
         cwd,
         root,
@@ -311,6 +320,21 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
         LIST_LIMIT,
     )
     .await;
+    let recent = run(
+        cwd,
+        root,
+        &["log", "--max-count=10", "--format=%H%x00%s", "HEAD", "--"],
+        LIST_LIMIT,
+    )
+    .await
+    .unwrap_or_default();
+    let commits: Vec<Value> = recent
+        .lines()
+        .filter_map(|line| {
+            let (id, title) = line.split_once('\0')?;
+            Some(json!({"id":id,"title":title}))
+        })
+        .collect();
     let handling = match mode {
         "unstaged" => {
             "Unstaged compares the index to the worktree. Staged and untracked files are listed separately and excluded. Renames appear as deletion/addition. Submodule contents are excluded."
@@ -327,7 +351,7 @@ pub async fn compare(cwd: &FsPath, root: &FsPath, req: &Request) -> Result<Value
     };
     Ok(
         json!({"mode":mode,"base":req.base,"from":from,"to":to,"mergeBase":merge_base,"resolvedBase":resolved_base,
-        "rootCommit":root_commit,"files":files,"stats":{"added":total_added,"removed":total_removed,"files":file_stats},
+        "commitTitle":commit_title,"commits":commits,"rootCommit":root_commit,"files":files,"stats":{"added":total_added,"removed":total_removed,"files":file_stats},
         "file":req.file,"patch":patch,"patchUnavailable":patch_unavailable,
         "patchLimitBytes":PATCH_LIMIT,"unstaged":unstaged,"staged":staged,"untracked":untracked,
         "bases":refs.unwrap_or_default().lines().take(500).collect::<Vec<_>>(),
