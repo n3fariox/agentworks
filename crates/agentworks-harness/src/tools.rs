@@ -91,12 +91,21 @@ const STREAM_EVERY: Duration = Duration::from_millis(100);
 /// Output is sent at once when this much has gathered.
 const STREAM_BATCH: usize = 8 * 1024;
 
+/// Which of a command's output pipes bytes came from.
+#[derive(Clone, Copy)]
+enum Pipe {
+    Stdout = 0,
+    Stderr = 1,
+}
+
 /// Turns a command's output bytes into text batches for a [`StreamSink`]:
-/// decodes UTF-8 across chunk boundaries, gathers small writes, and stops
-/// after [`MAX_STREAM`].
+/// decodes each pipe's UTF-8 on its own across chunk boundaries (the pipes
+/// interleave, so a character split in one must not take bytes of the other),
+/// gathers small writes, and stops after [`MAX_STREAM`].
 struct Streamer {
     emit: Box<dyn FnMut(String) + Send>,
-    undecoded: Vec<u8>,
+    /// The start of a character not yet complete, per [`Pipe`].
+    undecoded: [Vec<u8>; 2],
     text: String,
     last: std::time::Instant,
     sent: usize,
@@ -107,7 +116,7 @@ impl Streamer {
     fn new(emit: impl FnMut(String) + Send + 'static) -> Self {
         Self {
             emit: Box::new(emit),
-            undecoded: Vec::new(),
+            undecoded: [Vec::new(), Vec::new()],
             text: String::new(),
             last: std::time::Instant::now(),
             sent: 0,
@@ -115,12 +124,12 @@ impl Streamer {
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) {
+    fn push(&mut self, pipe: Pipe, bytes: &[u8]) {
         if self.stopped {
             return;
         }
-        self.undecoded.extend_from_slice(bytes);
-        self.decode(false);
+        self.undecoded[pipe as usize].extend_from_slice(bytes);
+        self.decode(pipe, false);
         if self.text.len() >= STREAM_BATCH || self.last.elapsed() >= STREAM_EVERY {
             self.flush();
         }
@@ -133,32 +142,33 @@ impl Streamer {
         }
     }
 
-    /// Decode whole characters; at the end, the rest too, lossily.
-    fn decode(&mut self, end: bool) {
+    /// Decode a pipe's whole characters; at the end, the rest too, lossily.
+    fn decode(&mut self, pipe: Pipe, end: bool) {
+        let undecoded = &mut self.undecoded[pipe as usize];
         loop {
-            match std::str::from_utf8(&self.undecoded) {
+            match std::str::from_utf8(undecoded) {
                 Ok(text) => {
                     self.text.push_str(text);
-                    self.undecoded.clear();
+                    undecoded.clear();
                     return;
                 }
                 Err(error) => {
                     let valid = error.valid_up_to();
                     self.text
-                        .push_str(std::str::from_utf8(&self.undecoded[..valid]).unwrap());
+                        .push_str(std::str::from_utf8(&undecoded[..valid]).unwrap());
                     match error.error_len() {
                         Some(bad) => {
                             self.text.push(char::REPLACEMENT_CHARACTER);
-                            self.undecoded.drain(..valid + bad);
+                            undecoded.drain(..valid + bad);
                         }
                         // An incomplete character waits for its next bytes.
                         None if !end => {
-                            self.undecoded.drain(..valid);
+                            undecoded.drain(..valid);
                             return;
                         }
                         None => {
                             self.text.push(char::REPLACEMENT_CHARACTER);
-                            self.undecoded.clear();
+                            undecoded.clear();
                             return;
                         }
                     }
@@ -189,7 +199,8 @@ impl Streamer {
 
     fn finish(&mut self) {
         if !self.stopped {
-            self.decode(true);
+            self.decode(Pipe::Stdout, true);
+            self.decode(Pipe::Stderr, true);
             self.flush();
         }
     }
@@ -343,9 +354,9 @@ impl Tools {
             let id = id.to_owned();
             Mutex::new(Streamer::new(move |text| sink(&id, Stream::Output(text))))
         });
-        let live = |bytes: &[u8]| {
+        let live = |pipe, bytes: &[u8]| {
             if let Some(streamer) = &streamer {
-                streamer.lock().unwrap().push(bytes);
+                streamer.lock().unwrap().push(pipe, bytes);
             }
         };
         let run = async {
@@ -353,11 +364,11 @@ impl Tools {
             let (read_out, read_err, status) = tokio::join!(
                 drain(stdout, |bytes| {
                     out.push(bytes);
-                    live(bytes);
+                    live(Pipe::Stdout, bytes);
                 }),
                 drain(stderr, |bytes| {
                     err.push(bytes);
-                    live(bytes);
+                    live(Pipe::Stderr, bytes);
                 }),
                 tree.child.wait()
             );
@@ -577,14 +588,18 @@ async fn run_logged(
     let stderr = tree.child.stderr().take().expect("stderr is piped");
     let log = Mutex::new(Log::new(file, limit));
     let streamer = streamer.map(Mutex::new);
-    let push = |bytes: &[u8]| {
+    let push = |pipe, bytes: &[u8]| {
         log.lock().unwrap().push(bytes);
         if let Some(streamer) = &streamer {
-            streamer.lock().unwrap().push(bytes);
+            streamer.lock().unwrap().push(pipe, bytes);
         }
     };
     let (read_out, read_err, status) = with_ticks(streamer.as_ref(), async {
-        tokio::join!(drain(stdout, push), drain(stderr, push), tree.child.wait())
+        tokio::join!(
+            drain(stdout, |bytes| push(Pipe::Stdout, bytes)),
+            drain(stderr, |bytes| push(Pipe::Stderr, bytes)),
+            tree.child.wait()
+        )
     })
     .await;
     tree.finished = true;
@@ -904,17 +919,22 @@ mod tests {
             Streamer::new(move |text| sent.lock().unwrap().push(text))
         };
         // "é" split across two writes, both inside one batch window.
-        streamer.push(b"caf\xc3");
-        streamer.push(b"\xa9 ");
+        streamer.push(Pipe::Stdout, b"caf\xc3");
+        // Stderr writes between the halves of stdout's "é".
+        streamer.push(Pipe::Stderr, b"\xe2\x9c");
+        streamer.push(Pipe::Stdout, b"\xa9 ");
+        streamer.push(Pipe::Stderr, b"\x93!");
         assert!(
             sent.lock().unwrap().is_empty(),
             "small writes wait for the batch"
         );
-        streamer.push(&vec![b'x'; STREAM_BATCH]);
+        streamer.push(Pipe::Stdout, &vec![b'x'; STREAM_BATCH]);
         assert_eq!(sent.lock().unwrap().len(), 1, "a full batch goes at once");
-        assert!(sent.lock().unwrap()[0].starts_with("café "));
-        streamer.push(&vec![b'y'; MAX_STREAM]);
-        streamer.push(b"after the cap");
+        // Each pipe's character whole, never mixed with the other's bytes.
+        let first = sent.lock().unwrap()[0].clone();
+        assert!(first.starts_with("café ✓!"), "{:?}", &first[..12]);
+        streamer.push(Pipe::Stdout, &vec![b'y'; MAX_STREAM]);
+        streamer.push(Pipe::Stdout, b"after the cap");
         streamer.finish();
         let sent = sent.lock().unwrap();
         let total: usize = sent.iter().map(String::len).sum();

@@ -130,6 +130,8 @@ struct Session {
     notices: Mutex<Vec<String>>,
     /// Background work; it outlives turns but not the session.
     tasks: Arc<Tasks>,
+    /// Keeps task updates behind the tool call that started their task.
+    gate: Arc<Mutex<CallGate>>,
     state: AsyncMutex<State>,
     /// Set while a prompt runs; `session/cancel` fires it.
     cancel: Mutex<Option<oneshot::Sender<()>>>,
@@ -337,13 +339,21 @@ impl Server {
             terminal: self.terminal.load(Ordering::Relaxed),
             ..TaskView::default()
         };
+        let gate = Arc::new(Mutex::new(CallGate::default()));
         if view.async_tasks || view.terminal {
             let (events, mut received) = mpsc::unbounded_channel();
             tasks.subscribe(events);
-            let (cx, id) = (cx.clone(), id.clone());
+            let (cx, id, gate) = (cx.clone(), id.clone(), gate.clone());
             tokio::spawn(async move {
                 while let Some(event) = received.recv().await {
-                    for update in view.map(&event) {
+                    let Some((call, updates)) = view.map(&event) else {
+                        continue;
+                    };
+                    let ended = matches!(event, TaskEvent::State { .. });
+                    // Sent under the gate's lock, so a call opening meanwhile
+                    // cannot reorder them.
+                    let mut gate = gate.lock().unwrap();
+                    for update in gate.pass(&call, updates, ended) {
                         if send_update(&cx, &id, update).is_err() {
                             return;
                         }
@@ -356,6 +366,7 @@ impl Server {
             mcp: Arc::new(mcp),
             notices: Mutex::new(notices),
             tasks,
+            gate,
             state: AsyncMutex::new(state),
             cancel: Mutex::new(None),
         });
@@ -595,6 +606,7 @@ impl Server {
             let cx = cx.clone();
             let id = id.clone();
             let quota = self.quota.clone();
+            let gate = session.gate.clone();
             tokio::spawn(async move {
                 let mut message = None;
                 let mut terminals = Terminals {
@@ -605,12 +617,30 @@ impl Server {
                     if let Update::MessageStart { id } = &update {
                         message = Some(id.clone());
                     }
+                    // A background call's task may already have updates waiting:
+                    // its `tool_call` goes first, then they do, under the lock.
+                    let background = match &update {
+                        Update::ToolStart { id, arguments, .. }
+                            if arguments["background"] == true =>
+                        {
+                            Some(id.clone())
+                        }
+                        _ => None,
+                    };
+                    let mut gate = background.as_ref().map(|_| gate.lock().unwrap());
                     for mut update in terminals.map(&update, message.as_deref()) {
                         if update["sessionUpdate"] == "usage_update" {
                             quota.lock().unwrap().attach(&mut update);
                         }
                         if send_update(&cx, &id, update).is_err() {
                             return;
+                        }
+                    }
+                    if let (Some(call), Some(gate)) = (&background, gate.as_mut()) {
+                        for update in gate.open(call) {
+                            if send_update(&cx, &id, update).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -917,33 +947,85 @@ impl Terminals {
 struct TaskView {
     async_tasks: bool,
     terminal: bool,
+    /// The tool call that started each running task.
+    calls: HashMap<String, String>,
     /// Tool calls of background shell commands whose terminal is open.
     shells: HashSet<String>,
 }
 
 impl TaskView {
-    fn map(&mut self, event: &TaskEvent) -> Vec<Value> {
+    /// The updates for `event`, with the tool call they belong to.
+    fn map(&mut self, event: &TaskEvent) -> Option<(String, Vec<Value>)> {
+        let call = match event {
+            TaskEvent::Spawned { id, call_id, .. } => {
+                self.calls.insert(id.clone(), call_id.clone());
+                call_id.clone()
+            }
+            TaskEvent::Progress { id, .. } => self.calls.get(id)?.clone(),
+            TaskEvent::Output { call_id, .. } => call_id.clone(),
+            TaskEvent::State { id, call_id, .. } => {
+                self.calls.remove(id);
+                call_id.clone()
+            }
+        };
         let mut updates = if self.async_tasks {
             task_updates(event)
         } else {
             vec![]
         };
-        if !self.terminal {
+        if self.terminal {
+            match event {
+                TaskEvent::Spawned { kind, call_id, .. } if *kind == "shell" => {
+                    self.shells.insert(call_id.clone());
+                }
+                TaskEvent::Output { call_id, data, .. } if self.shells.contains(call_id) => {
+                    updates.push(terminal_delta(call_id, data));
+                }
+                TaskEvent::State { call_id, .. } if self.shells.remove(call_id) => {
+                    updates.push(terminal_exit(call_id, None, None));
+                }
+                _ => {}
+            }
+        }
+        (!updates.is_empty()).then_some((call, updates))
+    }
+}
+
+/// Keeps a session's task updates behind the `tool_call` that started their
+/// task. Turn updates and task updates go out from separate forwarders, so a
+/// fast task's first output could otherwise reach the client before the call
+/// it belongs to. Both send while holding the gate.
+#[derive(Default)]
+struct CallGate {
+    /// Background calls whose `tool_call` went out and whose task goes on.
+    opened: HashSet<String>,
+    /// Updates for a call whose `tool_call` has not gone out yet, and whether
+    /// its task already ended.
+    held: HashMap<String, (Vec<Value>, bool)>,
+}
+
+impl CallGate {
+    /// `call`'s `tool_call` went out: what waited for it, to send next.
+    fn open(&mut self, call: &str) -> Vec<Value> {
+        let (held, ended) = self.held.remove(call).unwrap_or_default();
+        if !ended {
+            self.opened.insert(call.to_owned());
+        }
+        held
+    }
+
+    /// What of a task's `updates` can go out now; `ended` when its task did.
+    fn pass(&mut self, call: &str, updates: Vec<Value>, ended: bool) -> Vec<Value> {
+        if self.opened.contains(call) {
+            if ended {
+                self.opened.remove(call);
+            }
             return updates;
         }
-        match event {
-            TaskEvent::Spawned { kind, call_id, .. } if *kind == "shell" => {
-                self.shells.insert(call_id.clone());
-            }
-            TaskEvent::Output { call_id, data, .. } if self.shells.contains(call_id) => {
-                updates.push(terminal_delta(call_id, data));
-            }
-            TaskEvent::State { call_id, .. } if self.shells.remove(call_id) => {
-                updates.push(terminal_exit(call_id, None, None));
-            }
-            _ => {}
-        }
-        updates
+        let held = self.held.entry(call.to_owned()).or_default();
+        held.0.extend(updates);
+        held.1 |= ended;
+        vec![]
     }
 }
 
@@ -1299,7 +1381,7 @@ mod tests {
             output: PathBuf::from("/x.log"),
         };
         assert!(
-            view.map(&spawned).is_empty(),
+            view.map(&spawned).is_none(),
             "no AIR updates without asyncTasks"
         );
         let output = TaskEvent::Output {
@@ -1307,7 +1389,8 @@ mod tests {
             call_id: "b1".into(),
             data: "listening\n".into(),
         };
-        let delta = view.map(&output);
+        let (call, delta) = view.map(&output).unwrap();
+        assert_eq!(call, "b1");
         assert_eq!(delta[0]["toolCallId"], "b1");
         assert_eq!(
             delta[0]["_meta"]["terminal_output_delta"]["data"],
@@ -1319,7 +1402,7 @@ mod tests {
             call_id: "b1".into(),
             summary: "done".into(),
         };
-        let end = view.map(&state);
+        let (_, end) = view.map(&state).unwrap();
         assert_eq!(end.len(), 1);
         assert_eq!(end[0]["_meta"]["terminal_exit"]["terminal_id"], "b1");
         assert!(
@@ -1332,9 +1415,37 @@ mod tests {
             terminal: true,
             ..TaskView::default()
         };
-        assert_eq!(both.map(&spawned).len(), 2);
-        assert_eq!(both.map(&output).len(), 1);
-        assert_eq!(both.map(&state).len(), 2);
+        let progress = TaskEvent::Progress {
+            id: "t1".into(),
+            summary: "half".into(),
+        };
+        assert_eq!(both.map(&spawned).unwrap().1.len(), 2);
+        // Progress names only its task; it belongs to the task's call.
+        assert_eq!(both.map(&progress).unwrap().0, "b1");
+        assert_eq!(both.map(&output).unwrap().1.len(), 1);
+        assert_eq!(both.map(&state).unwrap().1.len(), 2);
+        assert!(both.map(&progress).is_none(), "an ended task is forgotten");
+    }
+
+    #[test]
+    fn task_updates_wait_for_their_tool_call() {
+        let mut gate = CallGate::default();
+        let update = |n: u32| json!({"n": n});
+        // Output that overtook its call's start waits, then follows it.
+        assert!(gate.pass("c1", vec![update(1)], false).is_empty());
+        assert!(gate.pass("c1", vec![update(2)], false).is_empty());
+        assert_eq!(gate.open("c1"), vec![update(1), update(2)]);
+        assert_eq!(gate.pass("c1", vec![update(3)], false), vec![update(3)]);
+        assert_eq!(gate.pass("c1", vec![update(4)], true), vec![update(4)]);
+        assert!(gate.opened.is_empty(), "an ended task's call is forgotten");
+
+        // A task that ended before its call's start went out.
+        assert!(gate.pass("c2", vec![update(5)], true).is_empty());
+        assert_eq!(gate.open("c2"), vec![update(5)]);
+        assert!(gate.opened.is_empty() && gate.held.is_empty());
+
+        // A background call whose task never started leaves nothing waiting.
+        assert!(gate.open("c3").is_empty());
     }
     use std::path::Path;
 
