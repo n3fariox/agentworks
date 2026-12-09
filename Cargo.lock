@@ -221,8 +221,10 @@ name = "agentworks-codex-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol 3.4.0",
+ "agentworks-acp",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

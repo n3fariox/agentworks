@@ -919,6 +919,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(enabled) = app.catalog.lock().unwrap().data.settings.claude_acp_v2 {
         agentworks_runtime::acp::set_claude_v2(enabled);
     }
+    if let Some(enabled) = app.catalog.lock().unwrap().data.settings.codex_acp_v2 {
+        agentworks_runtime::acp::set_codex_v2(enabled);
+    }
     session_runtime::set_goose_tool_labels(
         app.catalog
             .lock()
@@ -2257,7 +2260,7 @@ async fn get_settings(State(app): State<App>) -> Json<Value> {
     let roots = effective_roots(&app);
     let settings = app.catalog.lock().unwrap().data.settings.clone();
     Json(
-        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"gooseToolLabels":settings.goose_tool_labels.unwrap_or(false),"claudeAcpV2":agentworks_runtime::acp::claude_v2_enabled(),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"shownProviders":settings.shown_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default(),"sessionMcpServers":settings.session_mcp_servers.unwrap_or_default()}),
+        json!({"git":settings.git.unwrap_or_default(),"roots":roots,"maxActiveSessions":settings.max_active_sessions.unwrap_or(catalog::DEFAULT_ACTIVE_SESSIONS),"idleSleepMinutes":settings.idle_sleep_minutes.unwrap_or(catalog::DEFAULT_IDLE_SLEEP_MINUTES),"defaultModels":settings.default_models,"defaultModelProvider":settings.default_model_provider,"claudeDefaultPermissionMode":settings.claude_default_permission_mode.unwrap_or_default(),"codexDefaultPermissionMode":settings.codex_default_permission_mode.unwrap_or_default(),"antigravityDefaultPermissionMode":settings.antigravity_default_permission_mode.unwrap_or_default(),"gooseToolLabels":settings.goose_tool_labels.unwrap_or(false),"claudeAcpV2":agentworks_runtime::acp::claude_v2_enabled(),"codexAcpV2":agentworks_runtime::acp::codex_v2_enabled(),"defaultCommunicationRole":settings.default_communication_role.unwrap_or_default(),"hiddenProviders":settings.hidden_providers.unwrap_or_default(),"shownProviders":settings.shown_providers.unwrap_or_default(),"sessionRouting":settings.session_routing.unwrap_or_default(),"sessionMcpServers":settings.session_mcp_servers.unwrap_or_default()}),
     )
 }
 
@@ -2440,6 +2443,7 @@ async fn save_settings(State(app): State<App>, Json(mut settings): Json<Settings
             .or(current.antigravity_default_permission_mode);
         settings.goose_tool_labels = settings.goose_tool_labels.or(current.goose_tool_labels);
         settings.claude_acp_v2 = settings.claude_acp_v2.or(current.claude_acp_v2);
+        settings.codex_acp_v2 = settings.codex_acp_v2.or(current.codex_acp_v2);
         settings.default_communication_role = settings
             .default_communication_role
             .or(current.default_communication_role);
@@ -2547,6 +2551,9 @@ fn persist_settings(
     let claude_acp_v2 = next
         .claude_acp_v2
         .unwrap_or_else(agentworks_runtime::acp::claude_v2_enabled);
+    let codex_acp_v2 = next
+        .codex_acp_v2
+        .unwrap_or_else(agentworks_runtime::acp::codex_v2_enabled);
     let session_servers = next.session_mcp_servers.clone().unwrap_or_default();
     catalog
         .settings(next)
@@ -2554,6 +2561,7 @@ fn persist_settings(
     timeouts::set_default(policy);
     session_runtime::set_goose_tool_labels(goose_tool_labels);
     agentworks_runtime::acp::set_claude_v2(claude_acp_v2);
+    agentworks_runtime::acp::set_codex_v2(codex_acp_v2);
     mcp::set_session_servers(session_servers);
     Ok(())
 }

@@ -166,3 +166,20 @@ Native custom review also passed with a displayed report and an ordinary prompt
 immediately afterward.
 Live approvals, images, MCP execution, and remote execution have not
 yet been validated. The existing JavaScript adapter remains separately available.
+
+## ACP v2 Preview
+
+The bridge accepts both ACP v1 and ACP v2. In **Settings → Harnesses → Codex**,
+enable **Use ACP v2 for Codex (Preview)** and click **Save** to request v2 for `codex` and
+`codex-rust` connections. Before a UI choice is saved, `AGENTWORKS_ACP_V2=1` sets
+the initial default; a saved setting takes precedence, including switching v2 off.
+Running sessions keep their negotiated protocol until restarted or resumed.
+
+In v2, `session/prompt` inserts an ACP `user_message` with a generated `messageId`,
+acknowledges immediately, queues prompts per session (supporting `idempotencyKey`
+deduplication and `session/cancel` discard of queued prompts), and ends turns via
+`state_update` (`idle` / `requires_action` / `running`). `session/resume` supports
+`replayFrom: {type: "start"}` gated until `replay_complete`, `session/close` cancels
+and drains active turns before unsubscribing, `auth/login` and `auth/logout` handle
+API-key auth, `session/fork` retains native `thread/fork` boundary support, and
+background terminals negotiate `_meta.agentworks.asyncTasks: 1`.

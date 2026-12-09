@@ -33,6 +33,15 @@ fn config_and_permission_round_trip() {
         wire::permission(converted, false)["toolCall"]["rawInput"]["command"],
         "bazel test"
     );
+    let init_v2 = json!({
+        "protocolVersion": 2,
+        "info": {"name": "codex", "version": "1"},
+        "capabilities": {"session": {"systemPrompt": {}, "fork": {}}},
+        "authMethods": [{"type": "agent", "methodId": "api-key", "name": "API key"}]
+    });
+    let init_v1: v1::InitializeResponse =
+        serde_json::from_value(wire::initialize_response(init_v2)).unwrap();
+    assert_eq!(init_v1.auth_methods[0].id().0.as_ref(), "api-key");
 }
 
 #[test]

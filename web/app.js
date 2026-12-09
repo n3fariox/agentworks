@@ -2199,6 +2199,10 @@ async function openSettings(){
         wrap.classList.add('workspace-check-row');body.append(wrap);
       }
       if(provider.id==='codex-rust'){
+        const row=el('label','workspace-check'),v2=el('input');v2.type='checkbox';v2.id='codex-acp-v2';v2.checked=!!settings.codexAcpV2;
+        v2.setAttribute('aria-describedby','codex-acp-v2-note');row.append(v2,document.createTextNode(' Use ACP v2 for Codex (Preview)'));
+        const note=el('div','field-note','After Save, new and restarted Codex sessions use this choice. Running sessions keep their current protocol.');note.id='codex-acp-v2-note';
+        body.append(row,note);
         const modeLabel=el('label','','Default sandbox / permission mode');modeLabel.htmlFor='codex-default-permission-mode';
         const mode=el('select');mode.id='codex-default-permission-mode';
         for(const [value,name] of [['agent-full-access','Full access'],['read-only','Read-only'],['workspace-write','Workspace access'],['agent','Auto review']]){
@@ -2247,7 +2251,7 @@ $('settings-form').onsubmit=async event=>{
     const hiddenProviders=powers.filter(power=>!optIn.has(power.dataset.visible)&&power.getAttribute('aria-checked')!=='true').map(power=>power.dataset.visible);
     const shownProviders=powers.filter(power=>optIn.has(power.dataset.visible)&&power.getAttribute('aria-checked')==='true').map(power=>power.dataset.visible);
     const timeouts=timeoutControls.pendingDefault();
-    const settings=await api('/api/settings',{method:'PUT',body:JSON.stringify({git:gitSettings.value(),roots:rootValues().filter(Boolean),defaultModels,defaultModelProvider:$('default-model-provider')?.value||null,claudeDefaultPermissionMode:$('claude-default-permission-mode')?.value,codexDefaultPermissionMode:$('codex-default-permission-mode')?.value,antigravityDefaultPermissionMode:$('antigravity-default-permission-mode')?.value,gooseToolLabels:$('goose-tool-labels')?.checked,claudeAcpV2:$('claude-acp-v2')?.checked,hiddenProviders,shownProviders,defaultCommunicationRole:$('default-communication-role').value,sessionRouting:readRoutingSettings(),maxActiveSessions:Number.isInteger($('max-active-sessions').valueAsNumber)?$('max-active-sessions').valueAsNumber:undefined,idleSleepMinutes:Number.isFinite($('idle-sleep-hours').valueAsNumber)?Math.round($('idle-sleep-hours').valueAsNumber*60):undefined,...(timeouts?{timeouts}:{})})});
+    const settings=await api('/api/settings',{method:'PUT',body:JSON.stringify({git:gitSettings.value(),roots:rootValues().filter(Boolean),defaultModels,defaultModelProvider:$('default-model-provider')?.value||null,claudeDefaultPermissionMode:$('claude-default-permission-mode')?.value,codexDefaultPermissionMode:$('codex-default-permission-mode')?.value,antigravityDefaultPermissionMode:$('antigravity-default-permission-mode')?.value,gooseToolLabels:$('goose-tool-labels')?.checked,claudeAcpV2:$('claude-acp-v2')?.checked,codexAcpV2:$('codex-acp-v2')?.checked,hiddenProviders,shownProviders,defaultCommunicationRole:$('default-communication-role').value,sessionRouting:readRoutingSettings(),maxActiveSessions:Number.isInteger($('max-active-sessions').valueAsNumber)?$('max-active-sessions').valueAsNumber:undefined,idleSleepMinutes:Number.isFinite($('idle-sleep-hours').valueAsNumber)?Math.round($('idle-sleep-hours').valueAsNumber*60):undefined,...(timeouts?{timeouts}:{})})});
     if(timeouts)timeoutControls.acceptDefault(timeouts);
     config.roots=settings.roots;config.defaultModels=settings.defaultModels;config.defaultModelProvider=settings.defaultModelProvider;for(const p of config.providers)p.hidden=providerHidden(p,settings);config.defaultCommunicationRole=settings.defaultCommunicationRole||'participant';config.sessionRouting=settings.sessionRouting;applyRoots();
     $('settings-dialog').close();toast('Settings saved. They apply to new sessions.','success');

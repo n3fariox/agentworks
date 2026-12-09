@@ -70,6 +70,11 @@ pub fn initialize_response(mut value: Value) -> Value {
     }
     value["agentCapabilities"] = old;
     value["agentInfo"] = value["info"].clone();
+    if let Some(methods) = value.get_mut("authMethods").and_then(Value::as_array_mut) {
+        for method in methods {
+            rename(method, "methodId", "id");
+        }
+    }
     if value["_meta"]["agentworks"]["asyncTasks"] == 1 {
         value["_meta"]["jetbrains"]["air"] = json!({"version":1,"capabilities":["asyncTasks"]});
     }

@@ -67,7 +67,10 @@ impl Tasks {
             .retain(|(thread, _), _| !threads.contains(thread));
     }
 }
-fn capability(p: &Value) -> bool {
+fn capability(p: &Value, v2: bool) -> bool {
+    if v2 {
+        return p["capabilities"]["_meta"]["agentworks"]["asyncTasks"] == 1;
+    }
     let air = &p["clientCapabilities"]["_meta"]["jetbrains"]["air"];
     air["version"].as_u64().is_some_and(|v| v >= 1)
         && air["capabilities"]
@@ -75,14 +78,18 @@ fn capability(p: &Value) -> bool {
             .is_some_and(|caps| caps.iter().any(|v| v == "asyncTasks"))
 }
 impl Bridge {
-    pub(super) fn negotiate_tasks(&self, p: &Value, response: &mut Value) {
-        let enabled = capability(p);
+    pub(super) fn negotiate_tasks(&self, p: &Value, response: &mut Value, v2: bool) {
+        let enabled = capability(p, v2);
         let mut jobs = self.async_tasks.lock().unwrap();
         jobs.enabled = enabled;
         jobs.list_supported = true;
         if enabled {
-            response["_meta"]["jetbrains"] =
-                json!({"air":{"version":1,"capabilities":["asyncTasks"]}});
+            if v2 {
+                response["_meta"]["agentworks"]["asyncTasks"] = json!(1);
+            } else {
+                response["_meta"]["jetbrains"] =
+                    json!({"air":{"version":1,"capabilities":["asyncTasks"]}});
+            }
         }
     }
     pub(super) fn open_tasks(&self, root: &str) {
@@ -134,7 +141,7 @@ impl Bridge {
     }
     fn finish_task(
         &self,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         context: &Context,
         item: &str,
         state: &str,
@@ -159,7 +166,7 @@ impl Bridge {
     }
     pub(super) fn observe_tasks(
         self: &Arc<Self>,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         method: &str,
         p: &Value,
     ) -> Result<()> {
@@ -209,7 +216,7 @@ impl Bridge {
         }
         Ok(())
     }
-    fn refresh_tasks(self: &Arc<Self>, cx: &ConnectionTo<Client>, context: Context) -> Result<()> {
+    fn refresh_tasks(self: &Arc<Self>, cx: &AgentConnection, context: Context) -> Result<()> {
         {
             let mut jobs = self.async_tasks.lock().unwrap();
             if !jobs.list_supported || !jobs.current(&context) {
@@ -256,7 +263,7 @@ impl Bridge {
             Ok(())
         })
     }
-    pub(super) async fn restore_tasks(&self, cx: &ConnectionTo<Client>, root: &str) {
+    pub(super) async fn restore_tasks(&self, cx: &AgentConnection, root: &str) {
         // History announces the descendant tree first, so job notifications have a known owner.
         let threads: Vec<_> = std::iter::once(root.to_owned())
             .chain(self.children.lock().unwrap().keys().cloned())
@@ -310,7 +317,7 @@ impl Bridge {
             "Codex background-terminal pagination exceeds the limit",
         ))
     }
-    async fn reconcile_tasks(&self, cx: &ConnectionTo<Client>, context: &Context) {
+    async fn reconcile_tasks(&self, cx: &AgentConnection, context: &Context) {
         let gate = {
             let mut jobs = self.async_tasks.lock().unwrap();
             if !jobs.list_supported || !jobs.current(context) {
@@ -346,7 +353,7 @@ impl Bridge {
     }
     fn apply_tasks(
         &self,
-        cx: &ConnectionTo<Client>,
+        cx: &AgentConnection,
         context: &Context,
         snapshot: Vec<Value>,
     ) -> Result<()> {
@@ -417,7 +424,7 @@ impl Bridge {
         }
         Ok(())
     }
-    pub(super) async fn stop_task(&self, cx: &ConnectionTo<Client>, p: &Value) -> Result<Value> {
+    pub(super) async fn stop_task(&self, cx: &AgentConnection, p: &Value) -> Result<Value> {
         let root = field(p, "sessionId")?;
         let id = field(p, "asyncTaskId")?;
         let task = {

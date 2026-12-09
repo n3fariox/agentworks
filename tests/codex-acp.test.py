@@ -350,14 +350,14 @@ def harness():
             send(dict(id=v["id"], result=result))
 
 
-class BridgeTests(unittest.TestCase):
+class BridgeFixture(unittest.TestCase):
     def setUp(self):
         root = Path(__file__).resolve().parents[1]
         binary = os.environ.get("CODEX_ACP_TEST_BIN", str(root / "target/debug/agentworks-codex-acp"))
         env=dict(os.environ, CODEX_PATH=str(Path(__file__).resolve()))
         if self._testMethodName == "test_skill_discovery_failure_keeps_session_usable":
             env["ACP_FIXTURE_SKILLS_ERROR"]="1"
-        if self._testMethodName=="test_cancel_native_compaction":
+        if self._testMethodName in ("test_cancel_native_compaction", "test_v2_close_during_held_compaction_drains_queue"):
             env["ACP_FIXTURE_HOLD_COMPACT"]="1"
         if self._testMethodName=="test_subagents_missing_child_history_keeps_parent_loadable":
             env["ACP_FIXTURE_MISSING_CHILD"]="1"
@@ -365,7 +365,7 @@ class BridgeTests(unittest.TestCase):
         self.addCleanup(self.native_fixture.cleanup)
         self.native_log=Path(self.native_fixture.name)/"native.jsonl"
         env["ACP_FIXTURE_NATIVE_LOG"]=str(self.native_log)
-        if self._testMethodName.startswith("test_async_"):
+        if self._testMethodName.startswith(("test_async_", "test_v2_async_")):
             if self._testMethodName != "test_async_without_negotiation":env["ACP_FIXTURE_ASYNC"]="1"
             if self._testMethodName == "test_async_old_native_keeps_ordinary_turns_usable":env["ACP_FIXTURE_OLD_BACKGROUND"]="1"
         if self._testMethodName == "test_system_prompt_preserves_config_override":
@@ -391,6 +391,8 @@ class BridgeTests(unittest.TestCase):
             env["ACP_FIXTURE_HIDDEN_RESUME_MODELS"] = "1"
         if self._testMethodName == "test_resume_keeps_recorded_model_when_model_list_errors":
             env["ACP_FIXTURE_MODEL_ERROR"] = "1"
+        if self._testMethodName == "test_v2_auth_login_and_logout":
+            env["CODEX_API_KEY"] = "test-api-key"
         self.process = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.addCleanup(self.close)
         self.messages = queue.Queue()
@@ -403,21 +405,31 @@ class BridgeTests(unittest.TestCase):
             self.messages.put(None)
 
         threading.Thread(target=read, daemon=True).start()
-        if self._testMethodName.startswith("test_async_") and self._testMethodName != "test_async_without_negotiation":
+        if self._testMethodName.startswith(("test_async_", "test_v2_async_")) and self._testMethodName != "test_async_without_negotiation":
             capabilities_async = True
         else:
             capabilities_async = False
-        capabilities = dict(elicitation=dict(form={}), session=dict(configOptions=dict(boolean={})))
-        if self._testMethodName not in ("test_subagents_without_client_capability","test_async_child_without_subagent_capability_routes_jobs_to_root"):
-            capabilities["subagents"] = {}
-        if capabilities_async:
-            capabilities["_meta"]=dict(jetbrains=dict(air=dict(version=1,capabilities=["asyncTasks"])))
-        init = self.call("initialize", dict(protocolVersion=1, clientCapabilities=capabilities))
-        self.assertEqual(init["_meta"]["agentworks"],dict(modelDiscovery=True,permissionModeOnOpen=True))
-        self.assertEqual("asyncTasks" in init.get("_meta",{}).get("jetbrains",{}).get("air",{}).get("capabilities",[]),capabilities_async)
-        self.assertTrue(init["agentCapabilities"]["loadSession"])
-        self.assertEqual(init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"], {})
-        self.assertEqual(init["agentCapabilities"]["sessionCapabilities"]["resume"], {})
+        if getattr(self, "protocol_version", 1) == 2:
+            capabilities = dict(elicitation=dict(form={}))
+            if capabilities_async:
+                capabilities["_meta"]=dict(agentworks=dict(asyncTasks=1))
+            init = self.call("initialize", dict(protocolVersion=2, info=dict(name="wire-test", version="1"), capabilities=capabilities))
+            self.assertEqual(init["protocolVersion"], 2)
+            self.assertEqual(init["_meta"]["agentworks"], dict(modelDiscovery=True, permissionModeOnOpen=True, **({"asyncTasks": 1} if capabilities_async else {})))
+            self.assertIn("session", init["capabilities"])
+            self.assertEqual(init["authMethods"][0]["methodId"], "api-key")
+        else:
+            capabilities = dict(elicitation=dict(form={}), session=dict(configOptions=dict(boolean={})))
+            if self._testMethodName not in ("test_subagents_without_client_capability","test_async_child_without_subagent_capability_routes_jobs_to_root"):
+                capabilities["subagents"] = {}
+            if capabilities_async:
+                capabilities["_meta"]=dict(jetbrains=dict(air=dict(version=1,capabilities=["asyncTasks"])))
+            init = self.call("initialize", dict(protocolVersion=1, clientCapabilities=capabilities))
+            self.assertEqual(init["_meta"]["agentworks"],dict(modelDiscovery=True,permissionModeOnOpen=True))
+            self.assertEqual("asyncTasks" in init.get("_meta",{}).get("jetbrains",{}).get("air",{}).get("capabilities",[]),capabilities_async)
+            self.assertTrue(init["agentCapabilities"]["loadSession"])
+            self.assertEqual(init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"], {})
+            self.assertEqual(init["agentCapabilities"]["sessionCapabilities"]["resume"], {})
 
     def close(self):
         self.process.stdin.close()
@@ -468,6 +480,11 @@ class BridgeTests(unittest.TestCase):
     def prompt(self, text):
         return self.call("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text=text)]))
 
+    def native_requests(self):
+        return [json.loads(line) for line in self.native_log.read_text().splitlines()]
+
+
+class BridgeTests(BridgeFixture):
     def test_model_discovery_never_opens_a_thread(self):
         result=self.call("_agentworks/models/list", {})
         self.assertEqual(result["configOptions"][0]["options"][0]["value"], "test-model")
@@ -842,9 +859,6 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(response["result"]["stopReason"],"cancelled")
         self.assertEqual(self.prompt("normal")["stopReason"],"end_turn")
 
-    def native_requests(self):
-        return [json.loads(line) for line in self.native_log.read_text().splitlines()]
-
     def job_event(self, task, state=None):
         def match(v):
             u=v.get("params",{}).get("update",{})
@@ -974,6 +988,173 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(response["error"]["data"]["codexErrorInfo"], "usageLimitExceeded")
         self.send("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="exit")]))
         self.process.wait(timeout=5)
+
+
+class V2Tests(BridgeFixture):
+    protocol_version = 2
+
+    def updates(self, kind=None, session_id="thread-1"):
+        items = [
+            v["params"]["update"]
+            for v in self.seen
+            if v.get("method") == "session/update"
+            and v["params"].get("sessionId") == session_id
+            and (kind is None or v["params"]["update"].get("sessionUpdate") == kind)
+        ]
+        return items
+
+    def idle(self, session_id="thread-1"):
+        match = (
+            lambda v: v.get("method") == "session/update"
+            and v["params"].get("sessionId") == session_id
+            and v["params"]["update"].get("sessionUpdate") == "state_update"
+            and v["params"]["update"].get("state") == "idle"
+            and "stopReason" in v["params"]["update"]
+        )
+        return next((v for v in reversed(self.seen) if match(v)), None) or self.until(match)
+
+    def test_v2_acceptance_is_separate_from_completion_and_cancel(self):
+        options = self.session()["configOptions"]
+        self.assertIn("model", [o["configId"] for o in options])
+        configured = self.call(
+            "session/set_config_option",
+            dict(sessionId="thread-1", configId="fast-mode", type="boolean", value=True),
+        )
+        self.assertTrue(next(o for o in configured["configOptions"] if o["configId"] == "fast-mode")["currentValue"])
+        accepted = self.call(
+            "session/prompt",
+            dict(sessionId="thread-1", prompt=[dict(type="text", text="wait")]),
+        )
+        self.assertIsInstance(accepted["messageId"], str)
+        self.assertNotIn("stopReason", accepted)
+        self.until(lambda v: v.get("method") == "session/request_permission")
+        self.assertEqual(self.updates("user_message")[0]["messageId"], accepted["messageId"])
+        self.send("session/cancel", dict(sessionId="thread-1"), request=False)
+        idle = self.idle()["params"]["update"]
+        self.assertEqual(idle["stopReason"], "cancelled")
+
+    def test_v2_idempotent_retries_do_not_insert_twice(self):
+        self.session()
+        accepted = self.call(
+            "session/prompt",
+            dict(sessionId="thread-1", prompt=[dict(type="text", text="wait")], idempotencyKey="first"),
+        )
+        self.until(lambda v: v.get("method") == "session/request_permission")
+        duplicate = self.call(
+            "session/prompt",
+            dict(sessionId="thread-1", prompt=[dict(type="text", text="wait")], idempotencyKey="first"),
+        )
+        self.assertEqual(duplicate, accepted)
+        self.assertEqual(len(self.updates("user_message")), 1)
+        conflict_id = self.send(
+            "session/prompt",
+            dict(sessionId="thread-1", prompt=[dict(type="text", text="different")], idempotencyKey="first"),
+        )
+        conflict = self.until(lambda v: v.get("id") == conflict_id and "method" not in v)
+        self.assertEqual(conflict["error"]["code"], -32602)
+        self.send("session/cancel", dict(sessionId="thread-1"), request=False)
+        self.assertEqual(self.idle()["params"]["update"]["stopReason"], "cancelled")
+
+    def test_v2_cancel_discards_queued_uninserted_prompts(self):
+        self.session()
+        self.call("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="wait")]))
+        self.until(lambda v: v.get("method") == "session/request_permission")
+        queued = self.send("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="normal")]))
+        self.send("session/cancel", dict(sessionId="thread-1"), request=False)
+        response = self.until(lambda v: v.get("id") == queued and "method" not in v)
+        self.assertEqual(response["error"]["code"], -32800)
+        self.assertEqual(len(self.updates("user_message")), 1)
+
+    def test_v2_close_cancels_foreground_before_response(self):
+        self.session()
+        self.call("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="wait")]))
+        self.until(lambda v: v.get("method") == "session/request_permission")
+        self.assertEqual(self.call("session/close", dict(sessionId="thread-1")), {})
+        self.assertEqual(self.updates("state_update")[-1]["stopReason"], "cancelled")
+        rejected = self.send("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="normal")]))
+        self.assertIn("error", self.until(lambda v: v.get("id") == rejected and "method" not in v))
+
+    def test_v2_resume_replay_has_boundary_and_active_preservation(self):
+        self.call("session/resume", dict(sessionId="thread-1", cwd="/tmp", mcpServers=[], replayFrom=dict(type="start")))
+        updates = self.updates()
+        boundary = next(i for i, u in enumerate(updates) if u["sessionUpdate"] == "replay_complete")
+        self.assertGreater(boundary, 0)
+        self.assertEqual(updates[boundary + 1]["sessionUpdate"], "state_update")
+        self.assertEqual(updates[boundary + 1]["state"], "idle")
+        self.call("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="wait")]))
+        self.until(lambda v: v.get("method") == "session/request_permission")
+        second_start = len(self.updates())
+        self.call("session/resume", dict(sessionId="thread-1", cwd="/tmp", mcpServers=[], replayFrom=dict(type="start", _meta=dict(test=1))))
+        after_second = self.updates()[second_start:]
+        second_boundary = next(i for i, u in enumerate(after_second) if u["sessionUpdate"] == "replay_complete")
+        self.assertEqual(after_second[second_boundary + 1]["sessionUpdate"], "state_update")
+        self.assertEqual(after_second[second_boundary + 1]["state"], "requires_action")
+        self.send("session/cancel", dict(sessionId="thread-1"), request=False)
+        self.assertEqual(self.idle()["params"]["update"]["stopReason"], "cancelled")
+        bad_cursor = self.send("session/resume", dict(sessionId="thread-1", cwd="/tmp", mcpServers=[], replayFrom=dict(type="other")))
+        self.assertEqual(self.until(lambda v: v.get("id") == bad_cursor)["error"]["code"], -32602)
+
+    def test_v2_close_during_held_compaction_drains_queue(self):
+        self.session()
+        self.call("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="/compact")]))
+        self.until(lambda v: v.get("method") == "session/update" and v["params"]["update"].get("sessionUpdate") == "compaction_update")
+        queued = self.send("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="normal")]))
+        self.assertEqual(self.call("session/close", dict(sessionId="thread-1")), {})
+        match = lambda v: v.get("id") == queued and "method" not in v
+        response = next((v for v in self.seen if match(v)), None) or self.until(match)
+        self.assertEqual(response["error"]["code"], -32800)
+        self.assertEqual(self.updates("state_update")[-1]["stopReason"], "cancelled")
+
+    def test_v2_async_background_extension_and_stop(self):
+        self.session()
+        self.call("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="async-start")]))
+        self.idle()
+        spawned_match = lambda v: v.get("params", {}).get("update", {}).get("sessionUpdate") == "_agentworks/async_task_spawned"
+        spawned = next((v for v in reversed(self.seen) if spawned_match(v)), None) or self.until(spawned_match)
+        self.assertEqual(spawned["params"]["update"]["asyncTaskId"], "bg-command")
+        self.assertEqual(self.call("_session/async_task/stop", dict(sessionId="thread-1", asyncTaskId="bg-command")), dict(stopped=True))
+        ended_match = lambda v: v.get("params", {}).get("update", {}).get("sessionUpdate") == "_agentworks/async_task_state_update" and v["params"]["update"].get("state") == "stopped"
+        ended = next((v for v in reversed(self.seen) if ended_match(v)), None) or self.until(ended_match)
+        self.assertEqual(ended["params"]["update"]["asyncTaskId"], "bg-command")
+
+    def test_v2_errors_after_acceptance_are_idle_errors(self):
+        self.session()
+        accepted = self.call("session/prompt", dict(sessionId="thread-1", prompt=[dict(type="text", text="fail")]))
+        self.assertIsInstance(accepted["messageId"], str)
+        idle = self.idle()["params"]["update"]
+        self.assertEqual(idle["stopReason"], "error")
+        self.assertEqual(idle["error"]["data"]["codexErrorInfo"], "usageLimitExceeded")
+
+    def test_v2_auth_login_and_logout(self):
+        self.assertEqual(self.call("auth/login", dict(methodId="api-key")), {})
+        self.assertEqual(self.call("auth/logout", {}), {})
+        requests = [v["method"] for v in self.native_requests()]
+        self.assertIn("account/login/start", requests)
+        self.assertIn("account/logout", requests)
+
+    def test_v2_failed_delete_retains_live_session(self):
+        self.call("session/resume", dict(sessionId="refuse-delete", cwd="/tmp", mcpServers=[]))
+        request_id = self.send("session/delete", dict(sessionId="refuse-delete"))
+        response = self.until(lambda v: v.get("id") == request_id and "method" not in v)
+        self.assertIn("error", response)
+        accepted = self.call("session/prompt", dict(sessionId="refuse-delete", prompt=[dict(type="text", text="normal")]))
+        self.assertIsInstance(accepted["messageId"], str)
+        self.assertEqual(self.idle("refuse-delete")["params"]["update"]["stopReason"], "end_turn")
+
+    def test_v2_null_system_prompt_is_accepted(self):
+        created = self.call("session/new", dict(cwd="/tmp", mcpServers=[], systemPrompt=None))
+        self.assertEqual(created["sessionId"], "thread-1")
+        self.assertEqual(self.call("session/close", dict(sessionId="thread-1")), {})
+        resumed = self.call("session/resume", dict(sessionId="thread-1", cwd="/tmp", mcpServers=[], systemPrompt=None))
+        self.assertEqual(resumed["sessionId"], "thread-1")
+
+    def test_v2_set_config_on_unknown_session_returns_not_found(self):
+        req = self.send(
+            "session/set_config_option",
+            dict(sessionId="missing", configId="fast-mode", type="boolean", value=True),
+        )
+        response = self.until(lambda v: v.get("id") == req and "method" not in v)
+        self.assertEqual(response["error"]["code"], -32002)
 
 
 if __name__ == "__main__":
