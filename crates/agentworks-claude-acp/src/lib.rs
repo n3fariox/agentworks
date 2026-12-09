@@ -4448,6 +4448,102 @@ fn protocol_agent(bridge: Arc<Bridge>, v2: bool) -> impl ConnectTo<Client> {
         })
 }
 
+struct FailedMcp {
+    name: String,
+    status: String,
+    error: Option<String>,
+    detail: String,
+}
+
+fn collect_mcp_warnings(warned: &mut HashMap<String, String>, servers: &Value) -> Vec<FailedMcp> {
+    let Some(servers) = servers.as_array() else {
+        return Vec::new();
+    };
+    let mut newly_failed = Vec::new();
+    for server in servers {
+        let name = server["name"].as_str().unwrap_or("unknown");
+        let status = server["status"].as_str().unwrap_or("");
+        if !matches!(status, "failed" | "needs-auth" | "error") {
+            if status == "connected" {
+                warned.remove(name);
+            }
+            continue;
+        }
+        let error = nonblank(&server["error"]).map(str::to_owned);
+        let detail = error
+            .as_deref()
+            .map(|e| format!("{status}: {e}"))
+            .unwrap_or_else(|| status.to_owned());
+        if warned.get(name).map(String::as_str) == Some(detail.as_str()) {
+            continue;
+        }
+        warned.insert(name.to_owned(), detail.clone());
+        newly_failed.push(FailedMcp {
+            name: name.to_owned(),
+            status: status.to_owned(),
+            error,
+            detail,
+        });
+    }
+    newly_failed
+}
+
+fn mcp_notice_update(newly_failed: &[FailedMcp]) -> Value {
+    if newly_failed.len() == 1 {
+        let f = &newly_failed[0];
+        let title = if f.status == "needs-auth" {
+            format!("MCP server \"{}\" requires authentication", f.name)
+        } else {
+            format!("MCP server \"{}\" failed to start", f.name)
+        };
+        let description = f.error.clone().or_else(|| {
+            (f.status != "failed" && f.status != "needs-auth")
+                .then(|| format!("Status: {}", f.status))
+        });
+        let mut notice = json!({
+            "sessionUpdate": "notice",
+            "severity": "warning",
+            "title": title,
+        });
+        if let Some(description) = description {
+            notice["description"] = json!(description);
+        }
+        notice
+    } else {
+        let description = newly_failed
+            .iter()
+            .map(|f| format!("• {} ({})", f.name, f.detail))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let auth_count = newly_failed
+            .iter()
+            .filter(|f| f.status == "needs-auth")
+            .count();
+        let fail_count = newly_failed.len() - auth_count;
+        let title = if auth_count == newly_failed.len() {
+            format!("{} MCP servers require authentication", newly_failed.len())
+        } else if fail_count == newly_failed.len() {
+            format!("{} MCP servers failed to start", newly_failed.len())
+        } else {
+            let auth_part = if auth_count == 1 {
+                "1 needs authentication".to_owned()
+            } else {
+                format!("{auth_count} need authentication")
+            };
+            format!(
+                "{} MCP servers unavailable ({auth_part}, {fail_count} failed)",
+                newly_failed.len()
+            )
+        };
+        json!({
+            "sessionUpdate": "notice",
+            "severity": "warning",
+            "title": title,
+            "description": description,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4607,101 +4703,5 @@ mod tests {
                 "description": "• broken (failed: timeout)\n• corp (needs-auth)"
             })
         );
-    }
-}
-
-struct FailedMcp {
-    name: String,
-    status: String,
-    error: Option<String>,
-    detail: String,
-}
-
-fn collect_mcp_warnings(warned: &mut HashMap<String, String>, servers: &Value) -> Vec<FailedMcp> {
-    let Some(servers) = servers.as_array() else {
-        return Vec::new();
-    };
-    let mut newly_failed = Vec::new();
-    for server in servers {
-        let name = server["name"].as_str().unwrap_or("unknown");
-        let status = server["status"].as_str().unwrap_or("");
-        if !matches!(status, "failed" | "needs-auth" | "error") {
-            if status == "connected" {
-                warned.remove(name);
-            }
-            continue;
-        }
-        let error = nonblank(&server["error"]).map(str::to_owned);
-        let detail = error
-            .as_deref()
-            .map(|e| format!("{status}: {e}"))
-            .unwrap_or_else(|| status.to_owned());
-        if warned.get(name).map(String::as_str) == Some(detail.as_str()) {
-            continue;
-        }
-        warned.insert(name.to_owned(), detail.clone());
-        newly_failed.push(FailedMcp {
-            name: name.to_owned(),
-            status: status.to_owned(),
-            error,
-            detail,
-        });
-    }
-    newly_failed
-}
-
-fn mcp_notice_update(newly_failed: &[FailedMcp]) -> Value {
-    if newly_failed.len() == 1 {
-        let f = &newly_failed[0];
-        let title = if f.status == "needs-auth" {
-            format!("MCP server \"{}\" requires authentication", f.name)
-        } else {
-            format!("MCP server \"{}\" failed to start", f.name)
-        };
-        let description = f.error.clone().or_else(|| {
-            (f.status != "failed" && f.status != "needs-auth")
-                .then(|| format!("Status: {}", f.status))
-        });
-        let mut notice = json!({
-            "sessionUpdate": "notice",
-            "severity": "warning",
-            "title": title,
-        });
-        if let Some(description) = description {
-            notice["description"] = json!(description);
-        }
-        notice
-    } else {
-        let description = newly_failed
-            .iter()
-            .map(|f| format!("• {} ({})", f.name, f.detail))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let auth_count = newly_failed
-            .iter()
-            .filter(|f| f.status == "needs-auth")
-            .count();
-        let fail_count = newly_failed.len() - auth_count;
-        let title = if auth_count == newly_failed.len() {
-            format!("{} MCP servers require authentication", newly_failed.len())
-        } else if fail_count == newly_failed.len() {
-            format!("{} MCP servers failed to start", newly_failed.len())
-        } else {
-            let auth_part = if auth_count == 1 {
-                "1 needs authentication".to_owned()
-            } else {
-                format!("{auth_count} need authentication")
-            };
-            format!(
-                "{} MCP servers unavailable ({auth_part}, {fail_count} failed)",
-                newly_failed.len()
-            )
-        };
-        json!({
-            "sessionUpdate": "notice",
-            "severity": "warning",
-            "title": title,
-            "description": description,
-        })
     }
 }
