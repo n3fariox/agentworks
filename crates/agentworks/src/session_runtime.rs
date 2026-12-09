@@ -739,6 +739,12 @@ pub async fn run(
                 // publish sends the normalized controls; the raw update has no
                 // transcript content and need not be persisted a second time.
                 continue;
+            } else if !is_child && update["sessionUpdate"] == "notice" {
+                // Notices are transient live events rather than persistent session history.
+                if !notify_replaying.load(Ordering::SeqCst) {
+                    let _ = notify_s.tx.send(json!({"kind":"acp","data":update}));
+                }
+                continue;
             }
             if import_pending && notify_replaying.load(Ordering::SeqCst) {
                 let mut staged=notify_history.lock().unwrap();staged.1+=update.to_string().len();

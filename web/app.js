@@ -1294,6 +1294,13 @@ function consume(e,live=false){
         const text=(d.entries||[]).map(p=>`- ${p.status==='completed'?'✓':'○'} ${p.content}`).join('\n');
         transcript.push({id:itemId(),type:'plan',text});break;
       }
+      case 'notice':{
+        if(typeof d.title==='string'&&d.title){
+          assistant=null;
+          const description=typeof d.description==='string'&&d.description.trim()?d.description:null;
+          transcript.push({id:itemId(),type:'notice',severity:typeof d.severity==='string'?d.severity:'info',title:d.title,description,text:description?`${d.title}\n${description}`:d.title});
+        }break;
+      }
       default:break;
     }
   }
@@ -1548,6 +1555,27 @@ function draw(){
         node=el('details','compaction-card');node.append(el('summary'),el('div','compaction-summary'));
         // Nothing to expand without a summary.
         node.querySelector('summary').onclick=event=>{if(!item.summary)event.preventDefault();};
+      }else if(item.type==='notice'&&item.title){
+        const severity=['info','warning','error'].includes(item.severity)?item.severity:'info';
+        const dismiss=el('button','notice-dismiss','×');
+        dismiss.type='button';dismiss.setAttribute('aria-label','Dismiss notice');dismiss.title='Dismiss until session restarts';
+        dismiss.onclick=event=>{
+          event.preventDefault();event.stopPropagation();
+          transcript=transcript.filter(v=>v!==item);
+          nodes.delete(item.id);node.remove();draw();
+        };
+        if(item.description?.includes('\n')){
+          node=el('details',`notice-card notice-${severity}`);
+          const summary=el('summary','notice-summary');
+          summary.append(el('span','notice-title',item.title),dismiss);
+          node.append(summary,el('div','notice-description',item.description));
+        }else{
+          node=el('div',`notice-card notice-${severity}`);
+          const header=el('div','notice-header');
+          header.append(el('div','notice-title',item.title),dismiss);
+          node.append(header);
+          if(item.description)node.append(el('div','notice-description',item.description));
+        }
       }else node=el('div',item.type==='error'?'error-card':'notice-card',item.text);
       nodes.set(item.id,node);area.append(node);
     }else if(!node.isConnected)area.append(node);

@@ -240,17 +240,18 @@ pub fn seed(
         .take_while(|e| e["seq"].as_u64().unwrap_or(u64::MAX) <= boundary)
         .filter(|e| carries(e["kind"].as_str().unwrap_or("")))
         .filter(|e| {
-            e["kind"] != "acp"
-                || matches!(
-                    e["data"]["sessionUpdate"].as_str(),
-                    Some(
-                        "user_message_chunk"
-                            | "agent_message_chunk"
-                            | "tool_call"
-                            | "tool_call_update"
-                            | "plan"
-                    )
-                )
+            !crate::transcript_history::is_legacy_mcp_warning(e)
+                && (e["kind"] != "acp"
+                    || matches!(
+                        e["data"]["sessionUpdate"].as_str(),
+                        Some(
+                            "user_message_chunk"
+                                | "agent_message_chunk"
+                                | "tool_call"
+                                | "tool_call_update"
+                                | "plan"
+                        )
+                    ))
         })
         .map(|e| {
             let mut event = e.clone();

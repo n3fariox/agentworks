@@ -92,15 +92,45 @@ fn usage_cells(d: &Value) -> Option<Vec<String>> {
     Some(cells)
 }
 
-/// Drops events a full snapshot makes redundant: settings events, and usage
-/// updates whose every value a later one replaces. The context reading before the
-/// newest is kept, since the newest is compared with it.
+/// Legacy `warn_failed_mcp` messages that were emitted as raw `agent_message_chunk`
+/// warnings before ACP `notice` updates; they are temporary and skipped on replay.
+pub fn is_legacy_mcp_warning(event: &Value) -> bool {
+    if event["kind"] != "acp"
+        || event["data"]["sessionUpdate"] != "agent_message_chunk"
+        || event["data"]["content"]["type"] != "text"
+    {
+        return false;
+    }
+    let Some(text) = event["data"]["content"]["text"].as_str() else {
+        return false;
+    };
+    let mut saw_line = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        if !(trimmed.starts_with("Warning: MCP server `")
+            && trimmed.contains("` failed to start (")
+            && trimmed.ends_with(")."))
+        {
+            return false;
+        }
+    }
+    saw_line
+}
+
+/// Drops events a full snapshot makes redundant: settings events, legacy transient
+/// MCP warnings, and usage updates whose every value a later one replaces. The
+/// context reading before the newest is kept, since the newest is compared with it.
 pub fn without_superseded(events: Vec<Value>) -> Vec<Value> {
     let mut covered = std::collections::HashSet::new();
     let mut contexts = 0;
     let mut keep = vec![true; events.len()];
     for (i, e) in events.iter().enumerate().rev() {
         if SETTINGS.contains(&e["kind"].as_str().unwrap_or(""))
+            || is_legacy_mcp_warning(e)
             || (e["kind"] == "acp"
                 && matches!(
                     e["data"]["sessionUpdate"].as_str(),
@@ -197,6 +227,10 @@ pub async fn older(
             )
         })?;
     let earliest = events.first().map(|e| e["seq"].clone());
+    let events: Vec<Value> = events
+        .into_iter()
+        .filter(|e| !is_legacy_mcp_warning(e))
+        .collect();
     Ok(Json(
         json!({"before":page.before,"events":events,"hasMore":more,"earliestSeq":earliest}),
     ))
@@ -314,6 +348,17 @@ mod tests {
         // One oversized event is still shown.
         let big = vec![json!({"seq":1,"kind":"acp","text":"x".repeat(OPEN_BYTES * 2)})];
         assert_eq!(opening(big).0.len(), 1);
+    }
+
+    #[test]
+    fn legacy_mcp_warnings_are_dropped_on_replay_while_real_messages_stay() {
+        let events = vec![
+            json!({"seq":1,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Warning: MCP server `corp` failed to start (needs-auth).\nWarning: MCP server `broken` failed to start (failed: spawn ENOENT).\n"}}}),
+            json!({"seq":2,"kind":"user","data":{"text":"hi"}}),
+            json!({"seq":3,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello!"}}}),
+        ];
+        let kept = without_superseded(events);
+        assert_eq!(seqs(&kept), [2, 3]);
     }
 
     /// Prunes a JSON array of events: `AW_EVENTS_IN=a.json AW_EVENTS_OUT=b.json cargo test -- --ignored prune_file`.
