@@ -28,8 +28,8 @@ export function setupSidePanel({panel,tabs,triggers={},close,renderers,getActive
     const wasOpen=state.open;state.open=true;state.tab=TABS.includes(tab)?tab:state.tab;save();render();
     if(push&&!wasOpen&&phone()&&history.state?.agentworks!=='panel'){
       // Back from the panel always lands on the chat it was opened from.
-      if(history.state?.agentworks!=='chat')history.replaceState({agentworks:'chat'},'');
-      history.pushState({agentworks:'panel'},'');
+      if(history.state?.agentworks!=='chat')history.replaceState({...(history.state||{}),agentworks:'chat'},'');
+      history.pushState({...(history.state||{}),agentworks:'panel'},'');
     }
   }
   function hide({history:pop=true}={}){
