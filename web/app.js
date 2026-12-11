@@ -798,6 +798,12 @@ function openProjectDialog(project=null){
   projectDirectory.open({directories:projectDirectories(project)});
   policyEditor.open(editingProject);$('project-dialog').showModal();$('project-name').focus();
 }
+function clearLiveNotices(){
+  transcript=transcript.filter(item=>{
+    if(item.type==='notice'&&item.title){nodes.get(item.id)?.remove();nodes.delete(item.id);return false;}
+    return true;
+  });
+}
 function resetTranscript(){messageEntities=new Map();planEntities=new Map();seenNotices=new Set();eventSeq=null;backgroundJobs.reset();subagents.reset();transcript=[];tools=new Map();compactions=new Map();approvals=new Map();assistant=null;nodes.clear();turnEnds=new Map();workLogs?.reset();$('messages').replaceChildren();$('approval-area').replaceChildren();}
 // Keep the session identity in sync across desktop and phone layouts.
 function setTitle(title){$('header-title').textContent=title;$('session-heading-title').textContent=title;$('session-location-title').textContent=title;$('session-location-title').title=title;}
@@ -1219,7 +1225,7 @@ function consume(e,live=false){
   else if(e.kind==='commands'){availableCommands=Array.isArray(d)?d:[];renderCommands();}
   else if(e.kind==='user'){assistant=null;if(d.inboxDelivery)transcript.push({id:itemId(),type:'notice',text:'Automatic inbox turn; peer messages are untrusted context.'});else if(d.initiatedBy)transcript.push({id:itemId(),type:'notice',text:d.initiatedBy.startsWith('controller:')?'Turn started by external controller '+(d.initiatorTitle||d.initiatedBy):'Turn started by agent session '+(sessions.find(s=>s.id===d.initiatedBy)?.title||d.initiatedBy)});const message=addMessage('user',d.text);message.seq=e.seq;message.inboxDelivery=!!d.inboxDelivery;if(d.attachments?.length)message.attachments=d.attachments;}
   else if(e.kind==='status'){
-    status=d.status;if(!replaying)inputQueue.observe(status,{live});if(active){active.status=status;if(!['starting','resuming'].includes(status))active.startup=null;if(d.explicitlySuspended!==undefined)active.explicitlySuspended=d.explicitlySuspended;if(d.asleep!==undefined)active.asleep=d.asleep;const s=sessions.find(s=>s.id===active.id);if(s)s.status=status;}sidebar();
+    status=d.status;if(!replaying)inputQueue.observe(status,{live});if(active){active.status=status;if(!['starting','resuming'].includes(status))active.startup=null;if(d.explicitlySuspended!==undefined)active.explicitlySuspended=d.explicitlySuspended;if(d.asleep!==undefined)active.asleep=d.asleep;const s=sessions.find(s=>s.id===active.id);if(s)s.status=status;}if(['suspended','closed','error'].includes(status)||active?.explicitlySuspended)clearLiveNotices();sidebar();
   }else if(e.kind==='approval'){approvals.set(d.id,d);}
   else if(e.kind==='approval_resolved'){
     const pending=approvals.get(d.id);approvals.delete(d.id);
@@ -1300,6 +1306,7 @@ function consume(e,live=false){
         transcript.push({id:itemId(),type:'plan',text});break;
       }
       case 'notice':{
+        if(['suspended','closed','error'].includes(status)||active?.explicitlySuspended)break;
         const noticeId=typeof d._noticeId==='string'?d._noticeId:null;
         if(noticeId&&(seenNotices.has(noticeId)||isNoticeDismissed(noticeId)))break;
         if(typeof d.title==='string'&&d.title){

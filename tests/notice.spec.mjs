@@ -71,5 +71,13 @@ test('ACP multi-server MCP notices collapse, deliver across snapshot/live, and s
   await page.reload();
   await expect(card).toHaveCount(1);
   await expect(page.locator('.work-log .notice-card')).toHaveCount(0);
+
+  // Suspending hides live notices immediately.
+  session.status='suspended';session.explicitlySuspended=true;
+  socket.send(JSON.stringify({kind:'status',seq:5,data:{status:'suspended',explicitlySuspended:true}}));
+  await expect(card).toHaveCount(0);
+  // Late notices while suspended are also ignored.
+  socket.send(JSON.stringify({kind:'acp',data:{sessionUpdate:'notice',_noticeId:'run-3',severity:'warning',title:'Late notice'}}));
+  await expect(page.locator('#messages .notice-card')).toHaveCount(0);
   expect(errors).toEqual([]);
 });
