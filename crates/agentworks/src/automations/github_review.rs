@@ -3,6 +3,8 @@ use super::*;
 use agentworks_database::Store;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1115,19 +1117,24 @@ fn run_inline_exec(
         &format!("event:{id}"),
         "exec",
         &format!(
-            "Running {} (cwd {}, timeout {timeout_secs}s)",
-            req.argv.join(" "),
+            "Running {} with {} argument(s) (cwd {}, timeout {timeout_secs}s)",
+            req.argv[0],
+            req.argv.len().saturating_sub(1),
             cwd.display()
         ),
     );
-    let mut child = match Command::new(&req.argv[0])
+    let mut command = Command::new(&req.argv[0]);
+    command
         .args(&req.argv[1..])
         .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    // A timed-out command may have children that inherited the output pipes.
+    // Give it a process group so timeout cleanup closes those pipes as well.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
             let msg = err.to_string();
@@ -1156,6 +1163,18 @@ fn run_inline_exec(
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     timed_out = true;
+                    #[cfg(unix)]
+                    {
+                        // The child has not exited yet, so its process group
+                        // leader is still alive and its PID cannot be reused.
+                        if unsafe {
+                            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL)
+                        } != 0
+                        {
+                            let _ = child.kill();
+                        }
+                    }
+                    #[cfg(not(unix))]
                     let _ = child.kill();
                     break child.wait();
                 }

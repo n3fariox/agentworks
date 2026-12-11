@@ -52,7 +52,7 @@ pub(crate) fn append_run_log_conn(
     message: &str,
 ) -> rusqlite::Result<()> {
     let (max_seq, count, bytes): (i64, i64, i64) = conn.query_row(
-        "SELECT COALESCE(MAX(seq),0), COUNT(*), COALESCE(SUM(LENGTH(message)),0) FROM automation_run_logs WHERE automation_id=?1 AND run_id=?2",
+        "SELECT COALESCE(MAX(seq),0), COUNT(*), COALESCE(SUM(LENGTH(CAST(message AS BLOB))),0) FROM automation_run_logs WHERE automation_id=?1 AND run_id=?2",
         params![automation_id, run_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
