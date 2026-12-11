@@ -127,10 +127,14 @@ pub(super) fn descriptor(
 ) -> Result<Value, (StatusCode, String)> {
     let (descriptor, _) = scripts::manifest(&app.scripts.engine(), name, source)
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let standalone_schedule = descriptor["kind"] == "schedule"
+        && descriptor["host"].is_null()
+        && descriptor["account"].is_null();
     if !descriptor["settings"].is_object()
-        || !descriptor["instructions"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
+        || (!standalone_schedule
+            && !descriptor["instructions"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()))
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -180,6 +184,9 @@ pub(super) fn steps(d: &Value) -> Vec<Step> {
                 .collect()
         })
         .unwrap_or_default();
+    if instructions.is_empty() && steps.is_empty() {
+        return Vec::new();
+    }
     if !(Workflow {
         version: 1,
         trigger: Trigger::Manual,
@@ -222,7 +229,7 @@ pub(super) fn apply(
     input.model_provider = settings.model_provider;
     input.project_id = Some(settings.project_id);
     input.host_id = Some(settings.host_id);
-    input.prompt = descriptor["instructions"].as_str().unwrap().into();
+    input.prompt = descriptor["instructions"].as_str().unwrap_or("").into();
     input.workflow = Some(Workflow {
         version: 1,
         trigger: Trigger::Script(ScriptTrigger {
@@ -278,7 +285,8 @@ mod tests {
         assert_eq!(descriptor["instructions"], expected);
         let restored = from_descriptor(descriptor).unwrap();
         assert_eq!(generate(&restored).unwrap(), source);
-        assert!(!recipe.scope.assigned && recipe.scope.review_requested);
+        let scope = recipe.scope.as_ref().unwrap();
+        assert!(!scope.assigned && scope.review_requested);
     }
     #[tokio::test]
     async fn source_and_execution_index_save_atomically_and_custom_source_is_preserved() {

@@ -1636,6 +1636,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/automations/{id}/run", post(automations::run))
         .route("/api/automations/{id}/runs", get(automations::runs))
         .route(
+            "/api/automations/{id}/runs/{run_id}/log",
+            get(automations::run_log),
+        )
+        .route(
             "/api/browser-errors",
             post(browser_errors::receive).layer(DefaultBodyLimit::max(64 * 1024)),
         )
@@ -3612,10 +3616,9 @@ fn initial_session_model(
 
 fn initial_agent_access(
     explicit: Option<communication::Access>,
-    automation: bool,
     project_role: communication::Role,
 ) -> Option<communication::Access> {
-    explicit.or_else(|| (!automation).then(|| project_role.access()))
+    Some(explicit.unwrap_or_else(|| project_role.access()))
 }
 
 #[tracing::instrument(name = "create", skip_all, fields(host = %hosts::name(app, req.host_id.as_deref().unwrap_or("local")), provider = %req.provider))]
@@ -3924,11 +3927,10 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
                 )
             })?;
     }
-    // MCP-created sessions use the same explicit project/global default as browser-created
-    // sessions. This is not inherited from the controller. Automation runs remain unprivileged.
+    // Browser, MCP-created, and automation sessions all inherit the explicit
+    // project/global default role without copying controller or author grants.
     let initial_access = initial_agent_access(
         req.agent_access.clone(),
-        req.automation.is_some(),
         catalog.communication_role(req.project_id.as_deref()),
     );
     let (tx, _) = broadcast::channel(128);
@@ -5283,7 +5285,7 @@ mod tests {
     }
     #[test]
     fn agent_sessions_use_project_role_without_inheriting_controller_grants() {
-        let participant = initial_agent_access(None, false, communication::Role::Participant)
+        let participant = initial_agent_access(None, communication::Role::Participant)
             .expect("participant role should be materialized");
         assert!(participant.communicate);
         assert!(!participant.start_sessions);
@@ -5292,16 +5294,17 @@ mod tests {
         assert!(!participant.run_automations);
         assert!(!participant.restart_service);
 
-        let coordinator = initial_agent_access(None, false, communication::Role::Coordinator)
+        let coordinator = initial_agent_access(None, communication::Role::Coordinator)
             .expect("explicit project coordinator role should be materialized");
         assert!(coordinator.start_sessions);
         assert!(coordinator.archive_sessions);
         assert!(!coordinator.restart_service);
 
-        assert!(initial_agent_access(None, true, communication::Role::Coordinator).is_none());
+        let off = initial_agent_access(None, communication::Role::Off)
+            .expect("off role should be materialized");
+        assert!(!off.enabled());
         let preserved = initial_agent_access(
             Some(communication::Access::default()),
-            false,
             communication::Role::Coordinator,
         )
         .expect("explicit access should win over defaults");

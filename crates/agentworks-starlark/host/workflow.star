@@ -18,6 +18,14 @@ WorkflowContext = record(
     prs = field(dict, {}),
 )
 
+# Result returned inline by `exec(argv, cwd=None, timeout_seconds=None)`.
+ExecResult = record(
+    code = int | None,
+    stdout = str,
+    stderr = str,
+    timed_out = bool,
+)
+
 # An event delivered by the host: "start", "action_completed" or "action_denied".
 # `outcome` is "succeeded", "failed", "cancelled" or "interrupted" for completions.
 Event = record(
@@ -58,6 +66,16 @@ def event_from_json(data: dict[str, typing.Any]) -> Event:
         action_key = data.get("action_key"),
         outcome = data.get("outcome"),
         data = data.get("data", {}),
+    )
+
+def exec(argv: list[str], cwd: str | None = None, timeout_seconds: int | None = None) -> ExecResult:
+    """Execute a program directly on the local host without shell interpolation."""
+    raw = __host_exec(argv, cwd, timeout_seconds)
+    return ExecResult(
+        code = raw["code"],
+        stdout = raw["stdout"],
+        stderr = raw["stderr"],
+        timed_out = raw["timed_out"],
     )
 
 # Automation primitives. These build data; Rust performs every effect after

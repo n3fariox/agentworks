@@ -69,7 +69,11 @@ Use [the complete morning PR script](../crates/agentworks-starlark/scripts/pr_st
 
 The bundled morning-status script and the editor’s new-script template exclude draft PRs from status requests. This filter is in the script; cached PR data still includes drafts.
 
-`repo` defaults to `"*"` (all repositories visible through the selected account), or can select `"owner/repo"`. The weekday/time/timezone and missed-run policy use the same scheduler and durable cursor as ordinary timed recipes. A scheduled file registers exactly one handler and cannot mix scheduled and GitHub-event registrations.
+`repo` defaults to `"*"` (all repositories visible through the selected account), or can select `"owner/repo"`. `host`, `account`, `instructions`, and `settings["provider"]` are optional on `register_schedule` when running standalone local scripts without GitHub or an agent harness. The weekday/time/timezone and missed-run policy use the same scheduler and durable cursor as ordinary timed recipes. A scheduled file registers exactly one handler and cannot mix scheduled and GitHub-event registrations.
+
+### Executing local programs (`exec`)
+
+Scripts can call `exec(argv, cwd = None, timeout_seconds = None)` from `@agentworks//workflow.star` inline inside a handler to run a program directly on the local host (without shell interpolation, with `cwd` checked against the server's allowed roots, timeout `1..=3600` seconds defaulting to `300`, and up to 8 calls per run). It returns an `ExecResult` (`code`, `stdout`, `stderr`, `timed_out`) directly so the script can inspect output and optionally return follow-up actions (such as `send_message` or `start_session`). Stdout, stderr, and exit status are recorded into the run's isolated log, and a non-zero exit code or timeout marks the run `failed`.
 
 At each occurrence the script receives `event.kind == "schedule"`, `event.data["scheduledFor"]`, and `ctx.prs`: open PR summaries with authored/assigned/review-requested flags, fetch time, staleness, completeness, truncation, retry time and any poll error. Each row includes `sessions` with ID/URI references to associated unarchived sessions; `ctx.sessions` supplies their metadata and PR associations. An orchestrator-authored automation sees associations across projects while its author holds the live slot. Other automations see associations within their project.
 

@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS automation_events(id TEXT PRIMARY KEY,automation_id T
 CREATE TABLE IF NOT EXISTS automation_github_polls(automation_id TEXT PRIMARY KEY,checked_at INTEGER NOT NULL,error TEXT);
 CREATE TABLE IF NOT EXISTS automation_event_actions(event_id TEXT NOT NULL,action_key TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',target TEXT,detail TEXT,PRIMARY KEY(event_id,action_key));
 CREATE TABLE IF NOT EXISTS automation_trigger_baselines(automation_id TEXT NOT NULL,trigger_name TEXT NOT NULL,scope TEXT NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(automation_id,trigger_name));
+CREATE TABLE IF NOT EXISTS automation_run_logs(automation_id TEXT NOT NULL,run_id TEXT NOT NULL,seq INTEGER NOT NULL,created INTEGER NOT NULL,kind TEXT NOT NULL,message TEXT NOT NULL,PRIMARY KEY(automation_id,run_id,seq));
+CREATE INDEX IF NOT EXISTS automation_run_logs_lookup ON automation_run_logs(automation_id,run_id,seq);
 INSERT OR IGNORE INTO automation_trigger_baselines SELECT automation_id,'default',scope,snapshot FROM automation_github_baselines;
 DELETE FROM automation_github_baselines;
 CREATE INDEX IF NOT EXISTS automation_events_pending ON automation_events(automation_id,status);

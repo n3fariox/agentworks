@@ -32,7 +32,7 @@ impl ScriptTrigger {
 }
 pub(super) struct Resolved {
     pub schedule: Option<Schedule>,
-    pub scope: GithubReview,
+    pub scope: Option<GithubReview>,
     pub script: Arc<Compiled>,
     pub source: String,
 }
@@ -99,41 +99,49 @@ pub(super) fn resolve_source(
     } else {
         None
     };
-    let repo = field("repo")?;
-    let (owner, name) = if schedule.is_some() && repo == "*" {
-        ("*", "*")
+    let scope = if schedule.is_some()
+        && descriptor["host"].is_null()
+        && descriptor["account"].is_null()
+    {
+        None
     } else {
-        repo.split_once('/').ok_or("Use repository as owner/repo")?
-    };
-    let events = if schedule.is_some() {
-        Vec::new()
-    } else {
-        descriptor["events"]
-            .as_array()
-            .ok_or("Missing trigger events")?
-            .clone()
-    };
-    let mut scope = GithubReview {
-        host: field("host")?,
-        owner: owner.into(),
-        repo: name.into(),
-        login: field("account")?,
-        assigned: events.contains(&json!("pr.assigned_to_me")),
-        review_requested: events.contains(&json!("pr.review_requested")),
-        pushed: events.contains(&json!("pr.pushed")),
-        include_existing: descriptor["includeExisting"] == true,
-    };
-    if schedule.is_some() {
-        let mut validation = scope.clone();
-        if repo == "*" {
-            validation.owner = "all".into();
-            validation.repo = "all".into();
+        let repo = field("repo")?;
+        let (owner, name) = if schedule.is_some() && repo == "*" {
+            ("*", "*")
+        } else {
+            repo.split_once('/').ok_or("Use repository as owner/repo")?
+        };
+        let events = if schedule.is_some() {
+            Vec::new()
+        } else {
+            descriptor["events"]
+                .as_array()
+                .ok_or("Missing trigger events")?
+                .clone()
+        };
+        let mut scope = GithubReview {
+            host: field("host")?,
+            owner: owner.into(),
+            repo: name.into(),
+            login: field("account")?,
+            assigned: events.contains(&json!("pr.assigned_to_me")),
+            review_requested: events.contains(&json!("pr.review_requested")),
+            pushed: events.contains(&json!("pr.pushed")),
+            include_existing: descriptor["includeExisting"] == true,
+        };
+        if schedule.is_some() {
+            let mut validation = scope.clone();
+            if repo == "*" {
+                validation.owner = "all".into();
+                validation.repo = "all".into();
+            }
+            validation.assigned = true;
+            validation.validate().map_err(str::to_owned)?;
+        } else {
+            scope.validate().map_err(str::to_owned)?;
         }
-        validation.assigned = true;
-        validation.validate().map_err(str::to_owned)?;
-    } else {
-        scope.validate().map_err(str::to_owned)?;
-    }
+        Some(scope)
+    };
     Ok(Resolved {
         schedule,
         scope,
@@ -217,9 +225,13 @@ pub(super) fn effects(value: &Value) -> Result<Vec<Effect>, String> {
     }
     Ok(effects)
 }
+fn default_script_provider() -> String {
+    "script".into()
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Settings {
+    #[serde(default = "default_script_provider")]
     pub provider: String,
     pub cwd: String,
     pub project_id: String,
@@ -303,11 +315,19 @@ pub(super) fn manifest(
                     .into(),
             );
         }
-        if !d["instructions"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 32768)
+        let standalone_schedule =
+            d["kind"] == "schedule" && d["host"].is_null() && d["account"].is_null();
+        if !standalone_schedule
+            && !d["instructions"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 32768)
         {
             return Err("Each automation trigger must register its instructions".into());
+        }
+        if let Some(instructions) = d["instructions"].as_str()
+            && instructions.len() > 32768
+        {
+            return Err("Instructions must be at most 32 KB".into());
         }
     }
     Ok((descriptor, recipes))
@@ -458,7 +478,7 @@ pub(super) fn reconcile(app: &App) -> Result<(), (StatusCode, String)> {
                 .disable_automation_script(&name)
                 .map_err(storage)?;
         }
-        let prompt = descriptor["instructions"].as_str().unwrap().to_owned();
+        let prompt = descriptor["instructions"].as_str().unwrap_or("").to_owned();
         let steps = super::generator::steps(&descriptor);
         let location_id = app
             .catalog

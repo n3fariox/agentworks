@@ -197,3 +197,98 @@ fn morning_status_registers_a_weekday_time_trigger_and_uses_pr_session_associati
     }
     assert!(engine.compile_registered("hook.star", PR_STATUS_DAILY_SCRIPT).is_err());
 }
+
+#[test]
+fn automation_scripts_capture_prints_including_before_errors() {
+    let engine = Engine::new().unwrap();
+    let ok_source = r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "skip")
+def run(ctx: WorkflowContext, event: Event) -> list[Action]:
+    print("evaluating", event.kind)
+    print("count:", 2)
+    return [skip("done")]
+agent.register_github_trigger(run, host="github.com", repo="team/repo", account="fixture", events=["pr.review_requested"])
+"#;
+    let recipe = engine.compile_automation("prints.star", ok_source).unwrap();
+    let (res, logs) = engine.call_with_logs(
+        &recipe.handlers[0],
+        &json!({"workflow":"run","owner":"human","state":{}}),
+        &json!({"id":"event","kind":"pr.review_requested","data":{}}),
+    );
+    assert!(res.is_ok());
+    assert_eq!(logs, vec!["evaluating pr.review_requested", "count: 2"]);
+
+    let err_source = r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action")
+def run(ctx: WorkflowContext, event: Event) -> list[Action]:
+    print("before boom")
+    fail("boom")
+agent.register_github_trigger(run, host="github.com", repo="team/repo", account="fixture", events=["pr.review_requested"])
+"#;
+    let err_recipe = engine.compile_automation("err_prints.star", err_source).unwrap();
+    let (res, logs) = engine.call_with_logs(
+        &err_recipe.handlers[0],
+        &json!({"workflow":"run","owner":"human","state":{}}),
+        &json!({"id":"event","kind":"pr.review_requested","data":{}}),
+    );
+    assert!(res.is_err());
+    assert_eq!(logs, vec!["before boom"]);
+}
+
+#[test]
+fn standalone_schedule_supports_inline_exec_and_exec_result_inspection() {
+    use agentworks_starlark::engine::{ExecRequest, ExecResponse};
+    let engine = Engine::new().unwrap();
+    let source = r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "exec", "send_message")
+
+SETTINGS = {"cwd": "/tmp", "projectId": "p", "hostId": "local", "title": "Disk clean"}
+
+def clean(ctx: WorkflowContext, event: Event) -> list[Action]:
+    res = exec(["/usr/local/bin/clean-disk.sh", "--dry-run"], timeout_seconds = 60)
+    print("stdout=" + res.stdout)
+    if res.code != 0 or res.timed_out:
+        return [send_message("orchestrator", "failed: " + res.stderr)]
+    return []
+
+agent.register_schedule(
+    clean,
+    at = "03:00",
+    time_zone = "UTC",
+    days = [1, 2, 3, 4, 5, 6, 7],
+    settings = SETTINGS,
+)
+"#;
+    let recipe = engine.compile_automation("clean.star", source).unwrap();
+    let trigger = recipe.handlers[0].automation_trigger.as_ref().unwrap();
+    assert!(trigger["host"].is_null());
+    assert!(trigger["account"].is_null());
+
+    // Without an exec handler, exec fails cleanly.
+    let (no_exec, _) = engine.call_with_logs(
+        &recipe.handlers[0],
+        &json!({"workflow":"run","owner":"human","state":{}}),
+        &json!({"id":"run1","kind":"schedule","data":{"scheduledFor":1000}}),
+    );
+    assert!(no_exec.is_err());
+
+    // With an exec handler, res.code/stdout/stderr/timed_out are inspected inline in one pass.
+    let mut seen = Vec::new();
+    let (res, logs) = engine.call_with_exec(
+        &recipe.handlers[0],
+        &json!({"workflow":"run","owner":"human","state":{}}),
+        &json!({"id":"run1","kind":"schedule","data":{"scheduledFor":1000}}),
+        move |req: ExecRequest| {
+            seen.push(req.argv);
+            // Sleep slightly longer than the 200ms Starlark bytecode wall cap to confirm clock pause.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            Ok(ExecResponse {
+                code: Some(2),
+                stdout: "ok line".into(),
+                stderr: "disk full".into(),
+                timed_out: false,
+            })
+        },
+    );
+    let value = res.unwrap().0;
+    assert_eq!(logs, vec!["stdout=ok line"]);
+    assert_eq!(value["result"][0]["kind"], "queue_input");
+    assert_eq!(value["result"][0]["prompt"], "failed: disk full");
+}

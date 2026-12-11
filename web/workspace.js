@@ -10,7 +10,7 @@ export function createWorkspace(hooks){
   const requestedView=new URLSearchParams(location.search).get('view');
   if(['sessions','files','automations','github'].includes(requestedView))initial.view=requestedView;
   const state={view:'sessions',projectId:initial.projectId||null,locationKey:initial.locationKey||'',path:'',hidden:false,file:null,sideFile:null,automationId:initial.automationId||null};
-  let catalog={projects:[],locations:[],hosts:[]},sessions=[],definitions=[],runs=[],contextGeneration=0,filesGeneration=0,automationGeneration=0,editorGeneration=0,editing=null,runStarting=false,pendingFile=null;
+  let catalog={projects:[],locations:[],hosts:[]},sessions=[],definitions=[],runs=[],contextGeneration=0,filesGeneration=0,automationGeneration=0,editorGeneration=0,logGeneration=0,editing=null,runStarting=false,pendingFile=null;
   const pendingRuns=read(sessionStorage,'agentworks-pending-runs',{});
   const api=hooks.api;
   const githubBrowser=setupGithubBrowser({api,root:$('github-browser'),openSession:row=>hooks.openGithubSession(row),selectSession:session=>hooks.selectSession(session),openSettings:()=>{hooks.openSettings();$('settings-tab-github').click();}});
@@ -360,15 +360,15 @@ agent.register_schedule(
     return {kind:'schedule',at:$('automation-at').value,timeZone:$('automation-time-zone').value,days:[...$('automation-days').querySelectorAll('input:checked')].map(box=>Number(box.value)),missed:$('automation-missed').value};
   }
   function recipeView(def){
-    const box=el('div','automation-recipe-view'),when=el('p','recipe-row'),then=el('p','recipe-row'),list=el('ol','recipe-steps'),texts=stepsOf(def);
+    const box=el('div','automation-recipe-view'),when=el('p','recipe-row'),then=el('p','recipe-row'),list=el('ol','recipe-steps'),texts=stepsOf(def).filter(Boolean);
     when.append(el('span','recipe-word','When'),el('span','recipe-trigger',describeTrigger(triggerOf(def),def.registrations||[])));
-    then.append(el('span','recipe-word','Do'),el('span','field-note',triggerOf(def).kind==='script'?'instructions supplied to the script':def?.workflow?.steps?.[0]?.kind==='message'?`Send to ${def.workflow.steps[0].recipient}`:texts.length>1?`${texts.length} steps in order, in one agent turn`:'1 step'));
+    then.append(el('span','recipe-word','Do'),el('span','field-note',triggerOf(def).kind==='script'?(texts.length?'instructions supplied to the script':'Starlark script handler'):def?.workflow?.steps?.[0]?.kind==='message'?`Send to ${def.workflow.steps[0].recipient}`:texts.length>1?`${texts.length} steps in order, in one agent turn`:'1 step'));
     for(const text of texts)list.append(el('li','automation-instructions',text));
-    box.append(when,then,list);return box;
+    box.append(when,then);if(list.children.length)box.append(list);return box;
   }
   let scriptCustomized=false,scriptFilename=null,scriptLoading=false,scriptEditorToken=0,scriptSettings=null,scriptFormName='',importFilename=null;
   function reviewForm(){return {host:$('automation-review-host').value.trim(),repo:$('automation-review-repo').value.trim(),account:$('automation-review-account').value.trim(),assigned:$('automation-review-assigned').checked,reviewRequested:$('automation-review-requested').checked,pushed:$('automation-review-pushed').checked,includeExisting:$('automation-review-existing').checked,settings:{...(scriptSettings||{}),provider:$('automation-provider').value,model:$('automation-model').value||null,modelProvider:automationProfile()||null,projectId:$('automation-project').value,hostId:$('automation-host').value,cwd:$('automation-directory').value,title:scriptSettings&&$('automation-name').value===scriptFormName?scriptSettings.title:$('automation-name').value},steps:steps.map(text=>({kind:'agent',text}))};}
-  function scriptNote(){ $('automation-source-name').textContent=scriptFilename||'A new automation .star file will be created on save.';$('automation-source-note').textContent=$('automation-trigger').value==='scheduledScript'?'Edit the schedule, GitHub account, name and run settings in this source. Replace YOUR_GITHUB_LOGIN before saving.':scriptCustomized?'Custom script: saved as written. Form changes will not replace it.':'Generated from this form. Saving regenerates this preview from the current values.';$('automation-regenerate-script').hidden=!scriptCustomized||$('automation-trigger').value==='scheduledScript'; }
+  function scriptNote(){ $('automation-source-name').textContent=scriptFilename||'A new automation .star file will be created on save.';$('automation-source-note').textContent=$('automation-trigger').value==='scheduledScript'?($('automation-source-code').value.includes('YOUR_GITHUB_LOGIN')?'Edit the schedule, GitHub account, name and run settings in this source. Replace YOUR_GITHUB_LOGIN before saving.':'Edit the schedule, script actions (including exec), name and settings in this source.'):scriptCustomized?'Custom script: saved as written. Form changes will not replace it.':'Generated from this form. Saving regenerates this preview from the current values.';$('automation-regenerate-script').hidden=!scriptCustomized||$('automation-trigger').value==='scheduledScript'; }
   async function generateScript(){const form=JSON.stringify(reviewForm()),token=scriptEditorToken,before=$('automation-source-code').value;const result=await api('/api/automations/preview-script',{method:'POST',body:form});if(token!==scriptEditorToken||form!==JSON.stringify(reviewForm())||before!==$('automation-source-code').value)throw new Error('The form or script changed while generating; preview again.');$('automation-source-code').value=result.source;scriptCustomized=false;scriptNote();return result.source;}
   function applyScriptFile(result,def,showSource){
     scriptFilename=result.name;scriptCustomized=!result.generated;$('automation-source-code').value=result.source;
@@ -397,7 +397,7 @@ agent.register_schedule(
   function automationEditor(def=null,showSource=false){
     editorGeneration++;const generation=++scriptEditorToken;scriptLoading=false;scriptCustomized=false;scriptSettings=null;scriptFormName='';importFilename=null;scriptFilename=null;$('automation-source-code').value='';$('automation-source-panel').hidden=true;editing=def?.id||null;automationOptions(def?.provider);automationHosts(def?.hostId||hooks.getActive()?.hostId||'local');$('automation-dialog-title').textContent=def?'Edit automation':'New automation';
     $('automation-name').value=def?.name||'';$('automation-model').value=def?.model||'';
-    $('automation-project').value=def?.projectId||state.projectId||'';$('automation-directory').value=def?.cwd||(hooks.getActive()?.hostId===$('automation-host').value?hooks.getActive().cwd:$('automation-host').value==='local'?directory():catalog.hosts.find(h=>h.id===$('automation-host').value)?.roots?.[0]||'');steps=stepsOf(def);$('automation-delivery').value=def?.workflow?.steps?.[0]?.kind==='message'?'message':'agent';$('automation-recipient').value=def?.workflow?.steps?.[0]?.recipient||'orchestrator';renderSteps();scheduleFields(triggerOf(def));$('automation-enabled').checked=def?.enabled??true;automationProfiles(def?.modelProvider||'');
+    $('automation-project').value=def?.projectId||state.projectId||'';$('automation-directory').value=def?.cwd||(hooks.getActive()?.hostId===$('automation-host').value?hooks.getActive().cwd:$('automation-host').value==='local'?directory():catalog.hosts.find(h=>h.id===$('automation-host').value)?.roots?.[0]||'');steps=stepsOf(def);if(!steps.length)steps=[''];$('automation-delivery').value=def?.workflow?.steps?.[0]?.kind==='message'?'message':'agent';$('automation-recipient').value=def?.workflow?.steps?.[0]?.recipient||'orchestrator';renderSteps();scheduleFields(triggerOf(def));$('automation-enabled').checked=def?.enabled??true;automationProfiles(def?.modelProvider||'');
     $('delete-automation').hidden=!def;$('automation-error').textContent='';cachedAutomationModels();hooks.modelCatalog.refresh().then(()=>{if($('automation-dialog').open)cachedAutomationModels();});$('automation-load-models').disabled=false;$('automation-dialog').showModal();
     if(triggerOf(def).kind==='script')loadAutomationScript(def,generation,showSource);
   }
@@ -424,10 +424,46 @@ agent.register_schedule(
     area.append(el('h2','','Recipe'),recipeView(def),el('h2','','Recent runs'));
     const rows=el('div');rows.id='automation-runs';rows.append(el('p','field-note','Loading runs…'));area.append(rows);
   }
+  async function openRunLog(automationId,run,label){
+    const token=++logGeneration;
+    const statusLabel=({waiting:'Needs approval',delivered:'Delivered',delivery_pending:'Delivery pending',delivery_failed:'Delivery failed'})[run.status]||run.status;
+    $('automation-log-title').textContent=`${label} log`;
+    $('automation-log-meta').textContent=`${new Date(run.scheduledFor||run.created).toLocaleString()} · ${statusLabel}`;
+    const base=`/api/automations/${encodeURIComponent(automationId)}/runs/${encodeURIComponent(run.id)}/log`;
+    $('automation-log-raw').href=appUrl(`${base}?format=text`);
+    $('automation-log-download').href=appUrl(`${base}?download=true`);
+    $('automation-log-body').textContent='Loading log…';
+    $('automation-log-error').textContent='';
+    $('automation-log-dialog').showModal();
+    try{
+      const result=await api(base);
+      if(token!==logGeneration||!$('automation-log-dialog').open)return;
+      $('automation-log-body').textContent=result.text||'No log entries recorded for this run.';
+    }catch(error){
+      if(token!==logGeneration||!$('automation-log-dialog').open)return;
+      $('automation-log-body').textContent='';
+      $('automation-log-error').textContent=error.message;
+    }
+  }
   async function loadRuns(id){
     try{const result=await api(`/api/automations/${id}/runs`);if(state.automationId!==id||!$('automation-runs'))return;runs=result;
       const area=$('automation-runs');area.replaceChildren();
-      for(const run of runs){const row=el('button','automation-run');row.disabled=!run.sessionId;const title=el('span');title.append(el('strong','',run.scheduledFor?'Scheduled run':run.id?.startsWith('event:')?(definitions.find(d=>d.id===id)?.scriptSchedule?'Scheduled script':'GitHub review request'):'Manual run'),el('small','',new Date(run.scheduledFor||run.created).toLocaleString()));if(run.detail)title.append(el('small','',run.detail));row.append(title,el('span','run-status '+run.status,({waiting:'Needs approval',delivered:'Delivered',delivery_pending:'Delivery pending',delivery_failed:'Delivery failed'})[run.status]||run.status));row.onclick=async()=>{try{const snapshot=await api('/api/sessions/'+run.sessionId);hooks.selectSession(snapshot.session);}catch(error){hooks.toast(error.message);}};area.append(row);}
+      for(const run of runs){
+        const row=el('div','automation-run'+(run.sessionId?' clickable':''));
+        const open=el('button','automation-run-open');open.type='button';open.disabled=!run.sessionId;
+        const label=run.scheduledFor?'Scheduled run':run.id?.startsWith('event:')?(definitions.find(d=>d.id===id)?.scriptSchedule?'Scheduled script':'GitHub review request'):'Manual run';
+        const title=el('span');title.append(el('strong','',label),el('small','',new Date(run.scheduledFor||run.created).toLocaleString()));if(run.detail)title.append(el('small','',run.detail));
+        open.append(title);
+        const actions=el('span','automation-run-actions');
+        actions.append(el('span','run-status '+run.status,({waiting:'Needs approval',delivered:'Delivered',delivery_pending:'Delivery pending',delivery_failed:'Delivery failed'})[run.status]||run.status));
+        const logBtn=el('button','text-button automation-run-log','Log');logBtn.type='button';logBtn.title='View isolated run log';logBtn.setAttribute('aria-label',`View log for ${label}`);
+        logBtn.onclick=event=>{event.stopPropagation();openRunLog(id,run,label);};
+        actions.append(logBtn);
+        const openSession=async()=>{if(!run.sessionId)return;try{const snapshot=await api('/api/sessions/'+run.sessionId);hooks.selectSession(snapshot.session);}catch(error){hooks.toast(error.message);}};
+        open.onclick=openSession;
+        row.onclick=event=>{if(run.sessionId&&!event.target.closest('.automation-run-log'))openSession();};
+        row.append(open,actions);area.append(row);
+      }
       if(!runs.length)area.append(el('p','field-note',triggerOf(definitions.find(d=>d.id===id)).kind==='script'?'No script events observed yet.':'No runs yet. Run now starts a new agent session.'));
       const button=$('run-automation');if(button)button.disabled=runStarting||!definitions.find(d=>d.id===id)?.enabled||runs.some(r=>['starting','resuming','running','waiting','cancelling','configuring'].includes(r.status));
     }catch(error){if(state.automationId===id&&$('automation-runs'))$('automation-runs').textContent=error.message;}
@@ -483,7 +519,7 @@ agent.register_schedule(
   $('files-hidden').onchange=()=>{setHiddenFiles($('files-hidden').checked);loadFiles();};
   $('side-files-hidden').onchange=()=>{setHiddenFiles($('side-files-hidden').checked);loadSideFiles();};
   $('automation-source').onclick=()=>{const origin=hooks.getActive()?.automation;if(origin)openAutomation(origin.automationId);};
-  $('new-automation').onclick=()=>automationEditor();$('dismiss-automation').onclick=()=>$('automation-dialog').close();
+  $('new-automation').onclick=()=>automationEditor();$('dismiss-automation').onclick=()=>$('automation-dialog').close();$('dismiss-automation-log').onclick=()=>$('automation-log-dialog').close();
   $('add-automation-step').onclick=()=>{if(steps.length>=MAX_STEPS)return;steps.push('');renderSteps(steps.length-1);};
   $('automation-host').onchange=automationHostChanged;
   $('automation-trigger').onchange=triggerKindChanged;

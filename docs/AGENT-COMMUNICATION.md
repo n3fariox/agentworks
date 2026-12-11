@@ -12,7 +12,7 @@ Review and merge coordination uses ordinary messages: send a review request with
 
 Global Settings → Communication selects Off, Participant, or Coordinator for new sessions created by a human. The built-in default is Participant, enabling project messages without coordinator permissions. Project settings can select a role or inherit the global default. The session creation form shows the resolved default and allows an explicit role for that session. Existing sessions retain their saved access when defaults change; use the session’s Agents & inbox controls to change it.
 
-Participant enables project messages. Coordinator also enables starting sessions and turns, cancelling turns, archiving same-project sessions with safe automatic worktree cleanup, and running existing project automations. No default role enables service restart. Agent-created child sessions and automation runs retain their unprivileged behavior.
+Participant enables project messages. Coordinator also enables starting sessions and turns, cancelling turns, archiving same-project sessions with safe automatic worktree cleanup, and running existing project automations. No default role enables service restart. Agent-created child sessions and automation runs inherit the project/global default role rather than copying grants from the creator or author.
 
 Global execution timeout defaults live in Settings. Session timeout overrides live in Session settings, alongside the session controls, and show the inherited default when no override is enabled.
 

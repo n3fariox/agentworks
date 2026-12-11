@@ -3,6 +3,8 @@ use super::*;
 use agentworks_database::Store;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,11 +112,14 @@ fn observe(
     hints: &HashMap<String, PushHint>,
     at: u64,
 ) -> Result<HashMap<String, String>> {
+    let Some(review_scope) = recipe.scope.as_ref() else {
+        return Ok(HashMap::new());
+    };
     // Membership does not depend on push selection: toggling pushes must not
     // reset it and replay existing requests.
     let scope = serde_json::to_string(&GithubReview {
         pushed: false,
-        ..recipe.scope.clone()
+        ..review_scope.clone()
     })?;
     let trigger_name = trigger_name(recipe);
     let tx = db.transaction()?;
@@ -130,21 +135,21 @@ fn observe(
     for (number, row) in snapshot.as_object().ok_or("Invalid review snapshot")? {
         let old = previous.as_ref().map(|v| &v[number]);
         let initial = previous.is_none();
-        let assigned = recipe.scope.assigned
+        let assigned = review_scope.assigned
             && row["assigned"] == true
             && old.is_none_or(|r| r["assigned"] != true);
-        let requested = recipe.scope.review_requested
+        let requested = review_scope.review_requested
             && row["requested"] == true
             && old.is_none_or(|r| r["requested"] != true);
-        if (assigned || requested) && (!initial || recipe.scope.include_existing) {
+        if (assigned || requested) && (!initial || review_scope.include_existing) {
             let kind = if requested {
                 "pr.review_requested"
             } else {
                 "pr.assigned_to_me"
             };
-            let mut pr = event_pr(&recipe.scope, number, &row["pr"]);
+            let mut pr = event_pr(review_scope, number, &row["pr"]);
             let mut payload = json!({"kind":kind,"number":number.parse::<u64>()?,"assigned":assigned,"reviewRequested":requested,"initial":initial,
-                "subscription":recipe.scope,"recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name}});
+                "subscription":review_scope,"recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name}});
             if let Some(hint) = hints.get(number) {
                 if let Some(head) = hint.review_head(&pr["headSha"], pr["fetchedAt"].as_u64()) {
                     pr["headSha"] = json!(head);
@@ -187,8 +192,11 @@ fn push_baseline(
     def: &Definition,
     recipe: &scripts::Resolved,
 ) -> Result<Option<Value>> {
+    let Some(review_scope) = recipe.scope.as_ref() else {
+        return Ok(None);
+    };
     let key = format!("{}#pushed", trigger_name(recipe));
-    let scope = push_scope(&recipe.scope);
+    let scope = push_scope(review_scope);
     Ok(tx
         .reviews()
         .baseline(&def.id, &key)?
@@ -342,6 +350,9 @@ fn observe_pushes(
     window: u64,
 ) -> Result<()> {
     let trigger_name = trigger_name(recipe);
+    let Some(review_scope) = recipe.scope.as_ref() else {
+        return Ok(());
+    };
     let tx = db.transaction()?;
     let previous = push_baseline(&tx, def, recipe)?;
     let mut baseline = serde_json::Map::new();
@@ -355,11 +366,11 @@ fn observe_pushes(
             covered.get(number).map(String::as_str),
         );
         if let Some((before, head, checked_out)) = step.push {
-            let mut pr = event_pr(&recipe.scope, number, &step.row["pr"]);
+            let mut pr = event_pr(review_scope, number, &step.row["pr"]);
             pr["headSha"] = json!(head);
             let payload = json!({"kind":"pr.pushed","number":number.parse::<u64>()?,"pr":pr,"assigned":false,"reviewRequested":false,"initial":false,
                 "before":before,"checkedOut":checked_out,
-                "subscription":recipe.scope,"recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name}});
+                "subscription":review_scope,"recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name}});
             tx.reviews().append_event(
                 &Uuid::new_v4().to_string(),
                 &def.id,
@@ -375,7 +386,7 @@ fn observe_pushes(
         tx.reviews().save_baseline(
             &def.id,
             &format!("{trigger_name}#pushed"),
-            &push_scope(&recipe.scope),
+            &push_scope(review_scope),
             &baseline.to_string(),
         )?;
     }
@@ -543,15 +554,18 @@ async fn tick(app: &App) -> Result<()> {
                     if recipe.schedule.is_some() {
                         continue;
                     }
+                    let Some(scope) = recipe.scope.as_ref() else {
+                        continue;
+                    };
                     let name = trigger_name(&recipe).to_owned();
                     // Membership and pushes fail independently: pushes need no search.
-                    let membership = if recipe.scope.assigned || recipe.scope.review_requested {
-                        Some(crate::github::review_requests(app, &recipe.scope).await)
+                    let membership = if scope.assigned || scope.review_requested {
+                        Some(crate::github::review_requests(app, scope).await)
                     } else {
                         None
                     };
-                    let linked = if recipe.scope.pushed {
-                        Some(linked_heads(app, &def, &recipe.scope, now()).await)
+                    let linked = if scope.pushed {
+                        Some(linked_heads(app, &def, scope, now()).await)
                     } else {
                         None
                     };
@@ -569,7 +583,7 @@ async fn tick(app: &App) -> Result<()> {
                     {
                         continue 'definitions;
                     }
-                    let window = push_window(app, &recipe.scope);
+                    let window = push_window(app, scope);
                     let hints = match &linked {
                         Some(Ok(linked)) => push_hints(
                             &mut app.store.lock().unwrap(),
@@ -726,9 +740,11 @@ async fn event_pr_context(
     allow_refresh: bool,
 ) -> Result<Value> {
     let recipe = event_recipe(app, def, payload)?;
+    let Some(scope) = &recipe.scope else {
+        return Ok(json!({"stale":false,"complete":true,"rows":[]}));
+    };
     let refresh = recipe.schedule.is_some()
         && recipe.script.automation_trigger.as_ref().unwrap()["refreshGithubIfStale"] == true;
-    let scope = &recipe.scope;
     crate::github::automation_pulls(
         app,
         &scope.host,
@@ -791,12 +807,15 @@ fn scheduled_sessions(app: &App, def: &Definition, prs: &mut Value) -> Result<Ve
     Ok(sessions)
 }
 
-async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Result<()> {
-    let recipe = event_recipe(app, def, payload)?;
-    let mut prs = match payload.get("prContext") {
-        Some(context) => context.clone(),
-        None => return Err("Missing PR snapshot prepared outside lifecycle locks".into()),
-    };
+fn build_script_context(
+    app: &App,
+    def: &Definition,
+    id: &str,
+    payload: &Value,
+    recipe: &scripts::Resolved,
+    state: Value,
+    mut prs: Value,
+) -> Result<Value> {
     let sessions = if payload["kind"] == "schedule" {
         scheduled_sessions(app, def, &mut prs)?
     } else {
@@ -811,13 +830,15 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
             },
         )
         .map_err(|(_, e)| e)?;
-        let sessions:Vec<_>=rows.into_iter().filter(|r|r["session"]["projectId"].as_str()==def.project_id.as_deref()).map(|r|{
-        let s=&r["session"];
-        json!({"id":s["id"],"title":s["title"],"archived":s["archived"],"status":s["status"],"provider":s["provider"],"cwd":s["cwd"],"hostId":s["hostId"],"projectId":s["projectId"],"pullRequests":[{"host":pr["host"],"owner":pr["owner"],"repo":pr["repo"],"number":pr["number"]}]})
-    }).collect();
-        sessions
+        rows.into_iter()
+            .filter(|r| r["session"]["projectId"].as_str() == def.project_id.as_deref())
+            .map(|r| {
+                let s = &r["session"];
+                json!({"id":s["id"],"title":s["title"],"archived":s["archived"],"status":s["status"],"provider":s["provider"],"cwd":s["cwd"],"hostId":s["hostId"],"projectId":s["projectId"],"pullRequests":[{"host":pr["host"],"owner":pr["owner"],"repo":pr["repo"],"number":pr["number"]}]})
+            })
+            .collect()
     };
-    let mut ctx = json!({"workflow":id,"owner":def.created_by.as_ref().map(|a|a.id.as_str()).unwrap_or("human"),"state":{},"parameters":trigger(def).unwrap().parameters,"instructions":def.prompt,"settings":{"provider":def.provider,"cwd":def.cwd,"projectId":def.project_id,"hostId":def.host_id,"model":def.model,"modelProvider":def.model_provider,"title":def.name},"sessions":sessions,"prs":prs});
+    let mut ctx = json!({"workflow":id,"owner":def.created_by.as_ref().map(|a|a.id.as_str()).unwrap_or("human"),"state":state,"parameters":trigger(def).unwrap().parameters,"instructions":def.prompt,"settings":{"provider":def.provider,"cwd":def.cwd,"projectId":def.project_id,"hostId":def.host_id,"model":def.model,"modelProvider":def.model_provider,"title":def.name},"sessions":sessions,"prs":prs});
     let descriptor = recipe.script.automation_trigger.as_ref().unwrap();
     if descriptor["settings"].is_object() {
         ctx["settings"] = descriptor["settings"].clone();
@@ -825,36 +846,68 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
     if let Some(instructions) = descriptor["instructions"].as_str() {
         ctx["instructions"] = json!(instructions);
     }
-    // Occurrences recorded before pushes existed carry no kind.
-    let kind = payload["kind"]
-        .as_str()
-        .unwrap_or(if payload["reviewRequested"] == true {
-            "pr.review_requested"
-        } else {
-            "pr.assigned_to_me"
-        });
-    let mut data = if kind == "schedule" {
-        json!({"scheduledFor":payload["scheduledFor"]})
-    } else {
-        json!({"pr":payload["pr"],"assigned":payload["assigned"],"reviewRequested":payload["reviewRequested"],"initial":payload["initial"],"subscription":payload["subscription"]})
-    };
-    if kind == "pr.pushed" {
-        data["before"] = payload["before"].clone();
-        data["checkedOut"] = payload["checkedOut"].clone();
-    } else if payload["pushReviewed"] == true {
-        data["pushReviewed"] = json!(true);
-    }
-    let event = json!({"id":id,"kind":kind,"data":data});
-    let pr_context = ctx["prs"].clone();
+    Ok(ctx)
+}
+
+async fn evaluate_script(
+    app: &App,
+    def: &Definition,
+    id: &str,
+    recipe: &scripts::Resolved,
+    ctx: Value,
+    event: Value,
+) -> std::result::Result<(Value, Vec<String>), (String, Vec<String>)> {
     let engine = app.scripts.engine();
     let script = recipe.script.clone();
-    let (value, _) = tokio::task::spawn_blocking(move || engine.call(&script, &ctx, &event))
-        .await?
-        .map_err(|e| e.to_string())?;
-    let effects = scripts::effects(&value)?;
+    let app_exec = app.clone();
+    let def_exec = def.clone();
+    let id_exec = id.to_owned();
+    let failures = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let failures_cb = failures.clone();
+    let (call_result, prints) = tokio::task::spawn_blocking(move || {
+        engine.call_with_exec(&script, &ctx, &event, move |req| {
+            let mut list = failures_cb.lock().unwrap();
+            run_inline_exec(&app_exec, &def_exec, &id_exec, req, &mut list)
+        })
+    })
+    .await
+    .map_err(|e| (e.to_string(), Vec::new()))?;
+    if !prints.is_empty() {
+        let entries: Vec<(&str, &str)> = prints.iter().map(|line| ("print", line.as_str())).collect();
+        let _ = app.store.lock().unwrap().append_automation_run_logs(
+            &def.id,
+            &format!("event:{id}"),
+            now() as i64,
+            &entries,
+        );
+    }
+    let exec_failures = failures.lock().unwrap().clone();
+    match call_result {
+        Ok((value, _)) => Ok((value, exec_failures)),
+        Err(e) => {
+            let msg = e.to_string();
+            super::log_run(
+                app,
+                &def.id,
+                &format!("event:{id}"),
+                "error",
+                &format!("Script evaluation failed: {msg}"),
+            );
+            Err((msg, exec_failures))
+        }
+    }
+}
+
+fn validate_and_prepare_effects(
+    app: &App,
+    def: &Definition,
+    kind: &str,
+    payload: &Value,
+    value: &Value,
+) -> Result<Vec<scripts::Effect>> {
+    let mut effects = scripts::effects(value)?;
     // Whatever the script says, a push is never sent back to a session whose
     // checkout already has the new head: that is usually the one that pushed.
-    let mut effects = effects;
     if kind == "pr.pushed" {
         let checked_out = payload["checkedOut"]
             .as_array()
@@ -885,15 +938,79 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
             );
         }
     }
+    Ok(effects)
+}
+
+async fn decide(
+    app: &App,
+    def: &Definition,
+    id: &str,
+    payload: &Value,
+) -> std::result::Result<(), (String, bool)> {
+    let recipe = event_recipe(app, def, payload).map_err(|e| (e.to_string(), false))?;
+    let prs = match payload.get("prContext") {
+        Some(context) => context.clone(),
+        None => {
+            return Err((
+                "Missing PR snapshot prepared outside lifecycle locks".into(),
+                false,
+            ));
+        }
+    };
+    let ctx = build_script_context(app, def, id, payload, &recipe, json!({}), prs)
+        .map_err(|e| (e.to_string(), false))?;
+    // Occurrences recorded before pushes existed carry no kind.
+    let kind = payload["kind"]
+        .as_str()
+        .unwrap_or(if payload["reviewRequested"] == true {
+            "pr.review_requested"
+        } else {
+            "pr.assigned_to_me"
+        });
+    let mut data = if kind == "schedule" {
+        json!({"scheduledFor":payload["scheduledFor"]})
+    } else {
+        json!({"pr":payload["pr"],"assigned":payload["assigned"],"reviewRequested":payload["reviewRequested"],"initial":payload["initial"],"subscription":payload["subscription"]})
+    };
+    if kind == "pr.pushed" {
+        data["before"] = payload["before"].clone();
+        data["checkedOut"] = payload["checkedOut"].clone();
+    } else if payload["pushReviewed"] == true {
+        data["pushReviewed"] = json!(true);
+    }
+    let event = json!({"id":id,"kind":kind,"data":data});
+    let pr_context = ctx["prs"].clone();
+    let (value, exec_failures) = evaluate_script(app, def, id, &recipe, ctx, event)
+        .await
+        .map_err(|(e, failures)| (e, !failures.is_empty()))?;
+    let has_exec_failure = !exec_failures.is_empty();
+    let effects = validate_and_prepare_effects(app, def, kind, payload, &value)
+        .map_err(|e| (e.to_string(), has_exec_failure))?;
     let actions = effects
         .iter()
-        .map(|effect| Ok((effect.key.clone(), serde_json::to_string(effect)?)))
-        .collect::<Result<Vec<_>>>()?;
-    let decision = json!({"script":recipe.script.name,"hash":recipe.script.hash,"state":value["state"],"prContext":pr_context,"actions":effects});
+        .map(|effect| {
+            Ok::<_, serde_json::Error>((effect.key.clone(), serde_json::to_string(effect)?))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| (e.to_string(), has_exec_failure))?;
+    let short_hash = &recipe.script.hash[..recipe.script.hash.len().min(12)];
+    super::log_run(
+        app,
+        &def.id,
+        &format!("event:{id}"),
+        "script",
+        &format!(
+            "Evaluated {}@{short_hash}: {} action(s)",
+            recipe.script.name,
+            effects.len()
+        ),
+    );
+    let decision = json!({"script":recipe.script.name,"hash":recipe.script.hash,"state":value["state"],"prContext":pr_context,"actions":effects,"execFailures":exec_failures});
     app.store
         .lock()
         .unwrap()
         .prepare_review_actions(id, &actions, &decision.to_string())
+        .map_err(|e| (e.to_string(), has_exec_failure))
 }
 fn validate_effect(
     app: &App,
@@ -908,6 +1025,9 @@ fn validate_effect(
         let settings: scripts::Settings =
             serde_json::from_value(effect.settings.clone().ok_or("Missing settings")?)
                 .map_err(|e| e.to_string())?;
+        if settings.provider == "script" {
+            return Err("start_session requires a harness provider".into());
+        }
         if Some(settings.project_id.as_str()) != def.project_id.as_deref()
             || settings.host_id != def.host_id
         {
@@ -920,6 +1040,208 @@ fn validate_effect(
     }
     Ok(())
 }
+
+const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024;
+const DEFAULT_EXEC_TIMEOUT_SECS: i64 = 300;
+
+fn read_capped_sync(stream: Option<impl std::io::Read>, limit: usize) -> String {
+    let Some(mut stream) = stream else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < limit {
+                    let take = (limit - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[output truncated]");
+    }
+    text
+}
+
+fn log_exec_stream(app: &App, automation_id: &str, event_id: &str, kind: &str, text: &str) {
+    let entries: Vec<(&str, &str)> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| (kind, line))
+        .collect();
+    if !entries.is_empty() {
+        let _ = app.store.lock().unwrap().append_automation_run_logs(
+            automation_id,
+            &format!("event:{event_id}"),
+            now() as i64,
+            &entries,
+        );
+    }
+}
+
+fn run_inline_exec(
+    app: &App,
+    def: &Definition,
+    id: &str,
+    req: agentworks_starlark::engine::ExecRequest,
+    failures: &mut Vec<String>,
+) -> std::result::Result<agentworks_starlark::engine::ExecResponse, String> {
+    use agentworks_starlark::engine::ExecResponse;
+    use std::process::{Command, Stdio};
+    if def.host_id != "local" {
+        return Err("exec only runs on the local host".into());
+    }
+    let cwd_raw = req.cwd.as_deref().unwrap_or(&def.cwd);
+    let cwd = crate::checked_cwd(app, cwd_raw).map_err(|(_, e)| e)?;
+    let timeout_secs = req
+        .timeout_seconds
+        .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
+        .clamp(1, 3600) as u64;
+    super::log_run(
+        app,
+        &def.id,
+        &format!("event:{id}"),
+        "exec",
+        &format!(
+            "Running {} with {} argument(s) (cwd {}, timeout {timeout_secs}s)",
+            req.argv[0],
+            req.argv.len().saturating_sub(1),
+            cwd.display()
+        ),
+    );
+    let mut command = Command::new(&req.argv[0]);
+    command
+        .args(&req.argv[1..])
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A timed-out command may have children that inherited the output pipes.
+    // Give it a process group so timeout cleanup closes those pipes as well.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let msg = err.to_string();
+            let summary = format!("Failed to start {}: {msg}", req.argv[0]);
+            super::log_run(app, &def.id, &format!("event:{id}"), "error", &summary);
+            failures.push(summary);
+            return Ok(ExecResponse {
+                code: None,
+                stdout: String::new(),
+                stderr: msg,
+                timed_out: false,
+            });
+        }
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread =
+        std::thread::spawn(move || read_capped_sync(stdout_pipe, MAX_EXEC_OUTPUT_BYTES));
+    let stderr_thread =
+        std::thread::spawn(move || read_capped_sync(stderr_pipe, MAX_EXEC_OUTPUT_BYTES));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    {
+                        // The child has not exited yet, so its process group
+                        // leader is still alive and its PID cannot be reused.
+                        if unsafe {
+                            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL)
+                        } != 0
+                        {
+                            let _ = child.kill();
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = child.kill();
+                    break child.wait();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => break Err(err),
+        }
+    };
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    log_exec_stream(app, &def.id, id, "stdout", &stdout);
+    log_exec_stream(app, &def.id, id, "stderr", &stderr);
+    let (ok, code, summary) = if timed_out {
+        (
+            false,
+            None,
+            format!("Program {} timed out after {timeout_secs}s", req.argv[0]),
+        )
+    } else {
+        match status {
+            Ok(status) => {
+                let code = status.code();
+                if status.success() {
+                    (
+                        true,
+                        code,
+                        format!("Program {} exited with code 0", req.argv[0]),
+                    )
+                } else if let Some(code) = code {
+                    (
+                        false,
+                        Some(code),
+                        format!("Program {} exited with code {code}", req.argv[0]),
+                    )
+                } else {
+                    (
+                        false,
+                        None,
+                        format!("Program {} terminated by signal", req.argv[0]),
+                    )
+                }
+            }
+            Err(err) => (
+                false,
+                None,
+                format!("Failed waiting for {}: {err}", req.argv[0]),
+            ),
+        }
+    };
+    super::log_run(
+        app,
+        &def.id,
+        &format!("event:{id}"),
+        if ok { "exec" } else { "error" },
+        &summary,
+    );
+    if !ok {
+        failures.push(summary);
+    }
+    Ok(ExecResponse {
+        code,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
 async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Result<()> {
     if def.project_id.is_none() {
         return finish(
@@ -936,20 +1258,21 @@ async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Res
     if let Err(reason) = author_permits(app, def) {
         return finish(app, id, "skipped", &reason, None);
     }
-    let scope: GithubReview = serde_json::from_value(payload["subscription"].clone())?;
-    if !app
-        .catalog
-        .lock()
-        .unwrap()
-        .data
-        .github
-        .connections
-        .iter()
-        .any(|c| {
-            c.enabled
-                && c.host.eq_ignore_ascii_case(&scope.host)
-                && c.login.eq_ignore_ascii_case(&scope.login)
-        })
+    let scope: Option<GithubReview> = serde_json::from_value(payload["subscription"].clone())?;
+    if let Some(scope) = &scope
+        && !app
+            .catalog
+            .lock()
+            .unwrap()
+            .data
+            .github
+            .connections
+            .iter()
+            .any(|c| {
+                c.enabled
+                    && c.host.eq_ignore_ascii_case(&scope.host)
+                    && c.login.eq_ignore_ascii_case(&scope.login)
+            })
     {
         return finish(
             app,
@@ -979,19 +1302,29 @@ async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Res
         );
     }
     let prepared = app.store.lock().unwrap().review_prepared(id)?;
-    if !prepared && let Err(e) = decide(app, def, id, payload).await {
+    if !prepared && let Err((e, had_exec_failure)) = decide(app, def, id, payload).await {
         return finish(
             app,
             id,
-            "skipped",
+            if had_exec_failure { "failed" } else { "skipped" },
             &format!("Script decision failed: {e}"),
             None,
         );
     }
-    let actions: Vec<(String, scripts::Effect, String, Option<String>)> =
-        app.store.lock().unwrap().review_actions(id)?;
-    let mut target = None;
-    let mut count = 0;
+    let (actions, decision) = {
+        let store = app.store.lock().unwrap();
+        (
+            store.review_actions::<scripts::Effect>(id)?,
+            store.review_decision(id)?.unwrap_or_default(),
+        )
+    };
+    let exec_failure = decision["execFailures"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let mut target: Option<String> = None;
+    let mut count = 0usize;
     for (key, effect, status, previous_target) in actions {
         if status == "completed" {
             target = previous_target.or(target);
@@ -999,12 +1332,24 @@ async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Res
             continue;
         }
         if effect.kind == "skip" {
+            let detail = effect.detail.as_deref().unwrap_or("Skipped by script");
+            super::log_run(
+                app,
+                &def.id,
+                &format!("event:{id}"),
+                "action",
+                &format!("skip ({key}): {detail}"),
+            );
             return finish(
                 app,
                 id,
-                "skipped",
-                effect.detail.as_deref().unwrap_or("Skipped by script"),
-                None,
+                if exec_failure.is_some() {
+                    "failed"
+                } else {
+                    "skipped"
+                },
+                exec_failure.as_deref().unwrap_or(detail),
+                target.as_deref(),
             );
         }
         match perform(app, def, id, &key, &effect).await {
@@ -1013,10 +1358,28 @@ async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Res
                     .lock()
                     .unwrap()
                     .complete_review_action(id, &key, &session)?;
+                let summary = match effect.kind.as_str() {
+                    "queue_input" => format!("send_message ({key}) -> session {session}"),
+                    "start_session" => format!("start_session ({key}) -> session {session}"),
+                    other => format!("{other} ({key}) -> {session}"),
+                };
+                super::log_run(app, &def.id, &format!("event:{id}"), "action", &summary);
                 target = Some(session);
                 count += 1;
             }
             Err(error) => {
+                super::log_run(
+                    app,
+                    &def.id,
+                    &format!("event:{id}"),
+                    "error",
+                    &format!(
+                        "action {key} ({}) failed{}: {}",
+                        effect.kind,
+                        if error.retry { " (will retry)" } else { "" },
+                        error.reason
+                    ),
+                );
                 if error.retry {
                     app.store.lock().unwrap().review_retry_detail(
                         id,
@@ -1024,9 +1387,22 @@ async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Res
                     )?;
                     return Ok(());
                 }
-                return finish(app, id, "skipped", &error.reason, target.as_deref());
+                return finish(
+                    app,
+                    id,
+                    if exec_failure.is_some() {
+                        "failed"
+                    } else {
+                        "skipped"
+                    },
+                    exec_failure.as_deref().unwrap_or(&error.reason),
+                    target.as_deref(),
+                );
             }
         }
+    }
+    if let Some(reason) = exec_failure {
+        return finish(app, id, "failed", &reason, target.as_deref());
     }
     finish(
         app,
@@ -1286,7 +1662,7 @@ mod tests {
             assert_eq!(events(store.test_connection()).len(), 2); // removed then re-added
             def.id = "include-existing".into();
             let mut backlog = recipe(&def);
-            backlog.scope.include_existing = true;
+            backlog.scope.as_mut().unwrap().include_existing = true;
             super::observe(
                 &mut store,
                 &def,
@@ -1560,10 +1936,10 @@ mod tests {
         let mut f = crate::github_tracking::tests::Fixture::new().await;
         let def = configure(&f);
         attach(&f.app, &f.s.id, 17);
-        let scope = &recipe(&def).scope;
+        let scope = recipe(&def).scope.unwrap();
         f.app
             .github
-            .seed_review_requests(scope, snapshot(17, true, true, &"a".repeat(40)))
+            .seed_review_requests(&scope, snapshot(17, true, true, &"a".repeat(40)))
             .await;
         tick(&f.app).await.unwrap();
         assert!(events(f.app.store.lock().unwrap().test_connection()).is_empty());
@@ -1577,18 +1953,18 @@ mod tests {
         f.app.github = std::sync::Arc::new(crate::github::Hub::default());
         f.app
             .github
-            .seed_review_requests(scope, snapshot(17, true, true, &"a".repeat(40)))
+            .seed_review_requests(&scope, snapshot(17, true, true, &"a".repeat(40)))
             .await;
         tick(&f.app).await.unwrap();
         assert!(events(f.app.store.lock().unwrap().test_connection()).is_empty());
         f.app
             .github
-            .seed_review_requests(scope, snapshot(17, true, false, &"a".repeat(40)))
+            .seed_review_requests(&scope, snapshot(17, true, false, &"a".repeat(40)))
             .await;
         tick(&f.app).await.unwrap();
         f.app
             .github
-            .seed_review_requests(scope, snapshot(17, true, true, &"b".repeat(40)))
+            .seed_review_requests(&scope, snapshot(17, true, true, &"b".repeat(40)))
             .await;
         tick(&f.app).await.unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
@@ -2196,7 +2572,8 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
         )
         .unwrap()
         .remove(0)
-        .scope;
+        .scope
+        .unwrap();
         f.app.github.seed_review_requests(&scope, json!({})).await;
         tick(&f.app).await.unwrap();
         assert!(events(f.app.store.lock().unwrap().test_connection()).is_empty());
@@ -2296,9 +2673,10 @@ agent.register_github_trigger(custom, host="github.com", repo="team/repo", accou
             let store = f.app.store.lock().unwrap();
             scripts::resolve(&store, &f.app.scripts.engine(), trigger(def).unwrap()).unwrap()
         };
-        assert!(recipe.scope.pushed);
-        let window = push_window(&f.app, &recipe.scope);
-        let linked = linked_heads(&f.app, def, &recipe.scope, at).await.unwrap();
+        let scope = recipe.scope.as_ref().unwrap();
+        assert!(scope.pushed);
+        let window = push_window(&f.app, scope);
+        let linked = linked_heads(&f.app, def, scope, at).await.unwrap();
         let mut store = f.app.store.lock().unwrap();
         let hints = push_hints(&mut store, def, &recipe, &linked, at, window).unwrap();
         let fired = match membership {
@@ -2750,13 +3128,359 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
         let b = recipe(
             json!({"assigned":true,"reviewRequested":true,"includeExisting":true,"pushed":true}),
         );
-        assert_eq!(push_scope(&a.scope), push_scope(&b.scope));
+        assert_eq!(push_scope(a.scope.as_ref().unwrap()), push_scope(b.scope.as_ref().unwrap()));
         let other = recipe(json!({"pushed":true,"account":"someone-else"}));
-        assert_ne!(push_scope(&a.scope), push_scope(&other.scope));
+        assert_ne!(push_scope(a.scope.as_ref().unwrap()), push_scope(other.scope.as_ref().unwrap()));
     }
     #[test]
     fn existing_subscriptions_keep_their_baseline_scope() {
         let scope: GithubReview = serde_json::from_value(json!({"host":"github.com","owner":"team","repo":"repo","login":"fixture","assigned":true,"reviewRequested":true,"includeExisting":false})).unwrap();
         assert!(!serde_json::to_string(&scope).unwrap().contains("pushed"));
+    }
+
+    #[tokio::test]
+    async fn script_prints_and_actions_log_to_isolated_per_run_log() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let mut def = definition();
+        def.cwd = f.s.cwd().to_string_lossy().into_owned();
+        f.app
+            .catalog
+            .lock()
+            .unwrap()
+            .data
+            .projects
+            .push(serde_json::from_value(json!({"id":"p","name":"Reviews"})).unwrap());
+        f.app.catalog.lock().unwrap().data.github.connections.push(
+            serde_json::from_value(json!({"host":"github.com","login":"fixture","enabled":true}))
+                .unwrap(),
+        );
+        crate::input_queue::initialize(&f.app).unwrap();
+        let source = format!(
+            r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "skip")
+
+SETTINGS = {{"provider":"demo","cwd":{cwd:?},"projectId":"p","hostId":"local","title":"Script logs"}}
+
+def on_tick(ctx: WorkflowContext, event: Event) -> list[Action]:
+    print("tick scheduledFor=" + str(event.data.get("scheduledFor")))
+    print("prs complete=" + str(ctx.prs.get("complete")))
+    return [skip("clean run " + str(event.data.get("scheduledFor")))]
+
+agent.register_schedule(
+    on_tick,
+    at = "08:00",
+    time_zone = "UTC",
+    days = [1, 2, 3, 4, 5],
+    host = "github.com",
+    account = "fixture",
+    settings = SETTINGS,
+    instructions = "Test print logging",
+)
+"#,
+            cwd = def.cwd
+        );
+        let recipe = scripts::resolve_source(
+            &f.app.scripts.engine(),
+            trigger(&def).unwrap(),
+            &source,
+        )
+        .unwrap();
+        def.script_hash = Some(recipe.script.hash.clone());
+        def.script_schedule = recipe.schedule.clone();
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation_source(&def, None, None, Some(&source))
+            .unwrap();
+
+        let (id1, _) = queue_scheduled(&f.app, &def, "schedule:1000").unwrap();
+        let (id2, _) = queue_scheduled(&f.app, &def, "schedule:2000").unwrap();
+        let pending = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .pending_review_events(&def.id, def.revision)
+            .unwrap();
+        for (id, mut payload) in pending {
+            payload["prContext"] = json!({"stale":false,"complete":true,"rows":[]});
+            dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        }
+
+        let log1 = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_run_log(&def.id, &format!("event:{id1}"))
+            .unwrap();
+        let log2 = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_run_log(&def.id, &format!("event:{id2}"))
+            .unwrap();
+        let text1: Vec<String> = log1
+            .iter()
+            .map(|e| format!("[{}] {}", e["kind"].as_str().unwrap(), e["message"].as_str().unwrap()))
+            .collect();
+        let text2: Vec<String> = log2
+            .iter()
+            .map(|e| format!("[{}] {}", e["kind"].as_str().unwrap(), e["message"].as_str().unwrap()))
+            .collect();
+        assert!(text1.iter().any(|l| l == "[print] tick scheduledFor=1000"));
+        assert!(text1.iter().any(|l| l == "[print] prs complete=True"));
+        assert!(text1.iter().any(|l| l.starts_with("[script] Evaluated ")));
+        assert!(text1.iter().any(|l| l.contains("[action] skip") && l.contains("clean run 1000")));
+        assert!(text1.iter().any(|l| l == "[status] skipped: clean run 1000"));
+        assert!(!text1.iter().any(|l| l.contains("2000")));
+        assert!(text2.iter().any(|l| l == "[print] tick scheduledFor=2000"));
+        assert!(!text2.iter().any(|l| l.contains("1000")));
+    }
+
+    #[tokio::test]
+    async fn exec_program_captures_output_delivers_result_object_and_marks_failures() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let cwd = f.s.cwd().to_string_lossy().into_owned();
+        {
+            let mut catalog = f.app.catalog.lock().unwrap();
+            catalog
+                .data
+                .projects
+                .push(serde_json::from_value(json!({"id":"p","name":"Disk"})).unwrap());
+            catalog.data.orchestrator = Some(f.s.id.clone());
+        }
+        f.s.data.lock().unwrap().project_id = None;
+        crate::input_queue::initialize(&f.app).unwrap();
+
+        // Standalone scheduled script: no GitHub connection and no harness provider required.
+        let ok_source = format!(
+            r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "exec")
+
+SETTINGS = {{"cwd":{cwd:?},"projectId":"p","hostId":"local","title":"Clean ok"}}
+
+def on_tick(ctx: WorkflowContext, event: Event) -> list[Action]:
+    res = exec(["/bin/sh", "-c", "echo freed 12MB; echo warn >&2"])
+    print("code=" + str(res.code))
+    print("stdout=" + res.stdout.strip())
+    print("stderr=" + res.stderr.strip())
+    return []
+
+agent.register_schedule(
+    on_tick,
+    at = "03:00",
+    time_zone = "UTC",
+    days = [1, 2, 3, 4, 5, 6, 7],
+    settings = SETTINGS,
+)
+"#,
+            cwd = cwd
+        );
+        let mut def: Definition = serde_json::from_value(json!({
+            "id": "disk-ok",
+            "name": "Clean ok",
+            "provider": "script",
+            "model": null,
+            "cwd": cwd,
+            "locationId": "l",
+            "hostId": "local",
+            "projectId": "p",
+            "prompt": "",
+            "enabled": true,
+            "created": 1,
+            "updated": 1,
+            "revision": 1,
+            "workflow": {"version":1,"trigger":{"kind":"script","script":"disk_ok.star","parameters":{}},"steps":[]}
+        }))
+        .unwrap();
+        let recipe = scripts::resolve_source(&f.app.scripts.engine(), trigger(&def).unwrap(), &ok_source).unwrap();
+        assert!(recipe.scope.is_none());
+        def.script_hash = Some(recipe.script.hash.clone());
+        def.script_schedule = recipe.schedule.clone();
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation_source(&def, None, None, Some(&ok_source))
+            .unwrap();
+
+        let (id_ok, _) = queue_scheduled(&f.app, &def, "schedule:1000").unwrap();
+        let (_, mut payload_ok) = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .pending_review_events(&def.id, def.revision)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        payload_ok["prContext"] = event_pr_context(&f.app, &def, &payload_ok, false).await.unwrap();
+        dispatch(&f.app, &def, &id_ok, &payload_ok).await.unwrap();
+
+        let runs_ok = f.app.store.lock().unwrap().automation_runs(&def.id).unwrap();
+        assert_eq!(runs_ok[0]["status"], "completed");
+        assert!(runs_ok[0]["sessionId"].is_null());
+        let logs_ok: Vec<String> = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_run_log(&def.id, &format!("event:{id_ok}"))
+            .unwrap()
+            .into_iter()
+            .map(|e| format!("[{}] {}", e["kind"].as_str().unwrap(), e["message"].as_str().unwrap()))
+            .collect();
+        assert!(logs_ok.iter().any(|l| l == "[stdout] freed 12MB"));
+        assert!(logs_ok.iter().any(|l| l == "[stderr] warn"));
+        assert!(logs_ok.iter().any(|l| l == "[print] code=0"));
+        assert!(logs_ok.iter().any(|l| l == "[print] stdout=freed 12MB"));
+        assert!(logs_ok.iter().any(|l| l == "[print] stderr=warn"));
+
+        // Non-zero exit marks run failed while still letting script inspect result and notify orchestrator.
+        let fail_source = format!(
+            r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "exec", "send_message")
+
+SETTINGS = {{"cwd":{cwd:?},"projectId":"p","hostId":"local","title":"Clean fail"}}
+
+def on_tick(ctx: WorkflowContext, event: Event) -> list[Action]:
+    res = exec(["/bin/sh", "-c", "echo bad >&2; exit 7"])
+    if res.code != 0:
+        return [send_message("orchestrator", "clean failed (" + str(res.code) + "): " + res.stderr.strip())]
+    return []
+
+agent.register_schedule(
+    on_tick,
+    at = "03:00",
+    time_zone = "UTC",
+    days = [1, 2, 3, 4, 5, 6, 7],
+    settings = SETTINGS,
+)
+"#,
+            cwd = cwd
+        );
+        let mut def_fail = def.clone();
+        def_fail.id = "disk-fail".into();
+        def_fail.workflow = Some(Workflow {
+            version: 1,
+            trigger: Trigger::Script(scripts::ScriptTrigger {
+                script: "disk_fail.star".into(),
+                handler: "default".into(),
+                parameters: Default::default(),
+            }),
+            steps: Vec::new(),
+        });
+        let recipe_fail = scripts::resolve_source(&f.app.scripts.engine(), trigger(&def_fail).unwrap(), &fail_source).unwrap();
+        def_fail.script_hash = Some(recipe_fail.script.hash.clone());
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation_source(&def_fail, None, None, Some(&fail_source))
+            .unwrap();
+        let (id_fail, _) = queue_scheduled(&f.app, &def_fail, "schedule:2000").unwrap();
+        let (_, mut payload_fail) = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .pending_review_events(&def_fail.id, def_fail.revision)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        payload_fail["prContext"] = json!({"stale":false,"complete":true,"rows":[]});
+        dispatch(&f.app, &def_fail, &id_fail, &payload_fail).await.unwrap();
+
+        let runs_fail = f.app.store.lock().unwrap().automation_runs(&def_fail.id).unwrap();
+        assert_eq!(runs_fail[0]["status"], "failed");
+        assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
+        assert_eq!(
+            f.s.data.lock().unwrap().input_queue.items[0].text,
+            "clean failed (7): bad"
+        );
+
+        // Timeout kills program, delivers timed_out = True, and marks run failed.
+        let timeout_source = format!(
+            r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "exec")
+
+SETTINGS = {{"cwd":{cwd:?},"projectId":"p","hostId":"local","title":"Clean timeout"}}
+
+def on_tick(ctx: WorkflowContext, event: Event) -> list[Action]:
+    res = exec(["/bin/sh", "-c", "sleep 5"], timeout_seconds = 1)
+    print("timed_out=" + str(res.timed_out) + " code=" + str(res.code))
+    return []
+
+agent.register_schedule(
+    on_tick,
+    at = "03:00",
+    time_zone = "UTC",
+    days = [1, 2, 3, 4, 5, 6, 7],
+    settings = SETTINGS,
+)
+"#,
+            cwd = cwd
+        );
+        let mut def_timeout = def.clone();
+        def_timeout.id = "disk-timeout".into();
+        def_timeout.workflow = Some(Workflow {
+            version: 1,
+            trigger: Trigger::Script(scripts::ScriptTrigger {
+                script: "disk_timeout.star".into(),
+                handler: "default".into(),
+                parameters: Default::default(),
+            }),
+            steps: Vec::new(),
+        });
+        let recipe_timeout = scripts::resolve_source(&f.app.scripts.engine(), trigger(&def_timeout).unwrap(), &timeout_source).unwrap();
+        def_timeout.script_hash = Some(recipe_timeout.script.hash.clone());
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation_source(&def_timeout, None, None, Some(&timeout_source))
+            .unwrap();
+        let (id_to, _) = queue_scheduled(&f.app, &def_timeout, "schedule:3000").unwrap();
+        let (_, mut payload_to) = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .pending_review_events(&def_timeout.id, def_timeout.revision)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        payload_to["prContext"] = json!({"stale":false,"complete":true,"rows":[]});
+        dispatch(&f.app, &def_timeout, &id_to, &payload_to).await.unwrap();
+        let runs_to = f.app.store.lock().unwrap().automation_runs(&def_timeout.id).unwrap();
+        assert_eq!(runs_to[0]["status"], "failed");
+        let logs_to: Vec<String> = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_run_log(&def_timeout.id, &format!("event:{id_to}"))
+            .unwrap()
+            .into_iter()
+            .map(|e| format!("[{}] {}", e["kind"].as_str().unwrap(), e["message"].as_str().unwrap()))
+            .collect();
+        assert!(logs_to.iter().any(|l| l == "[print] timed_out=True code=None"));
+
+        // cwd outside allowed roots is rejected before executing anything.
+        let mut failures = Vec::new();
+        let rejected = run_inline_exec(
+            &f.app,
+            &def,
+            "bad",
+            agentworks_starlark::engine::ExecRequest {
+                argv: vec!["/bin/true".into()],
+                cwd: Some("/etc".into()),
+                timeout_seconds: None,
+            },
+            &mut failures,
+        );
+        assert!(rejected.is_err());
     }
 }

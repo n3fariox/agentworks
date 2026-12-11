@@ -63,9 +63,9 @@ test('global/project roles inherit, preserve explicit choices and existing grant
   await setGlobal('coordinator');
   expect(await access(existing)).toEqual(participant);
   expect(await access(await create(inherited))).toEqual(coordinator);
-  const automation=await api('/api/automations',{name:'Unprivileged run',provider:'demo',cwd:fixture,projectId:inherited.id,prompt:'Check role defaults',enabled:true});
+  const automation=await api('/api/automations',{name:'Inherited run',provider:'demo',cwd:fixture,projectId:inherited.id,prompt:'Check role defaults',enabled:true});
   const run=await api(`/api/automations/${automation.id}/run`,{requestId:'role-default-check'});
-  expect(await access(run.session)).toEqual(off);
+  expect(await access(run.session)).toEqual(coordinator);
   await api('/api/automations/'+automation.id,undefined,'DELETE');
   await setGlobal('participant');
   await api('/api/projects/'+overridden.id,{name:'Override',defaultCommunicationRole:'off'},'PATCH');

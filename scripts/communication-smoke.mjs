@@ -62,7 +62,7 @@ try{
  const automation=await api('/api/automations',{name:'MCP run',provider:'demo',cwd:roots[0],projectId:project.id,prompt:'An automated hello',enabled:true});
  assert(value(await call(a.id,'list_automations')).automations.some(d=>d.id===automation.id));
  const run=value(await call(a.id,'run_automation',{automationId:automation.id,requestId:'auto'}));await idle(run.session.id);
- assert.equal((await api(`/api/sessions/${run.session.id}/agent-access`)).communicate,false);
+ assert.deepEqual((await api(`/api/sessions/${run.session.id}/agent-access`)),{communicate:true,startSessions:false,promptSessions:false,cancelSessions:false,runAutomations:false,restartService:false,archiveSessions:false,manageAutomations:false,shareSecrets:false});
  const repeated=value(await call(a.id,'run_automation',{automationId:automation.id,requestId:'auto'}));assert.equal(repeated.session.id,run.session.id);
  await api(`/api/sessions/${a.id}/agent-access`,{},'PUT');denied(await call(a.id,'send_message',{recipient:b.id,text:'Revoked',requestId:'revoked'}));denied(await call(a.id,'start_session',{provider:'demo',cwd:roots[0],requestId:'revoked'}));
  const audit=await api(`/api/sessions/${a.id}/agent-audit`);assert(audit.events.some(e=>e.action==='start_session'&&e.outcome==='accepted'));assert(audit.events.some(e=>e.outcome==='rejected'));

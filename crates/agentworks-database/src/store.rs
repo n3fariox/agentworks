@@ -18,7 +18,68 @@ use std::{
 // v14 adds GitHub review ledgers. v15 separates script kinds and adds per-trigger baselines.
 // v16 adds the transcript compaction cursor.
 // v17 adds encrypted session secrets.
-pub const SCHEMA_VERSION: i64 = 17;
+// v18 adds isolated per-run automation log entries.
+pub const SCHEMA_VERSION: i64 = 18;
+
+const MAX_RUN_LOG_ENTRIES: i64 = 500;
+const MAX_RUN_LOG_BYTES: i64 = 64 * 1024;
+const MAX_RUN_LOG_LINE_BYTES: usize = 4096;
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn clip_run_log_message(message: &str) -> String {
+    if message.len() <= MAX_RUN_LOG_LINE_BYTES {
+        return message.to_owned();
+    }
+    let mut end = MAX_RUN_LOG_LINE_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &message[..end])
+}
+
+pub(crate) fn append_run_log_conn(
+    conn: &Connection,
+    automation_id: &str,
+    run_id: &str,
+    created: i64,
+    kind: &str,
+    message: &str,
+) -> rusqlite::Result<()> {
+    let (max_seq, count, bytes): (i64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(MAX(seq),0), COUNT(*), COALESCE(SUM(LENGTH(CAST(message AS BLOB))),0) FROM automation_run_logs WHERE automation_id=?1 AND run_id=?2",
+        params![automation_id, run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let clipped = clip_run_log_message(message);
+    if count >= MAX_RUN_LOG_ENTRIES || bytes + clipped.len() as i64 > MAX_RUN_LOG_BYTES {
+        use rusqlite::OptionalExtension;
+        let last_kind: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM automation_run_logs WHERE automation_id=?1 AND run_id=?2 AND seq=?3",
+                params![automation_id, run_id, max_seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if last_kind.as_deref() != Some("truncated") {
+            conn.execute(
+                "INSERT INTO automation_run_logs(automation_id,run_id,seq,created,kind,message) VALUES (?1,?2,?3,?4,'truncated','Run log size limit reached; further entries omitted')",
+                params![automation_id, run_id, max_seq + 1, created],
+            )?;
+        }
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO automation_run_logs(automation_id,run_id,seq,created,kind,message) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![automation_id, run_id, max_seq + 1, created, kind, clipped],
+    )?;
+    Ok(())
+}
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Serialize, Deserialize)]
@@ -324,10 +385,30 @@ impl Store {
             )?;
         }
         if state.automation.is_some() {
-            transaction.execute(
-                "UPDATE automation_runs SET status=?2 WHERE session_id=?1 AND status<>?2 AND status NOT IN ('delivered','delivery_pending','delivery_failed')",
-                params![id, run_status(state)],
+            let next_status = run_status(state);
+            let mut stmt = transaction.prepare(
+                "SELECT r.automation_id,r.id FROM automation_runs r WHERE r.session_id=?1 AND r.status<>?2 AND r.status NOT IN ('delivered','delivery_pending','delivery_failed') AND NOT EXISTS(SELECT 1 FROM automation_events e WHERE e.automation_id=r.automation_id AND r.request_id LIKE 'github:'||e.id||':%')",
             )?;
+            let changed: Vec<(String, String)> = stmt
+                .query_map(params![id, next_status], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            if !changed.is_empty() {
+                transaction.execute(
+                    "UPDATE automation_runs SET status=?2 WHERE session_id=?1 AND status<>?2 AND status NOT IN ('delivered','delivery_pending','delivery_failed')",
+                    params![id, next_status],
+                )?;
+                let at = now_ms();
+                let line = format!("Run status: {next_status}");
+                for (automation_id, run_id) in changed {
+                    append_run_log_conn(&transaction, &automation_id, &run_id, at, "status", &line)?;
+                }
+            } else {
+                transaction.execute(
+                    "UPDATE automation_runs SET status=?2 WHERE session_id=?1 AND status<>?2 AND status NOT IN ('delivered','delivery_pending','delivery_failed')",
+                    params![id, next_status],
+                )?;
+            }
         }
         transaction.commit()?;
         if exists {
@@ -386,10 +467,22 @@ impl Store {
     pub fn delete(&mut self, id: &str) -> Result<()> {
         self.written.remove(id);
         let tx = self.connection.transaction()?;
+        let affected = session_run_ids(&tx, id)?;
         tx.execute(
             "UPDATE automation_runs SET status='deleted' WHERE session_id=?1",
             [id],
         )?;
+        let at = now_ms();
+        for (automation_id, run_id) in affected {
+            append_run_log_conn(
+                &tx,
+                &automation_id,
+                &run_id,
+                at,
+                "status",
+                "Session deleted; run marked deleted",
+            )?;
+        }
         tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
@@ -404,10 +497,21 @@ impl Store {
     ) -> Result<crate::secrets::Revoked> {
         self.written.remove(id);
         let tx = self.connection.transaction()?;
+        let affected = session_run_ids(&tx, id)?;
         tx.execute(
             "UPDATE automation_runs SET status='deleted' WHERE session_id=?1",
             [id],
         )?;
+        for (automation_id, run_id) in affected {
+            append_run_log_conn(
+                &tx,
+                &automation_id,
+                &run_id,
+                now,
+                "status",
+                "Session deleted; run marked deleted",
+            )?;
+        }
         tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         let revoked = crate::secrets::revoke_deleted(&tx, id, covered, now)?;
         tx.commit()?;
@@ -497,6 +601,12 @@ impl Store {
         }
         tx.execute("INSERT INTO automations(id,definition) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET definition=excluded.definition",params![definition.id,definition.document])?;
         // Edits cannot replay an old occurrence with new instructions/settings.
+        log_pending_event_skips(
+            &tx,
+            "automation_id=?1 AND status='pending' AND (?2=0 OR revision<>?3)",
+            params![definition.id, definition.enabled, definition.revision as i64],
+            "Definition changed or paused before dispatch",
+        )?;
         tx.execute("UPDATE automation_events SET status='skipped',detail='Definition changed or paused before dispatch' WHERE automation_id=?1 AND status='pending' AND (?2=0 OR revision<>?3)", params![definition.id,definition.enabled,definition.revision as i64])?;
         if !definition.enabled || definition.script.is_none() {
             tx.execute(
@@ -554,7 +664,15 @@ impl Store {
     ) -> Result<()> {
         use Finish;
         let tx = self.connection.transaction()?;
-        tx.execute("INSERT OR IGNORE INTO automation_slots(automation_id,slot,request_id,outcome,detail,created) VALUES (?1,?2,?3,?4,?5,?6)",params![id,slot,request_id,outcome,detail,now])?;
+        let inserted = tx.execute("INSERT OR IGNORE INTO automation_slots(automation_id,slot,request_id,outcome,detail,created) VALUES (?1,?2,?3,?4,?5,?6)",params![id,slot,request_id,outcome,detail,now])?;
+        if inserted > 0 && outcome != "started" {
+            let run_id = format!("slot:{slot}");
+            let msg = match detail {
+                Some(detail) => format!("{outcome}: {detail}"),
+                None => outcome.to_owned(),
+            };
+            append_run_log_conn(&tx, id, &run_id, now, "schedule", &msg)?;
+        }
         tx.execute("INSERT INTO automation_schedules(automation_id,cursor) VALUES (?1,?2) ON CONFLICT(automation_id) DO UPDATE SET cursor=MAX(cursor,excluded.cursor)",params![id,slot])?;
         match finish {
             None => {}
@@ -584,6 +702,12 @@ impl Store {
         // when its project is deleted. Timed/manual definitions keep their
         // existing detachment behavior.
         let tx = self.connection.transaction()?;
+        log_pending_event_skips(
+            &tx,
+            "status='pending' AND automation_id IN (SELECT id FROM automations WHERE json_extract(definition,'$.projectId')=?1)",
+            [id],
+            "Review project deleted before dispatch",
+        )?;
         tx.execute("UPDATE automation_events SET status='skipped',detail='Review project deleted before dispatch' WHERE status='pending' AND automation_id IN (SELECT id FROM automations WHERE json_extract(definition,'$.projectId')=?1)",[id])?;
         tx.execute("DELETE FROM automation_trigger_baselines WHERE automation_id IN (SELECT id FROM automations WHERE json_extract(definition,'$.projectId')=?1)",[id])?;
         tx.execute("DELETE FROM automation_github_baselines WHERE automation_id IN (SELECT id FROM automations WHERE json_extract(definition,'$.projectId')=?1)",[id])?;
@@ -614,6 +738,12 @@ impl Store {
             "DELETE FROM automation_github_polls WHERE automation_id=?1",
             [id],
         )?;
+        log_pending_event_skips(
+            &tx,
+            "automation_id=?1 AND status='pending'",
+            [id],
+            "Definition deleted before dispatch",
+        )?;
         tx.execute("UPDATE automation_event_actions SET status='skipped',detail='Automation deleted before dispatch' WHERE status='pending' AND event_id IN (SELECT id FROM automation_events WHERE automation_id=?1)",[id])?;
         tx.execute("UPDATE automation_events SET status='skipped',detail='Definition deleted before dispatch' WHERE automation_id=?1 AND status='pending'", [id])?;
         tx.execute(
@@ -627,11 +757,65 @@ impl Store {
     /// (`missed` or `skipped`, with a `detail`). Scheduled runs carry
     /// `scheduledFor`.
     pub fn automation_runs(&self, id: &str) -> Result<Vec<Value>> {
-        let mut stmt=self.connection.prepare("SELECT r.id,r.session_id,r.name,r.provider,r.created,r.status,s.slot,s.detail FROM automation_runs r LEFT JOIN automation_slots s ON s.automation_id=r.automation_id AND s.request_id=r.request_id WHERE r.automation_id=?1 AND NOT EXISTS(SELECT 1 FROM automation_events e WHERE e.automation_id=r.automation_id AND r.request_id LIKE 'github:'||e.id||':%')
+        let mut stmt=self.connection.prepare("SELECT id,session_id,name,provider,created,status,scheduled_for,detail,EXISTS(SELECT 1 FROM automation_run_logs l WHERE l.automation_id=?1 AND l.run_id=runs.id) FROM (SELECT r.id AS id,r.session_id AS session_id,r.name AS name,r.provider AS provider,r.created AS created,r.status AS status,s.slot AS scheduled_for,s.detail AS detail FROM automation_runs r LEFT JOIN automation_slots s ON s.automation_id=r.automation_id AND s.request_id=r.request_id WHERE r.automation_id=?1 AND NOT EXISTS(SELECT 1 FROM automation_events e WHERE e.automation_id=r.automation_id AND r.request_id LIKE 'github:'||e.id||':%')
           UNION ALL SELECT 'slot:'||slot,NULL,NULL,NULL,created,outcome,slot,detail FROM automation_slots WHERE automation_id=?1 AND outcome<>'started'
-          UNION ALL SELECT 'event:'||id,target,NULL,NULL,created,status,json_extract(payload,'$.scheduledFor'),CASE WHEN json_extract(payload,'$.kind')='schedule' THEN 'Scheduled script: ' ELSE 'PR#'||json_extract(payload,'$.number')||': ' END||COALESCE(detail,'Awaiting dispatch') FROM automation_events WHERE automation_id=?1
-          ORDER BY 5 DESC LIMIT 100")?;
-        Ok(stmt.query_map([id],|r|Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"sessionId":r.get::<_,Option<String>>(1)?,"name":r.get::<_,Option<String>>(2)?,"provider":r.get::<_,Option<String>>(3)?,"created":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"scheduledFor":r.get::<_,Option<i64>>(6)?,"detail":r.get::<_,Option<String>>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?)
+          UNION ALL SELECT 'event:'||id,target,NULL,NULL,created,status,json_extract(payload,'$.scheduledFor'),CASE WHEN json_extract(payload,'$.kind')='schedule' THEN 'Scheduled script: ' ELSE 'PR#'||json_extract(payload,'$.number')||': ' END||COALESCE(detail,'Awaiting dispatch') FROM automation_events WHERE automation_id=?1) AS runs
+          ORDER BY created DESC LIMIT 100")?;
+        Ok(stmt.query_map([id],|r|Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"sessionId":r.get::<_,Option<String>>(1)?,"name":r.get::<_,Option<String>>(2)?,"provider":r.get::<_,Option<String>>(3)?,"created":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"scheduledFor":r.get::<_,Option<i64>>(6)?,"detail":r.get::<_,Option<String>>(7)?,"hasLog":r.get::<_,bool>(8)?})))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn append_automation_run_log(
+        &self,
+        automation_id: &str,
+        run_id: &str,
+        created: i64,
+        kind: &str,
+        message: &str,
+    ) -> Result<()> {
+        append_run_log_conn(&self.connection, automation_id, run_id, created, kind, message)?;
+        Ok(())
+    }
+    pub fn append_automation_run_logs(
+        &mut self,
+        automation_id: &str,
+        run_id: &str,
+        created: i64,
+        entries: &[(&str, &str)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.connection.transaction()?;
+        for (kind, message) in entries {
+            append_run_log_conn(&tx, automation_id, run_id, created, kind, message)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn automation_run_exists(&self, automation_id: &str, run_id: &str) -> Result<bool> {
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id=?1 AND id=?2)
+             OR EXISTS(SELECT 1 FROM automation_slots WHERE automation_id=?1 AND 'slot:'||slot=?2)
+             OR EXISTS(SELECT 1 FROM automation_events WHERE automation_id=?1 AND 'event:'||id=?2)
+             OR EXISTS(SELECT 1 FROM automation_run_logs WHERE automation_id=?1 AND run_id=?2)",
+            params![automation_id, run_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+    pub fn automation_run_log(&self, automation_id: &str, run_id: &str) -> Result<Vec<Value>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT seq,created,kind,message FROM automation_run_logs WHERE automation_id=?1 AND run_id=?2 ORDER BY seq ASC",
+        )?;
+        Ok(stmt
+            .query_map(params![automation_id, run_id], |r| {
+                Ok(serde_json::json!({
+                    "seq": r.get::<_, i64>(0)?,
+                    "created": r.get::<_, i64>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "message": r.get::<_, String>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
     /// A previously recorded agent request: `(operation, payload, result)`.
     pub fn automation_request(
@@ -1054,6 +1238,36 @@ impl AutomationWrite {
             timed,
         })
     }
+}
+
+fn session_run_ids(tx: &rusqlite::Transaction, session_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = tx.prepare(
+        "SELECT r.automation_id,r.id FROM automation_runs r WHERE r.session_id=?1 AND r.status NOT IN ('delivered','delivery_pending','delivery_failed') AND NOT EXISTS(SELECT 1 FROM automation_events e WHERE e.automation_id=r.automation_id AND r.request_id LIKE 'github:'||e.id||':%')",
+    )?;
+    let rows = stmt
+        .query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn log_pending_event_skips<P: rusqlite::Params>(
+    tx: &rusqlite::Transaction,
+    where_clause: &str,
+    params: P,
+    reason: &str,
+) -> rusqlite::Result<()> {
+    let sql = format!("SELECT automation_id,id FROM automation_events WHERE {where_clause}");
+    let mut stmt = tx.prepare(&sql)?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params, |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let at = now_ms();
+    let msg = format!("skipped: {reason}");
+    for (automation_id, event_id) in rows {
+        append_run_log_conn(tx, &automation_id, &format!("event:{event_id}"), at, "skip", &msg)?;
+    }
+    Ok(())
 }
 
 fn record_automation_request(tx: &rusqlite::Transaction, ledger: &Ledger) -> Result<()> {
