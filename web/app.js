@@ -810,28 +810,155 @@ function setTitle(title){$('header-title').textContent=title;$('session-heading-
 // Phone navigation: the session browser and a chat are separate history
 // entries, so the system Back button returns from a chat to the browser.
 const phone=()=>matchMedia('(max-width:650px)').matches;
+let historyReady=false,restoringHistory=false,popGeneration=0;
 function showBrowser(){sessionMenu.close();composerMenu.close();document.body.classList.add('menu-open');}
-function enterChat(){
-  if(!phone()||history.state?.agentworks==='chat')return;
-  if(!history.state?.agentworks)history.replaceState({agentworks:'browser'},'');
-  history.pushState({agentworks:'chat'},'');
+function currentRouteState(agentworksOverride){
+  const ws=workspace?.routeState?.()||{view:'sessions',projectId:null,locationKey:'',path:'',filePath:null,automationId:null};
+  const sessionId=active&&!$('conversation').hidden?active.id:null;
+  const agentworks=agentworksOverride||(phone()&&document.body.classList.contains('menu-open')?'browser':phone()&&sidePanel?.isOpen?'panel':'chat');
+  return {
+    agentworks,
+    canPopToBrowser:false,
+    view:ws.view||'sessions',
+    sessionId,
+    projectId:ws.projectId||null,
+    locationKey:ws.locationKey||'',
+    path:ws.path||'',
+    filePath:ws.filePath||null,
+    automationId:ws.automationId||null,
+    terminalHostId:terminalHost?.id||null,
+  };
+}
+function routeUrl(route){
+  const params=new URLSearchParams();
+  if(route.view==='files'){
+    params.set('view','files');
+    if(route.projectId)params.set('project',route.projectId);
+    if(route.locationKey)params.set('location',route.locationKey);
+    if(route.path)params.set('path',route.path);
+    if(route.filePath)params.set('file',route.filePath);
+  }else if(route.view==='automations'){
+    params.set('view','automations');
+    if(route.projectId)params.set('project',route.projectId);
+    if(route.automationId)params.set('automation',route.automationId);
+  }else if(route.view==='github'){
+    params.set('view','github');
+  }else if(route.view==='host-terminal'){
+    params.set('view','host-terminal');
+    if(route.terminalHostId)params.set('host',route.terminalHostId);
+  }else if(route.sessionId){
+    params.set('session',route.sessionId);
+  }
+  const query=params.toString();
+  return location.pathname+(query?'?'+query:'');
+}
+function sameRoute(a,b){
+  if(!a||!b)return false;
+  if(a.agentworks!==b.agentworks||a.view!==b.view)return false;
+  if((a.sessionId||null)!==(b.sessionId||null))return false;
+  if((a.projectId||null)!==(b.projectId||null))return false;
+  if((a.locationKey||'')!==(b.locationKey||''))return false;
+  if((a.path||'')!==(b.path||''))return false;
+  if((a.filePath||null)!==(b.filePath||null))return false;
+  if((a.automationId||null)!==(b.automationId||null))return false;
+  if((a.terminalHostId||null)!==(b.terminalHostId||null))return false;
+  return true;
+}
+function routeFromUrl(){
+  const params=new URLSearchParams(location.search);
+  const view=['sessions','files','automations','github','host-terminal'].includes(params.get('view'))?params.get('view'):'sessions';
+  return {
+    agentworks:'chat',
+    canPopToBrowser:false,
+    view,
+    sessionId:params.get('session')||null,
+    projectId:params.get('project')||null,
+    locationKey:params.get('location')||'',
+    path:params.get('path')||'',
+    filePath:params.get('file')||null,
+    automationId:params.get('automation')||null,
+    terminalHostId:params.get('host')||null,
+  };
+}
+function navigateHistory(mode='push',{agentworks,canPopToBrowser}={}){
+  if(restoringHistory||!historyReady)return;
+  const prev=globalThis.history.state;
+  const next=currentRouteState(agentworks);
+  if(canPopToBrowser!==undefined)next.canPopToBrowser=!!canPopToBrowser;
+  else if(mode==='replace'&&prev&&next.agentworks===prev.agentworks)next.canPopToBrowser=!!prev.canPopToBrowser;
+  if(mode==='push'){
+    if(sameRoute(prev,next))return;
+    popGeneration++;
+    if(!prev?.agentworks){
+      const base={...next,agentworks:phone()?'browser':'chat',canPopToBrowser:false};
+      globalThis.history.replaceState(base,'',routeUrl(base));
+    }
+    globalThis.history.pushState(next,'',routeUrl(next));
+    return;
+  }
+  globalThis.history.replaceState(next,'',routeUrl(next));
+}
+function applyHistoryState(state){
+  const gen=++popGeneration;
+  const entry=state?.view?state:routeFromUrl();
+  const mode=entry.agentworks;
+  sidePanel?.popstate(mode);
+  if(phone()&&mode==='browser'){
+    if(workspace.view()!=='sessions')workspace.showView('sessions',{history:false});
+    showBrowser();
+    return;
+  }
+  document.body.classList.remove('menu-open');
+  const view=entry.view||'sessions';
+  if(view==='sessions'){
+    if(entry.sessionId){
+      const target=sessions.find(s=>s.id===entry.sessionId);
+      if(target)selectSession(target,{history:false});
+      else{
+        api(`/api/sessions/${encodeURIComponent(entry.sessionId)}?view=meta`).then(s=>{
+          if(gen!==popGeneration||!s?.id)return;
+          selectSession(s,{history:false});
+        }).catch(()=>{
+          if(gen!==popGeneration)return;
+          closeActive({history:false});workspace.showView('sessions',{history:false});toast('This session is no longer available.');
+        });
+      }
+    }else{
+      workspace.restoreContext({projectId:entry.projectId??null,locationKey:entry.locationKey??''});
+      workspace.showView('sessions',{history:false});
+      if(active)closeActive({history:false});
+      else{$('conversation').hidden=true;$('welcome').hidden=false;setTitle('Overview');}
+    }
+    return;
+  }
+  if(view==='host-terminal'){
+    const host=hosts.find(h=>h.id===entry.terminalHostId);
+    if(host){
+      terminalHost=host;localStorage.setItem('agentworks-terminal-host',host.id);
+      workspace.showView('host-terminal',{history:false});sidebar();
+    }else{
+      workspace.showView('sessions',{history:false});toast('This host is no longer available.');
+    }
+    return;
+  }
+  workspace.restoreFromHistory(entry);
 }
 addEventListener('popstate',event=>{
-  if(!phone()||$('conversation').hidden)return;
-  const entry=event.state?.agentworks;sidePanel?.popstate(entry);
-  if(entry==='chat'||entry==='panel')document.body.classList.remove('menu-open');else showBrowser();
+  restoringHistory=true;
+  try{applyHistoryState(event.state);}
+  finally{restoringHistory=false;}
 });
 let notificationTarget=null;
-async function openNotificationAlert(alert){
+async function openNotificationAlert(alert,{history:pushHistory=true}={}){
   if(alert.automationId){
     const definitions=await api('/api/automations');
     const definition=definitions.find(item=>item.id===alert.automationId);
     if(!definition)throw new Error('This automation is no longer available.');
-    workspace.openAutomation(definition.id,definition.projectId);return;
+    workspace.openAutomation(definition.id,definition.projectId,{history:pushHistory});return;
   }
   const session=await api(`/api/sessions/${encodeURIComponent(alert.sessionId)}?view=meta`);
   if(!session.id)throw new Error('This session is no longer available.');
-  selectSession(session);sessionTerminal.select('chat');
+  selectSession(session,{history:pushHistory});sessionTerminal.select('chat');
   notificationTarget={...alert};
   if(eventSeq!==null)revealNotificationTarget();
 }
@@ -867,11 +994,16 @@ function showPlace(){
   $('project-path').textContent=active.cwd;
   if(sidePanel?.isOpen)sidePanel.open(sidePanel.tab,{history:false});
 }
-function selectSession(s) {
+function selectSession(s,{history:pushHistory=true}={}) {
   notificationTarget=null;
   if(isAutoDismissEnabled())notificationTray?.dismissSessionAlerts(s.id);
-  document.body.classList.remove('menu-open');enterChat();
-  if(active?.id===s.id){$('welcome').hidden=true;$('conversation').hidden=false;workspace?.sessionSelected(s);sidePanel?.sessionChanged();sessionTerminal?.sessionChanged();return;}
+  const prevAgentworks=globalThis.history.state?.agentworks;
+  document.body.classList.remove('menu-open');
+  if(active?.id===s.id){
+    $('welcome').hidden=true;$('conversation').hidden=false;workspace?.sessionSelected(s);sidePanel?.sessionChanged();sessionTerminal?.sessionChanged();
+    if(pushHistory)navigateHistory('push',{agentworks:'chat',canPopToBrowser:phone()&&prevAgentworks==='browser'});
+    return;
+  }
   if(active){drafts[active.id]=$('prompt').value;sessionStorage.setItem('agentworks-drafts',JSON.stringify(drafts));scrollPositions.set(active.id,$('messages').scrollTop);}
   $('prompt').value=drafts[s.id]||'';restoreScroll=scrollPositions.get(s.id)??null;
   clearTimeout(retryTimer);generation++;socket?.close();socket=null;connected=false;
@@ -882,6 +1014,7 @@ function selectSession(s) {
   setTitle(s.title);renderProviderPill();$('project-path').textContent=s.cwd;showPlace();
   $('session-notice').hidden=true;document.body.classList.remove('menu-open');sidebarPin.close();sidebar();updateControls();connect(generation);
   workspace?.sessionSelected(s);sidePanel?.sessionChanged();sessionTerminal?.sessionChanged();promptResize.size();renderComposer();
+  if(pushHistory)navigateHistory('push',{agentworks:'chat',canPopToBrowser:phone()&&prevAgentworks==='browser'});
   // Opening a dormant session only loads its transcript; the first message resumes it.
 }
 function renderProviderPill(){
@@ -1836,7 +1969,7 @@ $('session-project').onchange=async event=>{
   catch(error){toast(error);updateProjectControls();}
 };
 $('dismiss-create').onclick=()=>$('create-dialog').close();
-$('menu').onclick=()=>document.body.classList.toggle('menu-open');$('session-home').onclick=()=>{if(history.state?.agentworks==='chat')history.back();else showBrowser();};$('session-search').onclick=()=>$('palette-search').click();$('scrim').onclick=()=>document.body.classList.remove('menu-open');
+$('menu').onclick=()=>document.body.classList.toggle('menu-open');$('session-home').onclick=()=>{if(phone()&&globalThis.history.state?.canPopToBrowser){globalThis.history.back();return;}showBrowser();if(phone())navigateHistory('push',{agentworks:'browser'});};$('session-search').onclick=()=>$('palette-search').click();$('scrim').onclick=()=>document.body.classList.remove('menu-open');
 const modelProviders=setupModelProviders({$,api,el,socketUrl,getHosts:()=>hosts,getDefault:()=>config?.defaultModelProvider,selectionChanged:()=>{resetCreateModels();providerNote();}});
 const sessionModelProvider=setupSessionModelProvider({$,api,getActive:()=>active,getStatus:()=>connected?status:'disconnected',getModel:()=>modelConfig?.currentValue,modelCatalog,toast});
 $('change-model-provider').onclick=()=>sessionModelProvider.open();
@@ -1965,7 +2098,7 @@ async function deleteSession(session,providerHistory=false){
 }
 $('close-session').onclick=()=>deleteSession(active);
 $('delete-provider-history').onclick=()=>deleteSession(active,true);
-function closeActive(){generation++;socket?.close();clearTimeout(retryTimer);active=null;github.sessionChanged();localStorage.removeItem('agentworks-session');$('conversation').hidden=true;$('welcome').hidden=false;setTitle('Overview');}
+function closeActive({history:historyMode='replace'}={}){generation++;socket?.close();clearTimeout(retryTimer);active=null;github.sessionChanged();localStorage.removeItem('agentworks-session');$('conversation').hidden=true;$('welcome').hidden=false;setTitle('Overview');if(historyMode)navigateHistory(historyMode);}
 function applyRoots(){
   $('project-roots').replaceChildren();
   for(const root of config.roots){const option=el('option');option.value=root;$('project-roots').append(option);}
@@ -2314,23 +2447,28 @@ workspace=createWorkspace({api,toast,labels,uuid,imageViewer,modelCatalog,
   viewChanged(view){
     if(view==='host-terminal'){
       terminalHost=hosts.find(host=>host.id===(terminalHost?.id||localStorage.getItem('agentworks-terminal-host')));
-      if(!terminalHost){workspace.showView('sessions');return;}
+      if(!terminalHost){workspace.showView('sessions',{history:false});return;}
       $('header-title').textContent=terminalHost.name+' · Terminal';$('host-terminal-title').textContent=terminalHost.name+' · Terminal';
-      hostTerminal.open();document.body.classList.remove('menu-open');enterChat();
-    }else if(active)setTitle(active.title);else $('header-title').textContent='Overview';
+      hostTerminal.open();document.body.classList.remove('menu-open');
+    }else if(active&&!$('conversation').hidden)setTitle(active.title);else $('header-title').textContent='Overview';
+  },navigate(mode){navigateHistory(mode);},
+  openBrowser(){
+    workspace.showView('sessions',{history:false});
+    showBrowser();
+    navigateHistory('push',{agentworks:'browser'});
   },openGithubSession(row){
     const pr=row.pr,repo=row.repository,request={...repo,repo:repo.name,number:pr.number,headSha:pr.headSha};delete request.name;
     const branch=`pr-${pr.number}-${(pr.headBranch||'work').replace(/[^a-zA-Z0-9_/-]/g,'-').slice(0,150)}-${uuid().slice(0,6)}`;
     openCreate({title:`PR #${pr.number}: ${pr.title}`.slice(0,80),workspaceMode:'newWorktree',githubPr:request,worktreePrefill:{branch,baseRef:pr.headSha,pullRequest:request}});
   },getConfig:()=>config,getActive:()=>active,selectSession,openCreate,refreshSessions,enhanceBlocks:display.enhance,openSettings,
-  overview(){ $('conversation').hidden=true;$('welcome').hidden=false;localStorage.removeItem('agentworks-session'); },
+  overview(){ $('conversation').hidden=true;$('welcome').hidden=false;localStorage.removeItem('agentworks-session');setTitle('Overview');navigateHistory('push'); },
   openPanel:tab=>sidePanel?.open(tab),
   appendDraft(text){if(!active)return;const current=$('prompt').value;$('prompt').value=current?current+'\n\n'+text:text;drafts[active.id]=$('prompt').value;sessionStorage.setItem('agentworks-drafts',JSON.stringify(drafts));promptResize.size();renderComposer();},
 });
 const hermesSettings=setupHermesSettings({$,el,api,socketUrl});
 const sessionTerminal=setupTerminal({$,api,getActive:()=>active,socketUrl,onSelect:view=>{subagents.select(view);updateControls();scheduleDraw();}});
 const hostTerminal=setupTerminal({$:id=>$(id==='session-terminal'?'host-terminal-view':id.replace(/^terminal-/,'host-terminal-')),api,getActive:()=>terminalHost,socketUrl,tabs:false,endpoint:id=>`/api/hosts/${id}/terminal`});
-$('host-terminal-back').onclick=()=>{workspace.showView('sessions');sidebar();if(phone())showBrowser();};
+$('host-terminal-back').onclick=()=>{if(phone()){workspace.showView('sessions',{history:false});sidebar();showBrowser();navigateHistory('push',{agentworks:'browser'});}else{workspace.showView('sessions');sidebar();}};
 
 sidePanel=setupSidePanel({panel:$('side-panel'),tabs:{files:$('side-tab-files'),diff:$('side-tab-diff')},triggers:{files:$('session-files'),diff:$('session-diff')},close:$('side-close'),renderers:{files:workspace.sideFiles,diff:diffView},getActive:()=>active,phone});
 async function init(){
@@ -2340,20 +2478,26 @@ async function init(){
   renderProviderPicker();
   applyRoots();
   await refreshSessions();
-  const saved=sessions.find(s=>s.id===localStorage.getItem('agentworks-session'));if(saved)selectSession(saved);workspace.restoreView();
-  // The dashboard's Settings link opens the dialog here; drop the flag so a reload doesn't reopen it.
   const params=new URLSearchParams(location.search);
+  const hasUrlView=['sessions','files','automations','github','host-terminal'].includes(params.get('view'));
+  if(params.get('view')==='host-terminal'&&params.get('host')){
+    terminalHost=hosts.find(h=>h.id===params.get('host'))||null;
+  }
   if(params.has('notificationSession')||params.has('notificationAutomation')){
-    try{await openNotificationAlert({sessionId:params.get('notificationSession'),automationId:params.get('notificationAutomation'),seq:Number(params.get('notificationSeq')),event:params.get('notificationEvent')});}catch(error){toast('Could not open notification: '+error.message);}
-    for(const key of ['notificationSession','notificationSeq','notificationEvent','notificationAutomation'])params.delete(key);
-    history.replaceState(history.state,'',location.pathname+(params.size?'?'+params:'')+location.hash);
-  }
-  if(params.has('session')){
+    try{await openNotificationAlert({sessionId:params.get('notificationSession'),automationId:params.get('notificationAutomation'),seq:Number(params.get('notificationSeq')),event:params.get('notificationEvent')},{history:false});}catch(error){toast('Could not open notification: '+error.message);}
+  }else if(params.has('session')){
     const target=sessions.find(s=>s.id===params.get('session'));
-    if(target){selectSession(target);sessionTerminal.select('chat');}
-    params.delete('session');history.replaceState(history.state,'',location.pathname+(params.size?'?'+params:'')+location.hash);
+    if(target){selectSession(target,{history:false});sessionTerminal.select('chat');}
+    if(hasUrlView)workspace.restoreView();
+  }else{
+    const saved=sessions.find(s=>s.id===localStorage.getItem('agentworks-session'));
+    if(saved)selectSession(saved,{history:false});
+    workspace.restoreView();
   }
-  if(params.has('settings')){params.delete('settings');history.replaceState(history.state,'',location.pathname+(params.size?'?'+params:'')+location.hash);openSettings();}
+  // The dashboard's Settings link opens the dialog here; drop the flag so a reload doesn't reopen it.
+  if(params.has('settings'))openSettings();
+  historyReady=true;
+  navigateHistory('replace',{agentworks:phone()&&!active&&workspace.view()==='sessions'?'browser':'chat',canPopToBrowser:false});
   setInterval(()=>refreshSessions().catch(()=>{}),5000);
   notifications.start();
   notificationTray=setupNotificationTray({openAlert:openNotificationAlert,onAlertsChange:updateNotificationIndicators,getOrchestrator:()=>orchestratorId});

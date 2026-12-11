@@ -7,10 +7,21 @@ export function createWorkspace(hooks){
   const $=id=>document.getElementById(id),el=(tag,cls,text)=>{const node=document.createElement(tag);if(cls)node.className=cls;if(text!==undefined)node.textContent=text;return node;};
   const read=(storage,key,fallback)=>{try{return JSON.parse(storage.getItem(key))??fallback;}catch{return fallback;}};
   const initial=read(localStorage,'agentworks-workspace',{});
-  const requestedView=new URLSearchParams(location.search).get('view');
-  if(['sessions','files','automations','github'].includes(requestedView))initial.view=requestedView;
+  const urlParams=new URLSearchParams(location.search);
+  const requestedView=urlParams.get('view');
+  if(['sessions','files','automations','github','host-terminal'].includes(requestedView)){
+    initial.view=requestedView;
+    if(urlParams.has('project'))initial.projectId=urlParams.get('project')||null;
+    if(urlParams.has('location'))initial.locationKey=urlParams.get('location')||'';
+    if(requestedView==='files'){
+      initial.path=urlParams.get('path')||'';
+      initial.filePath=urlParams.get('file')||null;
+    }else if(requestedView==='automations'&&urlParams.has('automation')){
+      initial.automationId=urlParams.get('automation')||null;
+    }
+  }
   const state={view:'sessions',projectId:initial.projectId||null,locationKey:initial.locationKey||'',path:'',hidden:false,file:null,sideFile:null,automationId:initial.automationId||null};
-  let catalog={projects:[],locations:[],hosts:[]},sessions=[],definitions=[],runs=[],contextGeneration=0,filesGeneration=0,automationGeneration=0,editorGeneration=0,logGeneration=0,editing=null,runStarting=false,pendingFile=null;
+  let catalog={projects:[],locations:[],hosts:[]},sessions=[],definitions=[],runs=[],contextGeneration=0,filesGeneration=0,fileDetailGeneration=0,automationGeneration=0,editorGeneration=0,logGeneration=0,editing=null,runStarting=false,pendingFile=null;
   const pendingRuns=read(sessionStorage,'agentworks-pending-runs',{});
   const api=hooks.api;
   const githubBrowser=setupGithubBrowser({api,root:$('github-browser'),openSession:row=>hooks.openGithubSession(row),selectSession:session=>hooks.selectSession(session),openSettings:()=>{hooks.openSettings();$('settings-tab-github').click();}});
@@ -59,8 +70,8 @@ export function createWorkspace(hooks){
     if(!items.some(([id])=>id===state.locationKey))state.locationKey=items[0]?.[0]||'';
     options($('workspace-location'),items,state.locationKey);$('workspace-location').title=directory();
   }
-  function resetFiles(){filesGeneration++;state.path='';state.file=null;$('workspace-file-detail').replaceChildren(el('div','workspace-empty','Choose a file to preview.'));}
-  async function ensureLocation(){
+  function resetFiles(){filesGeneration++;fileDetailGeneration++;state.path='';state.file=null;$('workspace-file-detail').replaceChildren(el('div','workspace-empty','Choose a file to preview.'));}
+  async function ensureLocation({history:syncHistory=true}={}){
     const existing=currentLocation();if(existing)return existing;
     const cwd=directory(),hostId=locationHost();
     if(!cwd)throw new Error(hostId==='local'?'Add an allowed root in Settings first.':'Add working directories for this host first.');
@@ -69,14 +80,17 @@ export function createWorkspace(hooks){
     if(generation!==contextGeneration)throw new Error('Directory selection changed.');
     catalog.locations=catalog.locations.filter(l=>l.id!==location.id).concat(location);
     const project=catalog.projects.find(p=>p.id===projectId);if(project&&!project.locationIds?.includes(location.id))(project.locationIds??=[]).push(location.id);
-    state.locationKey=location.id;contextControls();save();return location;
+    state.locationKey=location.id;contextControls();save();if(syncHistory)hooks.navigate?.('replace');return location;
   }
-  function showView(view){
+  function showView(view,{history:pushHistory=true,load=true}={}){
     state.view=['sessions','files','automations','github','host-terminal'].includes(view)?view:'sessions';
     document.body.dataset.workspaceView=state.view;document.body.classList.remove('menu-open');
     $('host-terminal-view').hidden=state.view!=='host-terminal';$('workspace-session-area').hidden=state.view!=='sessions';$('workspace-files').hidden=state.view!=='files';$('workspace-automations').hidden=state.view!=='automations';$('workspace-github').hidden=state.view!=='github';githubBrowser.setActive(state.view==='github');
     for(const name of ['sessions','files','automations','github'])$('nav-'+name).setAttribute('aria-pressed',String(state.view===name||(name==='sessions'&&state.view==='host-terminal')));
-    if(state.view==='files')loadFiles();if(state.view==='automations')loadAutomations();hooks.viewChanged?.(state.view);save();
+    hooks.viewChanged?.(state.view);save();
+    if(pushHistory)hooks.navigate?.('push');
+    if(load&&state.view==='files')loadFiles();
+    if(load&&state.view==='automations')loadAutomations({history:pushHistory});
   }
   function renderCrumbs(crumbs,path,go,filename){
     crumbs.replaceChildren();
@@ -98,13 +112,16 @@ export function createWorkspace(hooks){
     if(result.truncated)list.append(el('p','field-note','Showing entries from the first 5,000 directory items.'));
   }
   const listUrl=(location,path)=>`/api/locations/${location.id}/files?path=${encodeURIComponent(path)}&hidden=${state.hidden}`;
-  async function loadFiles(){
-    const gen=++filesGeneration;const rootButton=el('button','text-button','Root');rootButton.onclick=()=>{state.path='';loadFiles();};$('file-breadcrumbs').replaceChildren(rootButton);$('files-error').textContent='';$('file-entries').replaceChildren(el('p','field-note','Loading directory…'));
+  function openDirectory(path,{history:pushHistory=true}={}){
+    state.path=path;if(pushHistory)hooks.navigate?.('push');loadFiles();
+  }
+  async function loadFiles({history:syncHistory=true}={}){
+    const gen=++filesGeneration;const rootButton=el('button','text-button','Root');rootButton.onclick=()=>openDirectory('');$('file-breadcrumbs').replaceChildren(rootButton);$('files-error').textContent='';$('file-entries').replaceChildren(el('p','field-note','Loading directory…'));
     try{
-      const location=await ensureLocation();if(gen!==filesGeneration)return;
+      const location=await ensureLocation({history:syncHistory});if(gen!==filesGeneration)return;
       const result=await api(listUrl(location,state.path));
-      if(gen!==filesGeneration)return;state.path=result.path;save();
-      renderListing({crumbs:$('file-breadcrumbs'),list:$('file-entries'),result,selected:state.file?.path,go:path=>{state.path=path;loadFiles();},open:path=>openFile(location,path,false)});
+      if(gen!==filesGeneration)return;const changed=result.path!==state.path;state.path=result.path;save();if(changed&&syncHistory)hooks.navigate?.('replace');
+      renderListing({crumbs:$('file-breadcrumbs'),list:$('file-entries'),result,selected:state.file?.path,go:path=>openDirectory(path),open:path=>openFile(location,path,false)});
     }catch(error){if(gen===filesGeneration){$('file-entries').replaceChildren();$('files-error').textContent=error.message;}}
   }
   // Side panel Files tab: browses the active session's directory, and shows a
@@ -159,7 +176,7 @@ export function createWorkspace(hooks){
     const outside=/^(\/|[a-z]:\/)/i.test(relative),segments=outside?[]:relative.split('/').filter(Boolean),filename=outside?file.path:segments.pop();
     renderCrumbs(crumbs,segments.join('/'),path=>{
       if(side)goSideDirectory(path);
-      else{state.file=null;state.path=path;$('workspace-file-detail').replaceChildren(el('div','workspace-empty','Choose a file to preview.'));loadFiles();}
+      else{fileDetailGeneration++;state.file=null;state.path=path;$('workspace-file-detail').replaceChildren(el('div','workspace-empty','Choose a file to preview.'));hooks.navigate?.('push');loadFiles();}
     },filename);header.append(crumbs);
     const actions=el('div','workspace-preview-actions');const download=el('a','text-button','Download ↓');download.href=fileUrl(file,true);download.download=file.path.split('/').at(-1);actions.append(download);
     if(side){const back=el('button','text-button','← Files');back.onclick=()=>{state.sideFile=null;loadSideFiles();};actions.prepend(back);}header.append(actions);area.append(header);
@@ -206,8 +223,8 @@ export function createWorkspace(hooks){
     if(!side){const beside=el('button','text-button','Open beside chat');beside.disabled=!!file.error||file.loading;beside.onclick=()=>{const active=hooks.getActive();if(!active){hooks.openCreate({projectId:state.projectId,hostId:file.location.hostId||'local',cwd:file.location.path});return;}if(active.cwd!==file.location.path||(active.hostId||'local')!==(file.location.hostId||'local')){hooks.toast('Choose a session in this directory, or start one with Ask about this file.');return;}state.sideFile=file;showView('sessions');hooks.openPanel('files');};footer.append(beside);}
     area.append(footer);
   }
-  async function openFile(location,path,side=false,line=null){
-    const file={location,path,line,source:!!line,text:'',type:'',loading:true};if(side){state.sideFile=file;$('side-file-browser').hidden=true;$('workspace-preview').hidden=false;}else{state.file=file;for(const node of $('file-entries').querySelectorAll('button'))node.classList.toggle('selected',node.dataset.path===path);save();}renderPreview(file,side);
+  async function openFile(location,path,side=false,line=null,{history:pushHistory=true}={}){
+    const file={location,path,line,source:!!line,text:'',type:'',loading:true};if(side){state.sideFile=file;$('side-file-browser').hidden=true;$('workspace-preview').hidden=false;}else{fileDetailGeneration++;state.file=file;for(const node of $('file-entries').querySelectorAll('button'))node.classList.toggle('selected',node.dataset.path===path);save();if(pushHistory)hooks.navigate?.('push');}renderPreview(file,side);
     try{
       if(hooks.getConfig()?.features?.modelViewer&&isModelPath(path))return;
       const response=await fetch(fileUrl(file));if(!response.ok)throw new Error(await response.text());
@@ -401,18 +418,19 @@ agent.register_schedule(
     $('delete-automation').hidden=!def;$('automation-error').textContent='';cachedAutomationModels();hooks.modelCatalog.refresh().then(()=>{if($('automation-dialog').open)cachedAutomationModels();});$('automation-load-models').disabled=false;$('automation-dialog').showModal();
     if(triggerOf(def).kind==='script')loadAutomationScript(def,generation,showSource);
   }
-  async function loadAutomations(){
+  async function loadAutomations({history:syncHistory=false}={}){
     const gen=++automationGeneration;
-    try{const list=await api('/api/automations');if(gen!==automationGeneration)return;definitions=list;renderAutomations();}
+    try{const list=await api('/api/automations');if(gen!==automationGeneration)return;definitions=list;renderAutomations({history:syncHistory});}
     catch(error){if(gen===automationGeneration)$('automation-list').replaceChildren(el('p','error-text',error.message));}
   }
   function visibleDefinitions(){return definitions;}
-  function renderAutomations(){
-    const list=$('automation-list');list.replaceChildren();const visible=visibleDefinitions();
+  function renderAutomations({history:syncHistory=false}={}){
+    const list=$('automation-list');list.replaceChildren();const visible=visibleDefinitions();const prevId=state.automationId;
     if(!visible.some(d=>d.id===state.automationId))state.automationId=visible[0]?.id||null;
-    for(const def of visible){const button=el('button','automation-item'+(def.id===state.automationId?' selected':''));button.append(el('strong','',def.name),el('small','',`${hooks.labels[def.provider]||'Script'} · ${def.completed?'Completed':def.enabled?{schedule:'Scheduled',once:'Once',script:'Script trigger'}[triggerOf(def).kind]||'Manual':'Paused'} · ${triggerOf(def).kind==='script'?(def.registrations?.length||1)+' trigger(s)':stepsOf(def).length===1?'1 step':stepsOf(def).length+' steps'}`));button.onclick=()=>{state.automationId=def.id;save();renderAutomations();};list.append(button);}
+    for(const def of visible){const button=el('button','automation-item'+(def.id===state.automationId?' selected':''));button.append(el('strong','',def.name),el('small','',`${hooks.labels[def.provider]||'Script'} · ${def.completed?'Completed':def.enabled?{schedule:'Scheduled',once:'Once',script:'Script trigger'}[triggerOf(def).kind]||'Manual':'Paused'} · ${triggerOf(def).kind==='script'?(def.registrations?.length||1)+' trigger(s)':stepsOf(def).length===1?'1 step':stepsOf(def).length+' steps'}`));button.onclick=()=>{if(state.automationId===def.id)return;state.automationId=def.id;save();renderAutomations({history:false});hooks.navigate?.('push');};list.append(button);}
     if(!visible.length)list.append(el('p','field-note','No automations in this project yet.'));
     const def=visible.find(d=>d.id===state.automationId);renderAutomation(def);if(def)loadRuns(def.id);
+    if(syncHistory&&state.automationId!==prevId){save();hooks.navigate?.('replace');}
   }
   function renderAutomation(def){
     const area=$('automation-detail');area.replaceChildren();if(!def){area.append(el('div','workspace-empty','Save repeatable instructions, then start a manual run.'));return;}
@@ -478,22 +496,22 @@ agent.register_schedule(
     if(session.locationId&&!catalog.locations.some(l=>l.id===session.locationId))catalog.locations.push({id:session.locationId,hostId:session.hostId||'local',path:session.cwd});
     const project=catalog.projects.find(p=>p.id===session.projectId);if(project&&!project.locationIds?.includes(session.locationId))(project.locationIds??=[]).push(session.locationId);
     if(state.locationKey!==session.locationId)resetFiles();
-    state.projectId=session.projectId||null;state.locationKey=session.locationId;contextControls();showView('sessions');
+    state.projectId=session.projectId||null;state.locationKey=session.locationId;contextControls();showView('sessions',{history:false});
     if(state.sideFile&&(state.sideFile.location.path!==session.cwd||(state.sideFile.location.hostId||'local')!==(session.hostId||'local')))state.sideFile=null;
     const source=$('automation-source');source.hidden=!session.automation;source.textContent=session.automation?'Automation · '+session.automation.name:'';
     if(pendingFile?.cwd===session.cwd&&pendingFile.hostId===(session.hostId||'local')){const pending=pendingFile;pendingFile=null;hooks.appendDraft(pending.text);state.sideFile=pending.file;if(!narrow())hooks.openPanel('files');}
   }
   // Below this width the side panel replaces the chat rather than sitting beside it.
   const narrow=()=>matchMedia('(max-width:800px)').matches;
-  function openAutomation(id,projectId){if(projectId!==undefined){state.projectId=projectId||null;contextControls();}state.automationId=id;showView('automations');}
+  function openAutomation(id,projectId,{history:pushHistory=true}={}){if(projectId!==undefined){state.projectId=projectId||null;contextControls();}state.automationId=id;showView('automations',{history:pushHistory});}
   // On phones the Sessions tab is the full-screen session browser.
-  $('nav-sessions').onclick=()=>{showView('sessions');if(matchMedia('(max-width:650px)').matches)document.body.classList.add('menu-open');};$('nav-files').onclick=()=>showView('files');$('nav-automations').onclick=()=>showView('automations');$('nav-github').onclick=()=>showView('github');$('nav-settings').onclick=()=>hooks.openSettings();
+  $('nav-sessions').onclick=()=>{if(matchMedia('(max-width:650px)').matches&&hooks.openBrowser)hooks.openBrowser();else{showView('sessions');if(matchMedia('(max-width:650px)').matches)document.body.classList.add('menu-open');}};$('nav-files').onclick=()=>showView('files');$('nav-automations').onclick=()=>showView('automations');$('nav-github').onclick=()=>showView('github');$('nav-settings').onclick=()=>hooks.openSettings();
   $('workspace-project').onchange=()=>{contextGeneration++;state.projectId=$('workspace-project').value||null;state.locationKey='';contextControls();resetFiles();save();
     if(state.view==='sessions'){const session=sessions.find(s=>(s.projectId||null)===state.projectId);if(session)hooks.selectSession(session);else hooks.overview();}
-    else if(state.view==='files')loadFiles();else loadAutomations();
+    else if(state.view==='files'){hooks.navigate?.('push');loadFiles();}else{hooks.navigate?.('push');loadAutomations({history:true});}
   };
   $('workspace-location').onchange=()=>{contextGeneration++;state.locationKey=$('workspace-location').value;resetFiles();save();
-    if(state.view==='sessions'){const session=sessions.find(s=>s.cwd===directory()&&(s.projectId||null)===state.projectId);if(session)hooks.selectSession(session);else hooks.overview();}else if(state.view==='files')loadFiles();
+    if(state.view==='sessions'){const session=sessions.find(s=>s.cwd===directory()&&(s.projectId||null)===state.projectId);if(session)hooks.selectSession(session);else hooks.overview();}else if(state.view==='files'){hooks.navigate?.('push');loadFiles();}
   };
   function locationHostChanged(useDefault=false){
     const hostId=$('location-host').value||'local';
@@ -536,12 +554,52 @@ agent.register_schedule(
   };
   $('delete-automation').onclick=async()=>{if(!editing||!confirm('Delete this automation and its script? Existing sessions and run history will remain.'))return;try{await api('/api/automations/'+editing,{method:'DELETE'});$('automation-dialog').close();loadAutomations();}catch(error){$('automation-error').textContent=error.message;}};
   return {
-    sync(next,list){catalog=next;sessions=list;contextControls();if(state.view==='automations')loadAutomations();},
+    sync(next,list){catalog=next;sessions=list;contextControls();if(state.view==='automations')loadAutomations({history:false});},
+    view(){return state.view;},
+    routeState(){return {view:state.view,projectId:state.projectId,locationKey:state.locationKey,path:state.path,filePath:state.file?.path||null,automationId:state.automationId};},
+    restoreContext({projectId,locationKey}={}){const changed=(projectId||null)!==state.projectId||(locationKey||'')!==state.locationKey;if(projectId!==undefined)state.projectId=projectId||null;if(locationKey!==undefined)state.locationKey=locationKey||'';if(changed){contextControls();save();}},
+    restoreFromHistory(entry){
+      const projectChanged=(entry.projectId||null)!==state.projectId;
+      const locationChanged=(entry.locationKey||'')!==state.locationKey;
+      const pathChanged=(entry.path||'')!==state.path;
+      const viewChanged=entry.view!==state.view;
+      if('projectId' in entry)state.projectId=entry.projectId||null;
+      if('locationKey' in entry)state.locationKey=entry.locationKey||'';
+      if(projectChanged||locationChanged)contextControls();
+      if(entry.view==='files'){
+        const nextPath=entry.path||'';
+        const nextFile=entry.filePath||null;
+        const needListing=viewChanged||projectChanged||locationChanged||pathChanged||!$('file-entries').children.length;
+        state.path=nextPath;
+        if(!nextFile){
+          fileDetailGeneration++;
+          state.file=null;
+          $('workspace-file-detail').replaceChildren(el('div','workspace-empty','Choose a file to preview.'));
+          for(const node of $('file-entries').querySelectorAll('button'))node.classList.remove('selected');
+        }
+        showView('files',{history:false,load:false});
+        if(needListing)loadFiles({history:false});
+        if(nextFile){
+          const detailGen=++fileDetailGeneration,expected=directory();
+          ensureLocation({history:false}).then(location=>{
+            if(detailGen===fileDetailGeneration&&state.view==='files'&&directory()===expected)openFile(location,nextFile,false,null,{history:false});
+          }).catch(()=>{});
+        }else save();
+        return;
+      }
+      if(entry.view==='automations'){
+        if('automationId' in entry)state.automationId=entry.automationId||null;
+        showView('automations',{history:false,load:false});
+        if(definitions.length&&!viewChanged&&!projectChanged)renderAutomations({history:false});
+        loadAutomations({history:false});save();return;
+      }
+      showView(entry.view,{history:false,load:false});
+    },
     sessionSelected,showView,sideFiles,openAutomation,githubContext:githubBrowser.context,
     // Chat file links open in the side panel's Files tab.
     openSideFile(session,path,line=null){openFile({id:session.locationId,hostId:session.hostId||'local',path:session.cwd,sessionId:session.id},path,true,line);hooks.openPanel('files');},
     context(){return {projectId:state.projectId,cwd:directory()};},
-    restoreView(){if(initial.view&&initial.view!=='sessions'){state.projectId=initial.projectId||null;state.locationKey=initial.locationKey||'';state.path=initial.path||'';contextControls();showView(initial.view);if(initial.view==='files'&&initial.filePath){const expected=directory();ensureLocation().then(location=>{if(state.view==='files'&&directory()===expected&&!state.file)openFile(location,initial.filePath);}).catch(()=>{});}}},
-    rootsChanged(){contextControls();if(state.view==='files')loadFiles();},
+    restoreView(){if(initial.view&&initial.view!=='sessions'){state.projectId=initial.projectId||null;state.locationKey=initial.locationKey||'';state.path=initial.path||'';contextControls();showView(initial.view,{history:false,load:initial.view!=='files'||!initial.filePath});if(initial.view==='files'&&initial.filePath){loadFiles({history:false});const detailGen=++fileDetailGeneration,expected=directory();ensureLocation({history:false}).then(location=>{if(detailGen===fileDetailGeneration&&state.view==='files'&&directory()===expected&&!state.file)openFile(location,initial.filePath,false,null,{history:false});}).catch(()=>{});}}},
+    rootsChanged(){contextControls();if(state.view==='files')loadFiles({history:false});},
   };
 }
