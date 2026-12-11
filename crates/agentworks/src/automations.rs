@@ -4,8 +4,9 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -853,6 +854,86 @@ pub async fn runs(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
             .map_err(storage)?
     )))
 }
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLogQuery {
+    #[serde(default)]
+    download: bool,
+    #[serde(default)]
+    format: Option<String>,
+}
+fn format_run_log_text(entries: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        let ts = entry["created"]
+            .as_i64()
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "-".into());
+        let kind = entry["kind"].as_str().unwrap_or("info");
+        let message = entry["message"].as_str().unwrap_or("");
+        out.push_str(&format!("{ts} [{kind}] {message}\n"));
+    }
+    out
+}
+fn safe_log_filename(id: &str, run_id: &str) -> String {
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    format!("automation-{}-{}.log", sanitize(id), sanitize(run_id))
+}
+pub async fn run_log(
+    State(app): State<App>,
+    Path((id, run_id)): Path<(String, String)>,
+    Query(query): Query<RunLogQuery>,
+) -> std::result::Result<axum::response::Response, (StatusCode, String)> {
+    let entries = {
+        let store = app.store.lock().unwrap();
+        if !store.automation_run_exists(&id, &run_id).map_err(storage)? {
+            return Err(fail(StatusCode::NOT_FOUND, "Automation run not found"));
+        }
+        store.automation_run_log(&id, &run_id).map_err(storage)?
+    };
+    let text = format_run_log_text(&entries);
+    if query.download || query.format.as_deref() == Some("text") {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "text/plain; charset=utf-8".parse().unwrap(),
+        );
+        if query.download {
+            let filename = safe_log_filename(&id, &run_id);
+            if let Ok(value) = format!("attachment; filename=\"{filename}\"").parse() {
+                headers.insert(header::CONTENT_DISPOSITION, value);
+            }
+        }
+        return Ok((headers, text).into_response());
+    }
+    Ok(Json(json!({
+        "automationId": id,
+        "runId": run_id,
+        "entries": entries,
+        "text": text,
+    }))
+    .into_response())
+}
+pub(super) fn log_run(app: &App, automation_id: &str, run_id: &str, kind: &str, message: &str) {
+    let _ = app.store.lock().unwrap().append_automation_run_log(
+        automation_id,
+        run_id,
+        now() as i64,
+        kind,
+        message,
+    );
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
@@ -999,10 +1080,25 @@ async fn start(
                 now() as i64,
             )
             .map_err(storage)?;
+        let delivery_run_id = format!("delivery:{}:{request_id}", def.id);
+        log_run(
+            app,
+            &def.id,
+            &delivery_run_id,
+            "delivery",
+            &format!("{label}: delivering message to {recipient} (session {})", target.id),
+        );
         let queued = match crate::input_queue::enqueue_locked(app, &target.id, text, &request, true)
         {
             Ok(Json(queued)) => queued,
             Err(error) => {
+                log_run(
+                    app,
+                    &def.id,
+                    &delivery_run_id,
+                    "error",
+                    &format!("Message delivery failed: {}", error.1),
+                );
                 // Storage/service failures can be retried with the pinned target.
                 // Invalid targets, conflicting input and other client failures cannot.
                 if error.0.is_client_error() {
@@ -1020,6 +1116,13 @@ async fn start(
             .unwrap()
             .finish_automation_delivery(&def.id, &request_id)
             .map_err(storage)?;
+        log_run(
+            app,
+            &def.id,
+            &delivery_run_id,
+            "delivery",
+            &format!("Message queued on session {}", target.id),
+        );
         return Ok(Json(
             json!({"session":target.meta(),"duplicate":queued["duplicate"] == true,"delivery":queued}),
         ));
@@ -1066,10 +1169,14 @@ async fn start(
             "This automation already has an active run",
         ));
     }
+    let run_id = Uuid::new_v4().to_string();
+    let provider_name = def.provider.clone();
+    let cwd_str = def.cwd.clone();
+    let host_id = def.host_id.clone();
     let origin = Origin {
-        automation_id: id,
+        automation_id: id.clone(),
         name: def.name.clone(),
-        run_id: Uuid::new_v4().to_string(),
+        run_id: run_id.clone(),
         request_id,
         initiated_by,
         outcome: None,
@@ -1101,6 +1208,14 @@ async fn start(
         }),
     )
     .await?;
+    let session_id = session["id"].as_str().unwrap_or("");
+    log_run(
+        app,
+        &id,
+        &run_id,
+        "run",
+        &format!("{label}: started session {session_id} (harness {provider_name}, host {host_id}, cwd {cwd_str})"),
+    );
     Ok(Json(json!({"session":session,"duplicate":false})))
 }
 /// Stable across retries without exceeding the input queue's request-ID limit.
@@ -1227,7 +1342,12 @@ async fn dispatch(
         ),
         Due::Run { .. } if let Err(reason) = author_permits(app, &def) => ("skipped", Some(reason)),
         Due::Run { late, .. } => {
-            match start(app, id.into(), request.clone(), None, "Scheduled run").await {
+            let run_label = if late {
+                "Scheduled run (late under run-once policy)"
+            } else {
+                "Scheduled run"
+            };
+            match start(app, id.into(), request.clone(), None, run_label).await {
                 Ok(_) => (
                     "started",
                     late.then(|| format!("Started late under the run-once policy.{collapsed}")),
@@ -2587,5 +2707,158 @@ agent.register_github_trigger(notify, host="github.com", repo="team/repo", accou
                 .unwrap()
                 .contains("no longer exists")
         );
+    }
+
+    #[tokio::test]
+    async fn automation_sessions_inherit_communication_policy_and_record_run_logs() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let cwd = f.s.cwd().to_string_lossy().into_owned();
+        let project = {
+            let mut catalog = f.app.catalog.lock().unwrap();
+            catalog.data.settings.default_communication_role =
+                Some(crate::communication::Role::Coordinator);
+            catalog.project(None, "Project", None).unwrap().id
+        };
+        let def: Definition = serde_json::from_value(json!({
+            "id": "cleanup",
+            "name": "Disk cleanup",
+            "provider": "demo",
+            "model": null,
+            "cwd": cwd,
+            "locationId": "l",
+            "hostId": "local",
+            "projectId": project,
+            "prompt": "Clean up",
+            "enabled": true,
+            "created": 1,
+            "updated": 1
+        }))
+        .unwrap();
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation(&def, None, None)
+            .unwrap();
+
+        let Json(first) = start(&f.app, def.id.clone(), "r1".into(), None, "Manual run")
+            .await
+            .unwrap();
+        let first_session = first["session"]["id"].as_str().unwrap().to_string();
+        let access = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .access(&first_session)
+            .unwrap();
+        assert!(access.communicate);
+        assert!(access.start_sessions);
+
+        // Project override takes precedence over global default.
+        {
+            let mut catalog = f.app.catalog.lock().unwrap();
+            catalog
+                .data
+                .projects
+                .iter_mut()
+                .find(|p| p.id == project)
+                .unwrap()
+                .default_communication_role = Some(crate::communication::Role::Participant);
+        }
+        f.app
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&first_session)
+            .unwrap()
+            .data
+            .lock()
+            .unwrap()
+            .status = "idle".into();
+        let Json(second) = start(&f.app, def.id.clone(), "r2".into(), None, "Manual run")
+            .await
+            .unwrap();
+        let second_session = second["session"]["id"].as_str().unwrap().to_string();
+        let second_access = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .access(&second_session)
+            .unwrap();
+        assert!(second_access.communicate);
+        assert!(!second_access.start_sessions);
+
+        // Verify isolated per-run logs and HTTP log endpoint.
+        let runs = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_runs(&def.id)
+            .unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["hasLog"], true);
+        let run0_id = runs[0]["id"].as_str().unwrap().to_string();
+        let run1_id = runs[1]["id"].as_str().unwrap().to_string();
+        let log0 = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_run_log(&def.id, &run0_id)
+            .unwrap();
+        let log1 = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_run_log(&def.id, &run1_id)
+            .unwrap();
+        assert!(log0[0]["message"].as_str().unwrap().contains(&second_session));
+        assert!(!log0[0]["message"].as_str().unwrap().contains(&first_session));
+        assert!(log1[0]["message"].as_str().unwrap().contains(&first_session));
+
+        // Missed/skipped slot also gets an isolated log.
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .claim_slot(
+                &def.id,
+                12345,
+                "schedule:12345",
+                "skipped",
+                Some("This automation already has an active run"),
+                12346,
+                None,
+            )
+            .unwrap();
+        let resp = run_log(
+            State(f.app.clone()),
+            Path((def.id.clone(), "slot:12345".into())),
+            Query(RunLogQuery {
+                download: true,
+                format: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("[schedule] skipped: This automation already has an active run"));
+
+        // Unknown run returns 404.
+        let missing = run_log(
+            State(f.app.clone()),
+            Path((def.id.clone(), "missing-run".into())),
+            Query(RunLogQuery::default()),
+        )
+        .await;
+        assert_eq!(missing.unwrap_err().0, StatusCode::NOT_FOUND);
     }
 }

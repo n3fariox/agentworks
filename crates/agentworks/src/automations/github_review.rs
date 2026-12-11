@@ -848,9 +848,28 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
     let pr_context = ctx["prs"].clone();
     let engine = app.scripts.engine();
     let script = recipe.script.clone();
-    let (value, _) = tokio::task::spawn_blocking(move || engine.call(&script, &ctx, &event))
-        .await?
-        .map_err(|e| e.to_string())?;
+    let (call_result, prints) =
+        tokio::task::spawn_blocking(move || engine.call_with_logs(&script, &ctx, &event)).await?;
+    if !prints.is_empty() {
+        let entries: Vec<(&str, &str)> = prints.iter().map(|line| ("print", line.as_str())).collect();
+        app.store.lock().unwrap().append_automation_run_logs(
+            &def.id,
+            &format!("event:{id}"),
+            now() as i64,
+            &entries,
+        )?;
+    }
+    let (value, _) = call_result.map_err(|e| {
+        let msg = e.to_string();
+        super::log_run(
+            app,
+            &def.id,
+            &format!("event:{id}"),
+            "error",
+            &format!("Script evaluation failed: {msg}"),
+        );
+        msg
+    })?;
     let effects = scripts::effects(&value)?;
     // Whatever the script says, a push is never sent back to a session whose
     // checkout already has the new head: that is usually the one that pushed.
@@ -889,6 +908,18 @@ async fn decide(app: &App, def: &Definition, id: &str, payload: &Value) -> Resul
         .iter()
         .map(|effect| Ok((effect.key.clone(), serde_json::to_string(effect)?)))
         .collect::<Result<Vec<_>>>()?;
+    let short_hash = &recipe.script.hash[..recipe.script.hash.len().min(12)];
+    super::log_run(
+        app,
+        &def.id,
+        &format!("event:{id}"),
+        "script",
+        &format!(
+            "Evaluated {}@{short_hash}: {} action(s)",
+            recipe.script.name,
+            effects.len()
+        ),
+    );
     let decision = json!({"script":recipe.script.name,"hash":recipe.script.hash,"state":value["state"],"prContext":pr_context,"actions":effects});
     app.store
         .lock()
@@ -999,11 +1030,19 @@ async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Res
             continue;
         }
         if effect.kind == "skip" {
+            let detail = effect.detail.as_deref().unwrap_or("Skipped by script");
+            super::log_run(
+                app,
+                &def.id,
+                &format!("event:{id}"),
+                "action",
+                &format!("skip ({key}): {detail}"),
+            );
             return finish(
                 app,
                 id,
                 "skipped",
-                effect.detail.as_deref().unwrap_or("Skipped by script"),
+                detail,
                 None,
             );
         }
@@ -1013,10 +1052,28 @@ async fn dispatch(app: &App, def: &Definition, id: &str, payload: &Value) -> Res
                     .lock()
                     .unwrap()
                     .complete_review_action(id, &key, &session)?;
+                let summary = match effect.kind.as_str() {
+                    "queue_input" => format!("send_message ({key}) -> session {session}"),
+                    "start_session" => format!("start_session ({key}) -> session {session}"),
+                    other => format!("{other} ({key}) -> {session}"),
+                };
+                super::log_run(app, &def.id, &format!("event:{id}"), "action", &summary);
                 target = Some(session);
                 count += 1;
             }
             Err(error) => {
+                super::log_run(
+                    app,
+                    &def.id,
+                    &format!("event:{id}"),
+                    "error",
+                    &format!(
+                        "action {key} ({}) failed{}: {}",
+                        effect.kind,
+                        if error.retry { " (will retry)" } else { "" },
+                        error.reason
+                    ),
+                );
                 if error.retry {
                     app.store.lock().unwrap().review_retry_detail(
                         id,
@@ -2758,5 +2815,106 @@ agent.register_github_trigger(review, host="github.com", repo="team/repo", accou
     fn existing_subscriptions_keep_their_baseline_scope() {
         let scope: GithubReview = serde_json::from_value(json!({"host":"github.com","owner":"team","repo":"repo","login":"fixture","assigned":true,"reviewRequested":true,"includeExisting":false})).unwrap();
         assert!(!serde_json::to_string(&scope).unwrap().contains("pushed"));
+    }
+
+    #[tokio::test]
+    async fn script_prints_and_actions_log_to_isolated_per_run_log() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let mut def = definition();
+        def.cwd = f.s.cwd().to_string_lossy().into_owned();
+        f.app
+            .catalog
+            .lock()
+            .unwrap()
+            .data
+            .projects
+            .push(serde_json::from_value(json!({"id":"p","name":"Reviews"})).unwrap());
+        f.app.catalog.lock().unwrap().data.github.connections.push(
+            serde_json::from_value(json!({"host":"github.com","login":"fixture","enabled":true}))
+                .unwrap(),
+        );
+        crate::input_queue::initialize(&f.app).unwrap();
+        let source = format!(
+            r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "skip")
+
+SETTINGS = {{"provider":"demo","cwd":{cwd:?},"projectId":"p","hostId":"local","title":"Script logs"}}
+
+def on_tick(ctx: WorkflowContext, event: Event) -> list[Action]:
+    print("tick scheduledFor=" + str(event.data.get("scheduledFor")))
+    print("prs complete=" + str(ctx.prs.get("complete")))
+    return [skip("clean run " + str(event.data.get("scheduledFor")))]
+
+agent.register_schedule(
+    on_tick,
+    at = "08:00",
+    time_zone = "UTC",
+    days = [1, 2, 3, 4, 5],
+    host = "github.com",
+    account = "fixture",
+    settings = SETTINGS,
+    instructions = "Test print logging",
+)
+"#,
+            cwd = def.cwd
+        );
+        let recipe = scripts::resolve_source(
+            &f.app.scripts.engine(),
+            trigger(&def).unwrap(),
+            &source,
+        )
+        .unwrap();
+        def.script_hash = Some(recipe.script.hash.clone());
+        def.script_schedule = recipe.schedule.clone();
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .save_automation_source(&def, None, None, Some(&source))
+            .unwrap();
+
+        let (id1, _) = queue_scheduled(&f.app, &def, "schedule:1000").unwrap();
+        let (id2, _) = queue_scheduled(&f.app, &def, "schedule:2000").unwrap();
+        let pending = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .pending_review_events(&def.id, def.revision)
+            .unwrap();
+        for (id, mut payload) in pending {
+            payload["prContext"] = json!({"stale":false,"complete":true,"rows":[]});
+            dispatch(&f.app, &def, &id, &payload).await.unwrap();
+        }
+
+        let log1 = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_run_log(&def.id, &format!("event:{id1}"))
+            .unwrap();
+        let log2 = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .automation_run_log(&def.id, &format!("event:{id2}"))
+            .unwrap();
+        let text1: Vec<String> = log1
+            .iter()
+            .map(|e| format!("[{}] {}", e["kind"].as_str().unwrap(), e["message"].as_str().unwrap()))
+            .collect();
+        let text2: Vec<String> = log2
+            .iter()
+            .map(|e| format!("[{}] {}", e["kind"].as_str().unwrap(), e["message"].as_str().unwrap()))
+            .collect();
+        assert!(text1.iter().any(|l| l == "[print] tick scheduledFor=1000"));
+        assert!(text1.iter().any(|l| l == "[print] prs complete=True"));
+        assert!(text1.iter().any(|l| l.starts_with("[script] Evaluated ")));
+        assert!(text1.iter().any(|l| l.contains("[action] skip") && l.contains("clean run 1000")));
+        assert!(text1.iter().any(|l| l == "[status] skipped: clean run 1000"));
+        assert!(!text1.iter().any(|l| l.contains("2000")));
+        assert!(text2.iter().any(|l| l == "[print] tick scheduledFor=2000"));
+        assert!(!text2.iter().any(|l| l.contains("1000")));
     }
 }

@@ -472,6 +472,12 @@ test('workspace: file browsing, side preview, drafts, and manual automation runs
     const runSession=await page.evaluate(()=>localStorage.getItem('agentworks-session'));expect(runSession).not.toBe(original);
     await page.getByRole('button',{name:'Allow once',exact:true}).click();await expect(page.locator('#session-state')).toHaveText('Ready');
     await page.locator('#automation-source').click();await expect(page.locator('.automation-run .run-status').first()).toHaveText('completed');
+    await page.locator('.automation-run .automation-run-log').first().click();
+    await expect(page.locator('#automation-log-dialog')).toBeVisible();
+    await expect(page.locator('#automation-log-body')).toContainText('[run]');
+    await expect(page.locator('#automation-log-body')).toContainText('[status] Run status: completed');
+    await page.locator('#dismiss-automation-log').click();
+    await expect(page.locator('#automation-log-dialog')).toBeHidden();
     await page.screenshot({path:'.cache/prototype-workspace-automations.png'});
     await page.locator('.automation-run').first().click();expect(await page.evaluate(()=>localStorage.getItem('agentworks-session'))).toBe(runSession);
     expect(errors).toEqual([]);

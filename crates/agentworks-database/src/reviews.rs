@@ -25,7 +25,18 @@ impl Reviews<'_> {
         payload: &str,
         at: u64,
     ) -> rusqlite::Result<usize> {
-        self.0.execute("INSERT INTO automation_events(id,automation_id,revision,payload,created) VALUES (?1,?2,?3,?4,?5)",params![id,automation,revision as i64,payload,at as i64])
+        let inserted = self.0.execute("INSERT INTO automation_events(id,automation_id,revision,payload,created) VALUES (?1,?2,?3,?4,?5)",params![id,automation,revision as i64,payload,at as i64])?;
+        if inserted > 0 {
+            crate::store::append_run_log_conn(
+                self.0,
+                automation,
+                &format!("event:{id}"),
+                at as i64,
+                "event",
+                "Queued GitHub trigger event",
+            )?;
+        }
+        Ok(inserted)
     }
     pub fn save_baseline(
         &self,
@@ -47,6 +58,16 @@ impl Store {
         at: u64,
     ) -> Result<bool> {
         let inserted = self.connection.execute("INSERT INTO automation_events(id,automation_id,revision,payload,created) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",params![id,automation,revision as i64,payload.to_string(),at as i64])?;
+        if inserted > 0 {
+            crate::store::append_run_log_conn(
+                &self.connection,
+                automation,
+                &format!("event:{id}"),
+                at as i64,
+                "event",
+                "Queued scheduled script occurrence",
+            )?;
+        }
         Ok(inserted > 0)
     }
     pub fn record_review_poll(
@@ -69,9 +90,24 @@ impl Store {
         target: Option<&str>,
     ) -> Result<()> {
         let tx = self.connection.transaction()?;
-        tx.execute("UPDATE automation_events SET status=?2,detail=?3,target=COALESCE(?4,target) WHERE id=?1 AND status='pending'",params![id,status,detail,target])?;
+        let updated = tx.execute("UPDATE automation_events SET status=?2,detail=?3,target=COALESCE(?4,target) WHERE id=?1 AND status='pending'",params![id,status,detail,target])?;
         if status == "skipped" {
             tx.execute("UPDATE automation_event_actions SET status='skipped',detail=?2 WHERE event_id=?1 AND status='pending'",params![id,detail])?;
+        }
+        if updated > 0 {
+            let automation_id: String = tx.query_row(
+                "SELECT automation_id FROM automation_events WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            crate::store::append_run_log_conn(
+                &tx,
+                &automation_id,
+                &format!("event:{id}"),
+                crate::store::now_ms(),
+                "status",
+                &format!("{status}: {detail}"),
+            )?;
         }
         tx.commit()?;
         Ok(())

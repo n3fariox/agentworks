@@ -10,7 +10,7 @@ export function createWorkspace(hooks){
   const requestedView=new URLSearchParams(location.search).get('view');
   if(['sessions','files','automations','github'].includes(requestedView))initial.view=requestedView;
   const state={view:'sessions',projectId:initial.projectId||null,locationKey:initial.locationKey||'',path:'',hidden:false,file:null,sideFile:null,automationId:initial.automationId||null};
-  let catalog={projects:[],locations:[],hosts:[]},sessions=[],definitions=[],runs=[],contextGeneration=0,filesGeneration=0,automationGeneration=0,editorGeneration=0,editing=null,runStarting=false,pendingFile=null;
+  let catalog={projects:[],locations:[],hosts:[]},sessions=[],definitions=[],runs=[],contextGeneration=0,filesGeneration=0,automationGeneration=0,editorGeneration=0,logGeneration=0,editing=null,runStarting=false,pendingFile=null;
   const pendingRuns=read(sessionStorage,'agentworks-pending-runs',{});
   const api=hooks.api;
   const githubBrowser=setupGithubBrowser({api,root:$('github-browser'),openSession:row=>hooks.openGithubSession(row),selectSession:session=>hooks.selectSession(session),openSettings:()=>{hooks.openSettings();$('settings-tab-github').click();}});
@@ -424,10 +424,46 @@ agent.register_schedule(
     area.append(el('h2','','Recipe'),recipeView(def),el('h2','','Recent runs'));
     const rows=el('div');rows.id='automation-runs';rows.append(el('p','field-note','Loading runs…'));area.append(rows);
   }
+  async function openRunLog(automationId,run,label){
+    const token=++logGeneration;
+    const statusLabel=({waiting:'Needs approval',delivered:'Delivered',delivery_pending:'Delivery pending',delivery_failed:'Delivery failed'})[run.status]||run.status;
+    $('automation-log-title').textContent=`${label} log`;
+    $('automation-log-meta').textContent=`${new Date(run.scheduledFor||run.created).toLocaleString()} · ${statusLabel}`;
+    const base=`/api/automations/${encodeURIComponent(automationId)}/runs/${encodeURIComponent(run.id)}/log`;
+    $('automation-log-raw').href=appUrl(`${base}?format=text`);
+    $('automation-log-download').href=appUrl(`${base}?download=true`);
+    $('automation-log-body').textContent='Loading log…';
+    $('automation-log-error').textContent='';
+    $('automation-log-dialog').showModal();
+    try{
+      const result=await api(base);
+      if(token!==logGeneration||!$('automation-log-dialog').open)return;
+      $('automation-log-body').textContent=result.text||'No log entries recorded for this run.';
+    }catch(error){
+      if(token!==logGeneration||!$('automation-log-dialog').open)return;
+      $('automation-log-body').textContent='';
+      $('automation-log-error').textContent=error.message;
+    }
+  }
   async function loadRuns(id){
     try{const result=await api(`/api/automations/${id}/runs`);if(state.automationId!==id||!$('automation-runs'))return;runs=result;
       const area=$('automation-runs');area.replaceChildren();
-      for(const run of runs){const row=el('button','automation-run');row.disabled=!run.sessionId;const title=el('span');title.append(el('strong','',run.scheduledFor?'Scheduled run':run.id?.startsWith('event:')?(definitions.find(d=>d.id===id)?.scriptSchedule?'Scheduled script':'GitHub review request'):'Manual run'),el('small','',new Date(run.scheduledFor||run.created).toLocaleString()));if(run.detail)title.append(el('small','',run.detail));row.append(title,el('span','run-status '+run.status,({waiting:'Needs approval',delivered:'Delivered',delivery_pending:'Delivery pending',delivery_failed:'Delivery failed'})[run.status]||run.status));row.onclick=async()=>{try{const snapshot=await api('/api/sessions/'+run.sessionId);hooks.selectSession(snapshot.session);}catch(error){hooks.toast(error.message);}};area.append(row);}
+      for(const run of runs){
+        const row=el('div','automation-run'+(run.sessionId?' clickable':''));
+        const open=el('button','automation-run-open');open.type='button';open.disabled=!run.sessionId;
+        const label=run.scheduledFor?'Scheduled run':run.id?.startsWith('event:')?(definitions.find(d=>d.id===id)?.scriptSchedule?'Scheduled script':'GitHub review request'):'Manual run';
+        const title=el('span');title.append(el('strong','',label),el('small','',new Date(run.scheduledFor||run.created).toLocaleString()));if(run.detail)title.append(el('small','',run.detail));
+        open.append(title);
+        const actions=el('span','automation-run-actions');
+        actions.append(el('span','run-status '+run.status,({waiting:'Needs approval',delivered:'Delivered',delivery_pending:'Delivery pending',delivery_failed:'Delivery failed'})[run.status]||run.status));
+        const logBtn=el('button','text-button automation-run-log','Log');logBtn.type='button';logBtn.title='View isolated run log';logBtn.setAttribute('aria-label',`View log for ${label}`);
+        logBtn.onclick=event=>{event.stopPropagation();openRunLog(id,run,label);};
+        actions.append(logBtn);
+        const openSession=async()=>{if(!run.sessionId)return;try{const snapshot=await api('/api/sessions/'+run.sessionId);hooks.selectSession(snapshot.session);}catch(error){hooks.toast(error.message);}};
+        open.onclick=openSession;
+        row.onclick=event=>{if(run.sessionId&&!event.target.closest('.automation-run-log'))openSession();};
+        row.append(open,actions);area.append(row);
+      }
       if(!runs.length)area.append(el('p','field-note',triggerOf(definitions.find(d=>d.id===id)).kind==='script'?'No script events observed yet.':'No runs yet. Run now starts a new agent session.'));
       const button=$('run-automation');if(button)button.disabled=runStarting||!definitions.find(d=>d.id===id)?.enabled||runs.some(r=>['starting','resuming','running','waiting','cancelling','configuring'].includes(r.status));
     }catch(error){if(state.automationId===id&&$('automation-runs'))$('automation-runs').textContent=error.message;}
@@ -483,7 +519,7 @@ agent.register_schedule(
   $('files-hidden').onchange=()=>{setHiddenFiles($('files-hidden').checked);loadFiles();};
   $('side-files-hidden').onchange=()=>{setHiddenFiles($('side-files-hidden').checked);loadSideFiles();};
   $('automation-source').onclick=()=>{const origin=hooks.getActive()?.automation;if(origin)openAutomation(origin.automationId);};
-  $('new-automation').onclick=()=>automationEditor();$('dismiss-automation').onclick=()=>$('automation-dialog').close();
+  $('new-automation').onclick=()=>automationEditor();$('dismiss-automation').onclick=()=>$('automation-dialog').close();$('dismiss-automation-log').onclick=()=>$('automation-log-dialog').close();
   $('add-automation-step').onclick=()=>{if(steps.length>=MAX_STEPS)return;steps.push('');renderSteps(steps.length-1);};
   $('automation-host').onchange=automationHostChanged;
   $('automation-trigger').onchange=triggerKindChanged;

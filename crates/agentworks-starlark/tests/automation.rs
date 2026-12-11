@@ -197,3 +197,38 @@ fn morning_status_registers_a_weekday_time_trigger_and_uses_pr_session_associati
     }
     assert!(engine.compile_registered("hook.star", PR_STATUS_DAILY_SCRIPT).is_err());
 }
+
+#[test]
+fn automation_scripts_capture_prints_including_before_errors() {
+    let engine = Engine::new().unwrap();
+    let ok_source = r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "skip")
+def run(ctx: WorkflowContext, event: Event) -> list[Action]:
+    print("evaluating", event.kind)
+    print("count:", 2)
+    return [skip("done")]
+agent.register_github_trigger(run, host="github.com", repo="team/repo", account="fixture", events=["pr.review_requested"])
+"#;
+    let recipe = engine.compile_automation("prints.star", ok_source).unwrap();
+    let (res, logs) = engine.call_with_logs(
+        &recipe.handlers[0],
+        &json!({"workflow":"run","owner":"human","state":{}}),
+        &json!({"id":"event","kind":"pr.review_requested","data":{}}),
+    );
+    assert!(res.is_ok());
+    assert_eq!(logs, vec!["evaluating pr.review_requested", "count: 2"]);
+
+    let err_source = r#"load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action")
+def run(ctx: WorkflowContext, event: Event) -> list[Action]:
+    print("before boom")
+    fail("boom")
+agent.register_github_trigger(run, host="github.com", repo="team/repo", account="fixture", events=["pr.review_requested"])
+"#;
+    let err_recipe = engine.compile_automation("err_prints.star", err_source).unwrap();
+    let (res, logs) = engine.call_with_logs(
+        &err_recipe.handlers[0],
+        &json!({"workflow":"run","owner":"human","state":{}}),
+        &json!({"id":"event","kind":"pr.review_requested","data":{}}),
+    );
+    assert!(res.is_err());
+    assert_eq!(logs, vec!["before boom"]);
+}

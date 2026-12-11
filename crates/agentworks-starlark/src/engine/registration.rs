@@ -386,7 +386,9 @@ impl Engine {
         let module = Module::with_temp_heap(|module| -> Result<FrozenModule, Diagnostic> {
             module.set_extra_value(module.heap().alloc(AllocList(Vec::<Value>::new())));
             {
+                let discard = DiscardPrintHandler;
                 let mut eval = Evaluator::new(&module);
+                eval.set_print_handler(&discard);
                 eval.set_loader(&loader);
                 eval.enable_static_typechecking(true);
                 eval.set_max_tick_count(limits.max_ticks)

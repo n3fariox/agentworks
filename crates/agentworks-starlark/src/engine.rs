@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use starlark::PrintHandler;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
 use starlark::eval::{Evaluator, ReturnFileLoader};
 use starlark::starlark_module;
@@ -372,7 +373,6 @@ fn cached_regex(pattern: &str) -> anyhow::Result<Arc<regex::Regex>> {
 }
 
 fn globals(capability: Capability) -> Globals {
-    // No print/debug/json/breakpoint: scripts have no output channel but their return value.
     let base = [
         LibraryExtension::RecordType,
         LibraryExtension::EnumType,
@@ -380,18 +380,96 @@ fn globals(capability: Capability) -> Globals {
         LibraryExtension::Map,
         LibraryExtension::Filter,
     ];
-    let builder = GlobalsBuilder::extended_by(&base);
+    let workflow_base = [
+        LibraryExtension::RecordType,
+        LibraryExtension::EnumType,
+        LibraryExtension::Typing,
+        LibraryExtension::Map,
+        LibraryExtension::Filter,
+        LibraryExtension::Print,
+    ];
     match capability {
-        Capability::Parser => builder
+        Capability::Parser => GlobalsBuilder::extended_by(&base)
             .with(parser_helpers)
             .with_namespace("agent", registration::registration_helpers)
             .build(),
         Capability::MessageFormatter | Capability::ToolHeader | Capability::ChatFormatter | Capability::Github => {
-            builder
+            GlobalsBuilder::extended_by(&base)
                 .with_namespace("agent", registration::registration_helpers)
                 .build()
         }
-        Capability::Workflow => builder.build(),
+        Capability::Workflow => GlobalsBuilder::extended_by(&workflow_base).build(),
+    }
+}
+
+fn registration_globals() -> Globals {
+    let extensions = [
+        LibraryExtension::RecordType,
+        LibraryExtension::EnumType,
+        LibraryExtension::Typing,
+        LibraryExtension::Map,
+        LibraryExtension::Filter,
+        LibraryExtension::Print,
+    ];
+    GlobalsBuilder::extended_by(&extensions)
+        .with(parser_helpers)
+        .with_namespace("agent", registration::registration_helpers)
+        .build()
+}
+
+const MAX_PRINT_LINES: usize = 200;
+const MAX_PRINT_BYTES: usize = 16 * 1024;
+const MAX_PRINT_LINE_BYTES: usize = 1024;
+
+#[derive(Default)]
+struct PrintBuffer {
+    state: Mutex<PrintBufferState>,
+}
+
+#[derive(Default)]
+struct PrintBufferState {
+    lines: Vec<String>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl PrintBuffer {
+    fn take_lines(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().lines)
+    }
+}
+
+impl PrintHandler for PrintBuffer {
+    fn println(&self, text: &str) -> starlark::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.truncated {
+            return Ok(());
+        }
+        let clipped = if text.len() > MAX_PRINT_LINE_BYTES {
+            let mut end = MAX_PRINT_LINE_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", &text[..end])
+        } else {
+            text.to_owned()
+        };
+        if state.lines.len() >= MAX_PRINT_LINES || state.bytes + clipped.len() > MAX_PRINT_BYTES {
+            state.lines.push("[print output truncated]".into());
+            state.truncated = true;
+            return Ok(());
+        }
+        state.bytes += clipped.len();
+        state.lines.push(clipped);
+        Ok(())
+    }
+}
+
+struct DiscardPrintHandler;
+
+impl PrintHandler for DiscardPrintHandler {
+    fn println(&self, _text: &str) -> starlark::Result<()> {
+        Ok(())
     }
 }
 
@@ -496,7 +574,7 @@ impl Engine {
             parser_prelude,
             workflow_prelude,
             cache: Mutex::default(),
-            hook_globals: globals(Capability::Parser),
+            hook_globals: registration_globals(),
             hook_cache: Mutex::default(),
         })
     }
@@ -611,7 +689,9 @@ impl Engine {
                     .alloc(starlark::values::list::AllocList(Vec::<starlark::values::Value>::new())),
             );
             {
+                let discard = DiscardPrintHandler;
                 let mut eval = Evaluator::new(&module);
+                eval.set_print_handler(&discard);
                 eval.set_loader(&loader);
                 eval.enable_static_typechecking(true);
                 eval.set_max_tick_count(limits.max_ticks)
@@ -701,27 +781,48 @@ impl Engine {
     /// (workflow). Returns `{result, state}`; `state` is null for provisional calls.
     /// Never panics; all failures become attributable diagnostics.
     pub fn call(&self, script: &Compiled, first: &Json, second: &Json) -> Result<(Json, CallStats), Diagnostic> {
+        self.call_with_logs(script, first, second).0
+    }
+
+    /// Like `call`, and also returns any captured `print(...)` lines (even on error).
+    pub fn call_with_logs(
+        &self,
+        script: &Compiled,
+        first: &Json,
+        second: &Json,
+    ) -> (Result<(Json, CallStats), Diagnostic>, Vec<String>) {
         let limits = Limits::for_capability(script.capability);
         let (state, input) = (&first["state"], second);
         let state_len = serde_json::to_string(state).map(|s| s.len()).unwrap_or(usize::MAX);
         if state_len > limits.max_state_bytes {
-            return Err(script.diagnostic(
-                DiagnosticKind::Limit,
-                format!("state exceeds {} bytes", limits.max_state_bytes),
-            ));
+            return (
+                Err(script.diagnostic(
+                    DiagnosticKind::Limit,
+                    format!("state exceeds {} bytes", limits.max_state_bytes),
+                )),
+                Vec::new(),
+            );
         }
         let input_len = serde_json::to_string(input).map(|s| s.len()).unwrap_or(usize::MAX);
         if input_len > limits.max_input_bytes {
-            return Err(script.diagnostic(
-                DiagnosticKind::Limit,
-                format!("input exceeds {} bytes", limits.max_input_bytes),
-            ));
+            return (
+                Err(script.diagnostic(
+                    DiagnosticKind::Limit,
+                    format!("input exceeds {} bytes", limits.max_input_bytes),
+                )),
+                Vec::new(),
+            );
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.call_inner(script, &limits, first, second)));
-        match outcome {
+        let prints = PrintBuffer::default();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.call_inner(script, &limits, first, second, &prints)
+        }));
+        let logs = prints.take_lines();
+        let result = match outcome {
             Ok(result) => result,
             Err(_) => Err(script.diagnostic(DiagnosticKind::Panic, "interpreter panicked; evaluation discarded")),
-        }
+        };
+        (result, logs)
     }
 
     fn call_inner(
@@ -730,6 +831,7 @@ impl Engine {
         limits: &Limits,
         first: &Json,
         second: &Json,
+        prints: &PrintBuffer,
     ) -> Result<(Json, CallStats), Diagnostic> {
         let started = Instant::now();
         let deadline = started + limits.max_wall;
@@ -741,6 +843,7 @@ impl Engine {
                 heap.alloc(AllocList(Vec::<starlark::values::Value>::new())),
             ])));
             let mut eval = Evaluator::new(&module);
+            eval.set_print_handler(prints);
             let setup = |e: anyhow::Error| script.diagnostic(DiagnosticKind::Runtime, e);
             eval.set_max_tick_count(limits.max_ticks).map_err(setup)?;
             eval.set_max_heap_size(limits.max_heap_bytes).map_err(setup)?;
@@ -879,7 +982,9 @@ fn prelude(capability: Capability, globals: &Globals) -> Result<Prelude, String>
     }
     let module = Module::with_temp_heap(|module| -> Result<FrozenModule, String> {
         {
+            let discard = DiscardPrintHandler;
             let mut eval = Evaluator::new(&module);
+            eval.set_print_handler(&discard);
             eval.enable_static_typechecking(true);
             eval.eval_module(ast, globals).map_err(|e| e.to_string())?;
         }

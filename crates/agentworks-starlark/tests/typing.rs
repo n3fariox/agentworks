@@ -126,10 +126,9 @@ fn capabilities_are_separate_and_installation_is_explicit() {
         install_error(Capability::Parser, &parser).kind,
         DiagnosticKind::Capability
     );
-    // A workflow has no pattern helper, and neither has print/json/I/O.
+    // A workflow has no pattern helper, and neither has json/I/O.
     for call in [
         "regex_match(\"a\", \"a\")",
-        "print(\"x\")",
         "json.encode({})",
         "open(\"/etc/passwd\")",
     ] {

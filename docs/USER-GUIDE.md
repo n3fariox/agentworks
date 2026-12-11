@@ -59,7 +59,7 @@ Choose **Agentworks access** in New session, or open **Agents & inbox** on an ex
 - **Coordinator**: Participant plus creating project sessions, starting turns in idle project sessions, cancelling turns, and running existing project automations.
 - **Custom**: individually enable those capabilities. Coordinator does not include editing/deleting records, changing settings, granting access, or approving harness permission requests.
 
-Only the human control interface changes grants. Coordinator-created sessions use the configured project/global default role; they do not copy grants from the creating coordinator. Automation runs remain Off. Put sessions in the same logical project to communicate, even when their working directories differ; Ungrouped does not provide a shared communication scope. Moving a session changes its permitted peers immediately. Historical messages remain in its own inbox.
+Only the human control interface changes grants. Coordinator-created sessions and automation runs use the configured project/global default role; they do not copy grants from the creating coordinator or automation author. Put sessions in the same logical project to communicate, even when their working directories differ; Ungrouped does not provide a shared communication scope. Moving a session changes its permitted peers immediately. Historical messages remain in its own inbox.
 
 A coordinator's `start_session` can name a `hostId` (from `list_hosts`) to start work on another enrolled host, for example to build on another platform. Without one, the session starts on the coordinator's own host.
 
