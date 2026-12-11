@@ -394,6 +394,9 @@ impl Session {
         update["_noticeId"] = json!(Uuid::new_v4().to_string());
         {
             let mut data = self.data.lock().unwrap();
+            if !accepts_live_notice(&data) {
+                return;
+            }
             if data.live_notices.len() >= 20 {
                 let extra = data.live_notices.len() - 19;
                 data.live_notices.drain(..extra);
@@ -518,7 +521,7 @@ impl Session {
         json!({"kind":"snapshot","seq":data.seq,"resumed":resumed,"session":{"id":self.id,"provider":self.provider,"acpProtocolVersion":data.acp_protocol_version,
             "cwd":self.cwd(),"additionalDirectories":data.additional_directories,"title":data.lifecycle.title.as_deref().unwrap_or(&self.title),"archived":data.lifecycle.archived,"explicitlySuspended":data.lifecycle.suspended,"asleep":data.lifecycle.asleep,"status":data.status,"projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"timeouts":data.timeouts,"effectiveTimeouts":timeouts::effective(data.timeouts.clone()),"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None},"inputQueue":data.input_queue,"lastUserSeq":data.last_prompt.as_ref().map(|e| &e["seq"]),"unacknowledged":unacknowledged,"startup":data.startup} ,"events":events,
             "truncated":window.front().is_some_and(|e|event_compaction::first_seq(e)>1),
-            "liveNotices":if resumed.is_none() { &data.live_notices[..] } else { &[] },
+            "liveNotices":if resumed.is_none() && accepts_live_notice(&data) { &data.live_notices[..] } else { &[] },
             "asyncTasks":data.async_tasks.snapshot(),"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"acpProtocolVersion":data.acp_protocol_version,"sessionConfig":data.session_config,"permissionModes":data.permission_modes,"models":data.models,"attachments":attachments::policy(&self.provider,&data.prompt_capabilities),"commands":data.available_commands,"storageError":data.storage_error,
             "approvals":approvals.iter().map(|(id,a)|a.event(id)).collect::<Vec<_>>(),
             "toolProgress":self.scripts.views(&self.id)})
@@ -4863,6 +4866,10 @@ async fn socket_message(value: &Value, gzip: bool) -> Message {
         Err(_) => Message::Text(value.to_string().into()),
     }
 }
+fn accepts_live_notice(data: &SessionData) -> bool {
+    !data.lifecycle.suspended && !matches!(data.status.as_str(), "error" | "closed" | "suspended")
+}
+
 fn should_forward_event(event: &Value, seq: &mut u64) -> bool {
     let n = event["seq"].as_u64().unwrap_or(0);
     // L-05 hook: queue state is broadcast unsequenced (not stored in event history).
@@ -5332,5 +5339,22 @@ mod tests {
         let next_acp = json!({"seq":6,"kind":"acp","data":{"sessionUpdate":"agent_message_chunk"}});
         assert!(should_forward_event(&next_acp, &mut seq));
         assert_eq!(seq, 6);
+    }
+
+    #[test]
+    fn suspended_or_inactive_sessions_do_not_accept_live_notices() {
+        let mut data: SessionData = serde_json::from_value(json!({
+            "status":"running","seq":0,"requests":[],"models":null,
+            "available_commands":[],"turn_active":false
+        }))
+        .unwrap();
+        assert!(accepts_live_notice(&data));
+        data.lifecycle.suspended = true;
+        assert!(!accepts_live_notice(&data));
+        data.lifecycle.suspended = false;
+        for inactive in ["suspended", "closed", "error"] {
+            data.status = inactive.into();
+            assert!(!accepts_live_notice(&data), "{inactive}");
+        }
     }
 }
