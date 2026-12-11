@@ -437,3 +437,43 @@ test('new scheduled Starlark editor provides a usable source template',async({pa
   expect((await api(`/api/automations/${def.id}/script`)).source).toContain('refresh_github_if_stale = True');
   await api('/api/automations/'+def.id,undefined,'DELETE');
 });
+
+test('standalone scheduled Starlark exec runs local program and logs output without GitHub',async({page})=>{
+  const project=await api('/api/projects',{name:'Disk cleanup'});
+  const source=`load("@agentworks//workflow.star", "WorkflowContext", "Event", "Action", "exec")
+
+SETTINGS = ${JSON.stringify({cwd:fixture,projectId:project.id,hostId:'local',title:'Disk cleanup exec'})}
+
+def clean_disk(ctx: WorkflowContext, event: Event) -> list[Action]:
+    res = exec(["/bin/sh", "-c", "echo freed 42MB"])
+    print("exec code=" + str(res.code) + " out=" + res.stdout.strip())
+    return []
+
+agent.register_schedule(
+    clean_disk,
+    at = "03:00",
+    time_zone = "UTC",
+    days = [1, 2, 3, 4, 5, 6, 7],
+    settings = SETTINGS,
+)
+`;
+  await page.goto('/?view=automations');await page.locator('#nav-automations').click();await expect(page.locator('#import-automation')).toBeVisible();
+  await page.locator('#import-automation-file').setInputFiles({name:'disk_cleanup.star',mimeType:'text/plain',buffer:Buffer.from(source)});
+  await expect(page.locator('#automation-dialog')).toBeVisible();
+  await expect(page.locator('#automation-trigger')).toHaveValue('scheduledScript');
+  await expect(page.locator('#automation-source-code')).toHaveValue(source);
+  await expect(page.locator('#automation-enabled')).not.toBeChecked();
+  await page.locator('#automation-enabled').check();
+  await page.locator('#save-automation').click();
+  await expect(page.locator('#automation-dialog')).toBeHidden();
+  const def=(await api('/api/automations')).find(d=>d.name==='Disk cleanup exec');
+  expect(def.provider).toBe('script');
+  await page.locator('#run-automation').click();
+  await expect.poll(async()=>(await api(`/api/automations/${def.id}/runs`)).filter(r=>r.status==='completed').length,{timeout:15000}).toBe(1);
+  await page.locator('#automation-runs .automation-run-log').first().click();
+  await expect(page.locator('#automation-log-dialog')).toBeVisible();
+  await expect(page.locator('#automation-log-body')).toContainText('[stdout] freed 42MB');
+  await expect(page.locator('#automation-log-body')).toContainText('[print] exec code=0 out=freed 42MB');
+  await page.locator('#dismiss-automation-log').click();
+  await api('/api/automations/'+def.id,undefined,'DELETE');
+});

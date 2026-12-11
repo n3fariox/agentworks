@@ -91,7 +91,7 @@ impl Store {
     ) -> Result<()> {
         let tx = self.connection.transaction()?;
         let updated = tx.execute("UPDATE automation_events SET status=?2,detail=?3,target=COALESCE(?4,target) WHERE id=?1 AND status='pending'",params![id,status,detail,target])?;
-        if status == "skipped" {
+        if matches!(status, "skipped" | "failed") {
             tx.execute("UPDATE automation_event_actions SET status='skipped',detail=?2 WHERE event_id=?1 AND status='pending'",params![id,detail])?;
         }
         if updated > 0 {
@@ -111,6 +111,17 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+    pub fn review_decision(&self, id: &str) -> Result<Option<Value>> {
+        let raw: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT action FROM automation_events WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.map(|s| serde_json::from_str(&s)).transpose()?)
     }
     pub fn prepare_review_actions(
         &mut self,

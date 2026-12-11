@@ -32,6 +32,81 @@ use starlark::values::FrozenHeapName;
 use starlark::values::OwnedFrozenValue;
 use starlark::values::none::NoneOr;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecRequest {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub timeout_seconds: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExecResponse {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+const MAX_INLINE_EXEC_CALLS: usize = 8;
+
+struct EvalClock {
+    max_wall: Duration,
+    elapsed: Duration,
+    resumed_at: Instant,
+    paused: bool,
+}
+
+impl EvalClock {
+    fn new(max_wall: Duration) -> Self {
+        Self {
+            max_wall,
+            elapsed: Duration::ZERO,
+            resumed_at: Instant::now(),
+            paused: false,
+        }
+    }
+    fn is_expired(&self) -> bool {
+        !self.paused && self.elapsed + self.resumed_at.elapsed() > self.max_wall
+    }
+    fn pause(&mut self) {
+        if !self.paused {
+            self.elapsed += self.resumed_at.elapsed();
+            self.paused = true;
+        }
+    }
+    fn resume(&mut self) {
+        if self.paused {
+            self.resumed_at = Instant::now();
+            self.paused = false;
+        }
+    }
+}
+
+type ExecFn = Arc<Mutex<dyn FnMut(ExecRequest) -> Result<ExecResponse, String> + Send>>;
+
+#[derive(Clone)]
+struct ActiveExec {
+    func: ExecFn,
+    clock: Arc<Mutex<EvalClock>>,
+    remaining: Arc<Mutex<usize>>,
+}
+
+thread_local! { static ACTIVE_EXEC: RefCell<Option<ActiveExec>> = const { RefCell::new(None) }; }
+
+struct ExecScope(Option<ActiveExec>);
+impl Drop for ExecScope {
+    fn drop(&mut self) {
+        ACTIVE_EXEC.with(|value| *value.borrow_mut() = self.0.take());
+    }
+}
+
+struct PauseClock(Arc<Mutex<EvalClock>>);
+impl Drop for PauseClock {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().resume();
+    }
+}
+
 // Host-bound session context. Scripts never receive a target-session argument.
 thread_local! { static BADGE_SESSION: RefCell<Option<String>> = const { RefCell::new(None) }; }
 pub struct BadgeScope(Option<String>, std::marker::PhantomData<std::rc::Rc<()>>);
@@ -372,6 +447,61 @@ fn cached_regex(pattern: &str) -> anyhow::Result<Arc<regex::Regex>> {
     Ok(regex)
 }
 
+#[starlark_module]
+fn workflow_helpers(builder: &mut GlobalsBuilder) {
+    fn __host_exec<'v>(
+        #[starlark(require = pos)] argv: starlark::values::list::UnpackList<String>,
+        #[starlark(require = pos)] cwd: NoneOr<&str>,
+        #[starlark(require = pos)] timeout_seconds: NoneOr<i32>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<starlark::values::Value<'v>> {
+        let active = ACTIVE_EXEC
+            .with(|slot| slot.borrow().clone())
+            .ok_or_else(|| anyhow::anyhow!("exec is not available in this context"))?;
+        let argv = argv.items;
+        anyhow::ensure!(
+            !argv.is_empty()
+                && argv.len() <= 64
+                && !argv[0].is_empty()
+                && argv.iter().all(|s| !s.contains('\0'))
+                && argv.iter().map(String::len).sum::<usize>() <= 16 * 1024,
+            "exec argv must be 1 to 64 non-empty strings without NUL bytes"
+        );
+        let cwd = cwd.into_option().map(str::to_owned);
+        anyhow::ensure!(
+            cwd.as_deref().is_none_or(|c| !c.trim().is_empty() && !c.contains('\0')),
+            "exec cwd must be non-empty"
+        );
+        let timeout_seconds = timeout_seconds.into_option().map(i64::from);
+        anyhow::ensure!(
+            timeout_seconds.is_none_or(|t| (1..=3600).contains(&t)),
+            "exec timeout_seconds must be between 1 and 3600"
+        );
+        {
+            let mut remaining = active.remaining.lock().unwrap();
+            anyhow::ensure!(
+                *remaining > 0,
+                "at most {MAX_INLINE_EXEC_CALLS} exec calls per automation run"
+            );
+            *remaining -= 1;
+        }
+        active.clock.lock().unwrap().pause();
+        let _resume = PauseClock(active.clock.clone());
+        let response = (active.func.lock().unwrap())(ExecRequest {
+            argv,
+            cwd,
+            timeout_seconds,
+        })
+        .map_err(anyhow::Error::msg)?;
+        Ok(eval.heap().alloc(serde_json::json!({
+            "code": response.code,
+            "stdout": response.stdout,
+            "stderr": response.stderr,
+            "timed_out": response.timed_out,
+        })))
+    }
+}
+
 fn globals(capability: Capability) -> Globals {
     let base = [
         LibraryExtension::RecordType,
@@ -398,7 +528,9 @@ fn globals(capability: Capability) -> Globals {
                 .with_namespace("agent", registration::registration_helpers)
                 .build()
         }
-        Capability::Workflow => GlobalsBuilder::extended_by(&workflow_base).build(),
+        Capability::Workflow => GlobalsBuilder::extended_by(&workflow_base)
+            .with(workflow_helpers)
+            .build(),
     }
 }
 
@@ -791,6 +923,31 @@ impl Engine {
         first: &Json,
         second: &Json,
     ) -> (Result<(Json, CallStats), Diagnostic>, Vec<String>) {
+        self.call_inner_logged(script, first, second, None)
+    }
+
+    /// Like `call_with_logs`, also providing a synchronous `exec(...)` host callback
+    /// scoped to this single evaluation.
+    pub fn call_with_exec<F>(
+        &self,
+        script: &Compiled,
+        first: &Json,
+        second: &Json,
+        exec_fn: F,
+    ) -> (Result<(Json, CallStats), Diagnostic>, Vec<String>)
+    where
+        F: FnMut(ExecRequest) -> Result<ExecResponse, String> + Send + 'static,
+    {
+        self.call_inner_logged(script, first, second, Some(Arc::new(Mutex::new(exec_fn))))
+    }
+
+    fn call_inner_logged(
+        &self,
+        script: &Compiled,
+        first: &Json,
+        second: &Json,
+        exec_fn: Option<ExecFn>,
+    ) -> (Result<(Json, CallStats), Diagnostic>, Vec<String>) {
         let limits = Limits::for_capability(script.capability);
         let (state, input) = (&first["state"], second);
         let state_len = serde_json::to_string(state).map(|s| s.len()).unwrap_or(usize::MAX);
@@ -813,9 +970,17 @@ impl Engine {
                 Vec::new(),
             );
         }
+        let clock = Arc::new(Mutex::new(EvalClock::new(limits.max_wall)));
+        let _exec_scope = ExecScope(ACTIVE_EXEC.with(|slot| {
+            slot.replace(exec_fn.map(|func| ActiveExec {
+                func,
+                clock: clock.clone(),
+                remaining: Arc::new(Mutex::new(MAX_INLINE_EXEC_CALLS)),
+            }))
+        }));
         let prints = PrintBuffer::default();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            self.call_inner(script, &limits, first, second, &prints)
+            self.call_inner(script, &limits, first, second, &prints, clock)
         }));
         let logs = prints.take_lines();
         let result = match outcome {
@@ -832,9 +997,9 @@ impl Engine {
         first: &Json,
         second: &Json,
         prints: &PrintBuffer,
+        clock: Arc<Mutex<EvalClock>>,
     ) -> Result<(Json, CallStats), Diagnostic> {
         let started = Instant::now();
-        let deadline = started + limits.max_wall;
         Module::with_temp_heap(|module| {
             use starlark::values::{list::AllocList, tuple::AllocTuple};
             let heap = module.heap();
@@ -848,7 +1013,7 @@ impl Engine {
             eval.set_max_tick_count(limits.max_ticks).map_err(setup)?;
             eval.set_max_heap_size(limits.max_heap_bytes).map_err(setup)?;
             eval.set_max_callstack_size(limits.max_callstack).map_err(setup)?;
-            eval.set_check_cancelled(Box::new(move || Instant::now() > deadline));
+            eval.set_check_cancelled(Box::new(move || clock.lock().unwrap().is_expired()));
             let heap = module.heap();
             let classify = |e: starlark::Error| {
                 let mut text = e.to_string();

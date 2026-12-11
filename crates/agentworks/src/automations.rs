@@ -178,7 +178,9 @@ impl Workflow {
                 }
             }
         }
-        if self.steps.is_empty()
+        let script_without_steps =
+            matches!(self.trigger, Trigger::Script(_)) && self.steps.is_empty();
+        if (!script_without_steps && self.steps.is_empty())
             || self.steps.len() > MAX_STEPS
             || self.steps.iter().any(|step| step.text().is_empty())
         {
@@ -193,6 +195,7 @@ impl Workflow {
             );
         }
         let prompt = match self.steps.as_slice() {
+            [] => String::new(),
             [Step::Agent { text } | Step::Message { text, .. }] => text.clone(),
             steps => {
                 let mut prompt = String::from(
@@ -510,10 +513,16 @@ async fn definition(
         }
         None => (None, input.prompt),
     };
+    let is_script_trigger = matches!(
+        workflow.as_ref().map(|w| &w.trigger),
+        Some(Trigger::Script(_))
+    );
+    let script_without_prompt = is_script_trigger
+        && workflow.as_ref().is_some_and(|w| w.steps.is_empty());
     let name = input.name.trim();
     if name.is_empty()
         || name.chars().count() > 80
-        || prompt.trim().is_empty()
+        || (!script_without_prompt && prompt.trim().is_empty())
         || prompt.len() > MAX_PROMPT
     {
         return Err(fail(
@@ -522,6 +531,7 @@ async fn definition(
         ));
     }
     if input.provider != "auto"
+        && !(is_script_trigger && input.provider == "script")
         && !agentworks_runtime::remote::PROVIDERS.contains(&input.provider.as_str())
     {
         return Err(fail(StatusCode::BAD_REQUEST, "Unknown harness"));
@@ -569,19 +579,20 @@ async fn definition(
             }
             .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
             for recipe in recipes {
-                if !app
-                    .catalog
-                    .lock()
-                    .unwrap()
-                    .data
-                    .github
-                    .connections
-                    .iter()
-                    .any(|c| {
-                        c.enabled
-                            && c.host.eq_ignore_ascii_case(&recipe.scope.host)
-                            && c.login.eq_ignore_ascii_case(&recipe.scope.login)
-                    })
+                if let Some(scope) = &recipe.scope
+                    && !app
+                        .catalog
+                        .lock()
+                        .unwrap()
+                        .data
+                        .github
+                        .connections
+                        .iter()
+                        .any(|c| {
+                            c.enabled
+                                && c.host.eq_ignore_ascii_case(&scope.host)
+                                && c.login.eq_ignore_ascii_case(&scope.login)
+                        })
                 {
                     return Err(fail(
                         StatusCode::BAD_REQUEST,
@@ -595,11 +606,11 @@ async fn definition(
         .model_provider
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty());
-    if input.provider != "auto" {
+    if !matches!(input.provider.as_str(), "auto" | "script") {
         crate::model_providers::selected(app, host, &input.provider, model_provider.as_deref())
             .await?;
     }
-    let cwd = if input.provider == "auto" && host != "local" {
+    let cwd = if matches!(input.provider.as_str(), "auto" | "script") && host != "local" {
         tokio::time::timeout(
             std::time::Duration::from_secs(12),
             crate::hosts::remote_directory(app, host, &input.cwd),
@@ -611,6 +622,8 @@ async fn definition(
                 "Remote directory validation timed out",
             )
         })??
+    } else if input.provider == "script" {
+        crate::checked_cwd(app, &input.cwd)?
     } else {
         crate::hosts::directory_on(app, host, &input.provider, &input.cwd).await?
     };

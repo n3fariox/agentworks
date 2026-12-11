@@ -140,14 +140,14 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] at: &str,
         #[starlark(require = named)] time_zone: &str,
         #[starlark(require = named)] days: UnpackList<i32>,
-        #[starlark(require = named)] host: &str,
-        #[starlark(require = named)] account: &str,
+        #[starlark(require = named, default = NoneOr::None)] host: NoneOr<&str>,
+        #[starlark(require = named, default = NoneOr::None)] account: NoneOr<&str>,
         #[starlark(require = named, default = "*")] repo: &str,
         #[starlark(require = named, default = "default")] name: &str,
         #[starlark(require = named, default = "skip")] missed: &str,
         #[starlark(require = named, default = false)] refresh_github_if_stale: bool,
         #[starlark(require = named)] settings: Value<'v>,
-        #[starlark(require = named)] instructions: &str,
+        #[starlark(require = named, default = NoneOr::None)] instructions: NoneOr<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
         anyhow::ensure!(
@@ -162,16 +162,26 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
             !days.items.is_empty() && days.items.iter().all(|d| (1..=7).contains(d)),
             "days must select ISO weekdays 1..7"
         );
+        let host = host.into_option();
+        let account = account.into_option();
         anyhow::ensure!(
-            [host, account, repo, time_zone]
-                .iter()
-                .all(|s| !s.is_empty() && s.len() <= 256),
-            "invalid schedule scope"
+            host.is_some() == account.is_some(),
+            "host and account must either both be provided or both be omitted"
+        );
+        if let (Some(h), Some(a)) = (host, account) {
+            anyhow::ensure!(
+                [h, a, repo].iter().all(|s| !s.is_empty() && s.len() <= 256),
+                "invalid GitHub scope"
+            );
+        }
+        anyhow::ensure!(
+            !time_zone.is_empty() && time_zone.len() <= 256,
+            "invalid time_zone"
         );
         anyhow::ensure!(matches!(missed, "skip" | "runOnce"), "missed must be skip or runOnce");
         let descriptor = serde_json::json!({"kind":"schedule","name":name,"host":host,"repo":repo,"account":account,
             "schedule":{"at":at,"timeZone":time_zone,"days":days.items,"missed":missed},
-            "refreshGithubIfStale":refresh_github_if_stale,"settings":settings.to_json_value()?,"instructions":instructions})
+            "refreshGithubIfStale":refresh_github_if_stale,"settings":settings.to_json_value()?,"instructions":instructions.into_option()})
         .to_string();
         register(eval, function, "schedule_trigger", None, &descriptor, "", None)
     }
