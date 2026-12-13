@@ -162,3 +162,25 @@ for(const source of [true,false])test(`skills complete at the caret while slash 
   await area.evaluate(n=>{n.setSelectionRange(0,12);n.dispatchEvent(new Event('click'));});
   await expect(list).toBeHidden();expect(f.writes).toHaveLength(0);
 });
+test.describe('Android EditContext input',()=>{
+  test.use({userAgent:'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36'});
+  test('switching sessions keeps keyboard edits inside the new draft',async({page})=>{
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    await fixture(page);
+    const area=prompt(page),input=editor(page);
+    expect(await input.evaluate(n=>!!n.editContext)).toBe(true);
+    await input.click();await page.keyboard.type('A draft long enough to outrun the next one');
+    await expect(area).toHaveValue('A draft long enough to outrun the next one');
+    await page.locator('#sessions .session-item[data-session-id="two"]').click();
+    await expect(area).toHaveValue('');
+    // Chrome's keyboard edits are positioned against the EditContext text.
+    expect(await input.evaluate(n=>n.editContext.text)).toBe('');
+    await input.click();await page.keyboard.type('hi');
+    expect(await input.evaluate(n=>n.editContext.text)).toBe('hi');
+    await expect(area).toHaveValue('hi');await expect(input).toHaveText('hi');
+    await page.locator('#sessions .session-item[data-session-id="one"]').click();
+    await input.click();await page.keyboard.press('End');await page.keyboard.type('!');
+    await expect(area).toHaveValue(/!$/);
+    expect(errors).toEqual([]);
+  });
+});

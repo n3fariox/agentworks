@@ -108,6 +108,18 @@ export function setupMarkdownComposer({area,host,toggle,storage}){
   const view=new EditorView({state:state(area.value),parent:host});
   setupKeyboardViewport({area,host,view});
   let disabled=area.disabled,hint=area.placeholder;
+  // Replace the whole document as one edit, so the EditContext used for
+  // Android input follows it. A composition still open at that point (Gboard
+  // composes the current word, and Send keeps the keyboard up) would make
+  // CodeMirror map later keyboard edits through the removed text, so end it
+  // first; the synthetic event only resets CodeMirror's composition tracking.
+  function replaceDoc(text,anchor,head,resetHistory){
+    if(view.composing)view.contentDOM.editContext?.dispatchEvent(new Event('compositionend'));
+    const clamp=pos=>Math.max(0,Math.min(pos??0,text.length));
+    view.dispatch({changes:{from:0,to:view.state.doc.length,insert:text},selection:{anchor:clamp(anchor),head:clamp(head)},
+      annotations:Transaction.addToHistory.of(false),effects:resetHistory?undoHistory.reconfigure([]):[]});
+    if(resetHistory)view.dispatch({effects:undoHistory.reconfigure(history())});
+  }
   function sync({markdown:useMarkdown,sessionId}={markdown:enabled,sessionId:scope}){
     const changedScope=scope!==sessionId;scope=sessionId;
     const shouldEnable=!!useMarkdown&&!source;
@@ -119,14 +131,18 @@ export function setupMarkdownComposer({area,host,toggle,storage}){
     view.contentDOM.setAttribute('enterkeyhint',area.getAttribute('enterkeyhint')||'enter');
     if(!updating){
       const text=area.value;
-      if(changedScope)view.setState(state(text,area.selectionStart));
-      else if(!text&&view.state.doc.length){
-        // Clear the sent draft through the normal input path. Recreating the
-        // editor here disconnects some mobile keyboards from their target.
-        view.dispatch({changes:{from:0,to:view.state.doc.length,insert:''},selection:{anchor:0},annotations:Transaction.addToHistory.of(false),effects:undoHistory.reconfigure([])});
-        view.dispatch({effects:undoHistory.reconfigure(history())});
+      if(changedScope){
+        // Switching sessions swaps the draft in place and starts a fresh undo
+        // history. EditorView.setState would leave Chrome's EditContext holding
+        // the previous draft, so the next keystroke on Android is applied at
+        // positions past the end of the new document.
+        updating=true;
+        try{replaceDoc(text,area.selectionStart,area.selectionEnd,true);}finally{updating=false;}
       }
-      else if(text!==view.state.doc.toString())view.dispatch({changes:{from:0,to:view.state.doc.length,insert:text},selection:{anchor:area.selectionStart,head:area.selectionEnd},annotations:Transaction.addToHistory.of(false)});
+      // Clear the sent draft through the normal input path. Recreating the
+      // editor here disconnects some mobile keyboards from their target.
+      else if(!text&&view.state.doc.length)replaceDoc('',0,0,true);
+      else if(text!==view.state.doc.toString())replaceDoc(text,area.selectionStart,area.selectionEnd,false);
       if(disabled!==area.disabled||hint!==area.placeholder){disabled=area.disabled;hint=area.placeholder;view.dispatch({effects:controls.reconfigure([EditorView.editable.of(!disabled),EditorState.readOnly.of(disabled),placeholder(hint)])});}
     }
     if(hadFocus){if(shouldEnable&&!view.hasFocus)view.focus();else if(!shouldEnable&&document.activeElement!==area)nativeFocus();}
