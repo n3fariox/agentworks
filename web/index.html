@@ -290,7 +290,7 @@
       </div>
       <div id="settings-panel-service" role="tabpanel" aria-labelledby="settings-tab-service" tabindex="0" hidden>
       <div id="settings-service-slot"></div>
-      <fieldset class="settings-section"><legend>Browser diagnostics</legend><div class="section-info-row"><span>Client error reporting</span><details class="info-tip"><summary aria-label="Browser diagnostics details" title="Browser diagnostics details">i</summary><div class="info-tip-body">UI errors are sent to this server’s logs. Recent reports stay in this tab across refresh. Input values and API response bodies are excluded; common credential patterns are redacted.</div></details></div><button id="browser-diagnostics-open" type="button" class="settings-action">Open browser diagnostics</button></fieldset>
+      <fieldset class="settings-section"><legend>Browser diagnostics</legend><div class="section-info-row"><span>Client error reporting</span><details class="info-tip"><summary aria-label="Browser diagnostics details" title="Browser diagnostics details">i</summary><div class="info-tip-body">UI errors are sent to this server’s log (the agentworks service journal, as “Browser UI error”). Recent reports stay in this tab across refresh. Input values and API response bodies are excluded; common credential patterns are redacted.</div></details></div><button id="browser-diagnostics-open" type="button" class="settings-action">Open browser diagnostics</button></fieldset>
       </div>
       </div>
     </div>
@@ -381,7 +381,7 @@
 <dialog id="browser-diagnostics-dialog" aria-labelledby="browser-diagnostics-title">
   <div class="dialog-heading"><h2 id="browser-diagnostics-title">Browser diagnostics</h2><button id="browser-diagnostics-close" type="button" class="icon-button" aria-label="Close browser diagnostics">×</button></div>
   <p id="browser-diagnostics-status" role="status"></p>
-  <div class="dialog-footer"><button id="browser-diagnostics-clear" type="button" class="text-button">Clear reports</button><button id="browser-diagnostics-send" type="button" class="text-button">Retry sending</button><button id="browser-diagnostics-copy" type="button" class="primary">Copy diagnostics</button></div>
+  <div class="dialog-footer"><button id="browser-diagnostics-clear" type="button" class="text-button">Clear reports</button><button id="browser-diagnostics-send" type="button" class="text-button">Send now</button><button id="browser-diagnostics-copy" type="button" class="primary">Copy diagnostics</button></div>
   <p id="browser-diagnostics-copy-status" role="status"></p>
   <textarea id="browser-diagnostics-text" rows="12" readonly aria-label="Diagnostic reports" spellcheck="false"></textarea>
 </dialog>

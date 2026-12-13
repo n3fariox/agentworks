@@ -120,3 +120,17 @@ test('storage restrictions do not break error reporting or diagnostics',async({p
   await expect(page.locator('#browser-diagnostics-text')).toHaveValue(new RegExp('Cannot set properties of null'));
   await expect(page.locator('#browser-diagnostics-status')).toContainText('Browser storage is unavailable');
 });
+
+test('the send button reports why sending failed, then confirms delivery',async({page})=>{
+  const f=await fixture(page,{offline:true});await fail(page);
+  await expect.poll(()=>f.received.length).toBe(1);
+  await page.locator('#browser-error-open').click();
+  const status=page.locator('#browser-diagnostics-status'),send=page.locator('#browser-diagnostics-send'),note=page.locator('#browser-diagnostics-copy-status');
+  await expect(status).toContainText('0 sent to the server log, 1 waiting to send (last attempt: server answered HTTP 503)');
+  await expect(send).toHaveText('Send 1 now');
+  await send.click();await expect(note).toHaveText('Sent 0 of 1; server answered HTTP 503.');
+  f.online();await send.click();
+  await expect(note).toHaveText('Sent 1 report(s) to the server log.');
+  await expect(status).toContainText('1 sent to the server log, 0 waiting to send.');
+  await expect(send).toHaveText('All sent');await expect(send).toBeDisabled();
+});

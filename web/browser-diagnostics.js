@@ -3,7 +3,7 @@
   'use strict';
   const base=new URL('.',document.currentScript.src),key='agentworks-browser-errors@'+base.pathname;
   const limit=20,actions=[],context={build:document.querySelector('meta[name="agentworks-build"]')?.content||''};
-  let reports=[],storageAvailable=true,sending=false,windowStart=Date.now(),attempts=0;
+  let reports=[],storageAvailable=true,sending=false,windowStart=Date.now(),attempts=0,lastFailure='';
   function clean(value,max=2000){
     return String(value??'')
       .replace(/(https?:\/\/)[^/\s@]+@/g,'$1[redacted]@')
@@ -32,27 +32,30 @@
   function render(){
     const badge=document.getElementById('browser-error-open');if(badge)badge.hidden=!reports.length;
     const summary=document.getElementById('browser-diagnostics-status');
-    if(summary)summary.textContent=`${reports.length} recent error report(s); ${reports.filter(r=>!r.delivered).length} waiting to send. ${storageAvailable?'Reports survive refresh in this tab.':'Browser storage is unavailable; reports are kept only until refresh.'}`;
+    const waiting=reports.filter(r=>!r.delivered).length,sent=reports.length-waiting;
+    if(summary)summary.textContent=`${reports.length} recent error report(s): ${sent} sent to the server log, ${waiting} waiting to send${waiting&&lastFailure?` (last attempt: ${lastFailure})`:''}. ${storageAvailable?'Reports survive refresh in this tab.':'Browser storage is unavailable; reports are kept only until refresh.'}`;
+    const retry=document.getElementById('browser-diagnostics-send');
+    if(retry){retry.disabled=sending||!waiting;retry.textContent=sending?'Sending…':waiting?`Send ${waiting} now`:'All sent';}
     const output=document.getElementById('browser-diagnostics-text');
     if(output)output.value=JSON.stringify({reports},null,2);
   }
   async function flush(){
     if(sending)return;
-    sending=true;
+    sending=true;render();
     try{
       if(Date.now()-windowStart>60000){windowStart=Date.now();attempts=0;}
       let report;
       while((report=reports.find(r=>!r.delivered))){
-        if(attempts++>=10)break;
+        if(attempts++>=10){lastFailure='too many attempts this minute; try again shortly';break;}
         try{
           const {delivered,...body}=report;
           const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);
           let response;
           try{response=await fetch(new URL('api/browser-errors',base),{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),keepalive:true,signal:controller.signal});}
           finally{clearTimeout(timer);}
-          if(!response.ok)break;
-          report.delivered=true;persist();
-        }catch{break;}
+          if(!response.ok){lastFailure=`server answered HTTP ${response.status}`;break;}
+          report.delivered=true;lastFailure='';persist();
+        }catch(error){lastFailure=error?.name==='AbortError'?'request timed out':navigator.onLine===false?'browser is offline':'could not reach the server';break;}
       }
     }finally{sending=false;render();}
   }
@@ -106,7 +109,12 @@
       try{await navigator.clipboard.writeText(output.value);note.textContent='Copied diagnostics.';}
       catch{output.focus();output.select();note.textContent='Select and copy the diagnostics below.';}
     };
-    document.getElementById('browser-diagnostics-send').onclick=()=>void flush();
+    document.getElementById('browser-diagnostics-send').onclick=async()=>{
+      const note=document.getElementById('browser-diagnostics-copy-status'),before=reports.filter(r=>!r.delivered).length;
+      attempts=0;await flush();
+      const left=reports.filter(r=>!r.delivered).length;
+      note.textContent=left?`Sent ${before-left} of ${before}; ${lastFailure||'sending stopped'}.`:`Sent ${before} report(s) to the server log.`;
+    };
     document.getElementById('browser-diagnostics-clear').onclick=()=>{reports=[];actions.length=0;persist();render();};
     render();void flush();
   });
