@@ -5,7 +5,9 @@ import {resolve,extname} from 'node:path';
 const base='http://127.0.0.1:4523';let server;
 test.beforeAll(async()=>{
   server=createServer(async(req,res)=>{
-    const name=req.url==='/'?'index.html':req.url.slice(1);
+    // Session selection adds a query string that must survive document reloads.
+    const {pathname}=new URL(req.url,base);
+    const name=pathname==='/'?'index.html':pathname.slice(1);
     if(!/^[\w.-]+$/.test(name)){res.writeHead(404);res.end();return;}
     try{const data=await readFile(resolve('web',name));res.setHeader('Content-Type',({'.js':'text/javascript','.css':'text/css','.html':'text/html'})[extname(name)]||'text/plain');res.end(data);}catch{res.writeHead(404);res.end();}
   });await new Promise(ok=>server.listen(4523,'127.0.0.1',ok));
@@ -43,6 +45,18 @@ const prompt=page=>page.locator('#prompt');
 const editor=page=>page.locator('#prompt-editor .cm-content');
 const sourceMode=page=>page.addInitScript(()=>localStorage.setItem('agentworks-composer-source','true'));
 const recovery=page=>page.locator('.notice-card').filter({hasText:'History'});
+async function reloadComposer(page){
+  const response=await page.reload();expect(response.status()).toBe(200);
+  await expect(prompt(page)).toBeAttached();
+}
+test('session URL reload preserves the selected session and its draft',async({page})=>{
+  await fixture(page);
+  await page.locator('#sessions .session-item[data-session-id="two"]').click();
+  await editor(page).fill('session two draft');await expect(prompt(page)).toHaveValue('session two draft');
+  await expect(page).toHaveURL(`${base}/?session=two`);
+  await reloadComposer(page);await expect(page.locator('#session-heading-title')).toHaveText('two');
+  await expect(prompt(page)).toHaveValue('session two draft');await expect(editor(page)).toHaveText('session two draft');
+});
 test('Stop restores exact whitespace, retains partial history and waits for deliberate retry',async({page})=>{
   const f=await fixture(page),text='  Original prompt\n\nwith trailing spaces  \n';
   await editor(page).fill(text);await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
@@ -54,9 +68,13 @@ test('Stop restores exact whitespace, retains partial history and waits for deli
   await editor(page).fill('Edited retry');await page.locator('#send').click();expect(f.writes[2].body.requestId).not.toBe(f.writes[0].body.requestId);
 });
 test('completion winning Stop is explicit; replay does not replace edited draft',async({page})=>{
-  await fixture(page,{finishFirst:true});await editor(page).fill('original');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
+  const f=await fixture(page,{finishFirst:true});await editor(page).fill('original');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
   await page.locator('#stop').click();await expect(prompt(page)).toHaveValue('original');await expect(recovery(page)).toContainText('completed while Stop');
-  await editor(page).fill('edited draft');await page.reload();await expect(prompt(page)).toHaveValue('edited draft');
+  await editor(page).fill('edited draft');await expect(prompt(page)).toHaveValue('edited draft');
+  await expect(page).toHaveURL(`${base}/?session=one`);await reloadComposer(page);
+  await expect(page.locator('#messages')).toContainText('Partial answer');await expect(recovery(page)).toContainText('completed while Stop');
+  await expect(prompt(page)).toHaveValue('edited draft');await expect(editor(page)).toHaveText('edited draft');
+  expect(f.writes.filter(w=>w.path.endsWith('/prompt'))).toHaveLength(1);
 });
 test('a newer draft is preserved and recovery swaps it without discarding it',async({page})=>{
   const f=await fixture(page);await editor(page).fill('original');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
@@ -107,7 +125,10 @@ test('a stale cancellation marker in replay cannot recover a prompt from an olde
   // A fresh tab has not acknowledged old recovery markers. The later user event
   // still makes the older marker ineligible to restore anything.
   await page.evaluate(()=>{for(const key of Object.keys(sessionStorage))if(/recovered-stops|stop-recovery/.test(key))sessionStorage.removeItem(key);});
-  await page.reload();await expect(prompt(page)).toHaveValue('');await expect(recovery(page)).toHaveCount(0);
+  await expect(page).toHaveURL(`${base}/?session=one`);await reloadComposer(page);
+  await expect(page.locator('#messages')).toContainText('new prompt');await expect(page.locator('#messages')).toContainText('Partial answer');
+  await expect(prompt(page)).toHaveValue('');await expect(editor(page).locator('.cm-placeholder')).toBeVisible();await expect(recovery(page)).toHaveCount(0);
+  expect(f.writes.filter(w=>w.path.endsWith('/prompt'))).toHaveLength(2);
 });
 test('cancellation failure leaves the prompt and history available for inspection',async({page})=>{
   const f=await fixture(page);await editor(page).fill('original');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');await page.locator('#stop').click();
