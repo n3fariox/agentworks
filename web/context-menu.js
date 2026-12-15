@@ -3,7 +3,7 @@ export function setupContextMenu({resolve,onError}){
   const menu=document.createElement('div');menu.className='context-menu';menu.role='menu';menu.hidden=true;document.body.append(menu);
   let origin=null,focusTarget=null,hold=null,suppressed=null;
   const cancelHold=()=>{if(hold)clearTimeout(hold.timer);hold=null;};
-  function close(restore=false){menu.hidden=true;menu.replaceChildren();if(restore&&focusTarget?.isConnected)focusTarget.focus();origin=null;focusTarget=null;}
+  function close(restore=false){menu.hidden=true;menu.replaceChildren();if(restore&&focusTarget?.isConnected)focusTarget.focus({preventScroll:true});origin=null;focusTarget=null;}
   function open(target,x,y){
     const context=resolve(target);if(!context)return false;
     close();origin=context.origin;focusTarget=context.focus||origin;menu.setAttribute('aria-label',context.label);

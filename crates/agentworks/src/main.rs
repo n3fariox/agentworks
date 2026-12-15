@@ -63,7 +63,9 @@ mod workspace;
 mod worktree_cleanup;
 mod worktrees;
 use agentworks_presentation::chat;
-use agentworks_presentation::markdown::{inline_html, render_markdown_with_marker};
+use agentworks_presentation::markdown::{
+    inline_html, render_markdown_with_marker, render_reply_markdown_with_marker,
+};
 use agentworks_runtime::provider::{cli_provider, installed, key_present, use_api_key};
 use agentworks_session::{SessionData, timeouts};
 use agentworks_workspace::sha256;
@@ -4968,6 +4970,8 @@ async fn file(
 #[derive(Deserialize)]
 struct Markdown {
     text: String,
+    #[serde(default, rename = "replyBlocks")]
+    reply_blocks: bool,
     #[serde(default)]
     user: bool,
     /// Agent messages name their session so its `chat.agent` formatters apply.
@@ -5002,7 +5006,11 @@ fn render_message(app: &App, req: Markdown) -> Value {
         None => req.text,
     };
     let marker = format!("awmermaid-{}", &Uuid::new_v4().simple().to_string()[..16]);
-    json!({"html":render_markdown_with_marker(&text, &marker), "mermaidClass":format!("language-{marker}")})
+    if !req.reply_blocks {
+        return json!({"html":render_markdown_with_marker(&text, &marker), "mermaidClass":format!("language-{marker}")});
+    }
+    let (html, blocks) = render_reply_markdown_with_marker(&text, &marker);
+    json!({"html":html, "blocks":blocks, "replyClass":format!("awreply-{marker}"), "mermaidClass":format!("language-{marker}")})
 }
 async fn markdown(State(app): State<App>, Json(req): Json<Markdown>) -> ApiResult {
     tokio::task::spawn_blocking(move || Json(render_message(&app, req)))

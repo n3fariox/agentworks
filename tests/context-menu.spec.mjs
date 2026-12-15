@@ -25,7 +25,7 @@ test.afterEach(async({page},testInfo)=>{
   if(errors.page.length||errors.console.length)await testInfo.attach('browser-errors',{body:JSON.stringify(errors,null,2),contentType:'application/json'});
   expect(errors.page,'Unexpected browser runtime errors').toEqual([]);
 });
-async function fixture(page,{withProjects=false,targetStatus='idle',targetProvider='demo',targetModelProvider, targetCaps={}}={}){
+async function fixture(page,{withProjects=false,targetStatus='idle',targetProvider='demo',targetModelProvider, targetCaps={},markdown}={}){
   const sessions=[{id:'one',title:'Current session',provider:'demo',cwd:'/repo',status:'idle',hostId:'local'},
     {id:'two',title:'Other session',provider:targetProvider,cwd:'/repo',status:targetStatus,hostId:'local',model:'demo/quick',modelProvider:targetModelProvider,providerCapabilities:targetCaps}];
   const projects=withProjects?[{id:"alpha",name:"Alpha"},{id:"beta",name:"Beta"}]:[];
@@ -35,7 +35,7 @@ async function fixture(page,{withProjects=false,targetStatus='idle',targetProvid
   for(const session of sessions)Object.assign(session,{timeouts:null,effectiveTimeouts:policy});
   const secretData={secrets:[{id:'fixture-secret',name:'Fixture secret',readable:true}],assignments:[]};
   const writes=[];
-  const snapshot=session=>({kind:'snapshot',session,providerCapabilities:session.providerCapabilities||{},events:[{seq:1,kind:'user',data:{text:'Original question'}},{seq:2,kind:'acp',data:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'A useful answer'}}},{seq:3,kind:'turn_end',data:{stopReason:'end_turn'}}],approvals:[],commands:[]});
+  const snapshot=session=>({kind:'snapshot',session,providerCapabilities:session.providerCapabilities||{},events:[{seq:1,kind:'user',data:{text:'Original question'}},{seq:2,kind:'acp',data:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:markdown?.text||'A useful answer'}}},{seq:3,kind:'turn_end',data:{stopReason:'end_turn'}}],approvals:[],commands:[]});
   await page.addInitScript(()=>localStorage.setItem('agentworks-session','one'));
   await page.routeWebSocket('**/api/sessions/*/events',ws=>{
     const id=new URL(ws.url()).pathname.split('/')[3],session=sessions.find(s=>s.id===id);
@@ -86,11 +86,11 @@ async function fixture(page,{withProjects=false,targetStatus='idle',targetProvid
     if(path==='/api/catalog')return json({projects,hosts:[{id:'local',name:'Local'}],locations:[]});
     if(path==='/api/sessions')return json(sessions);
     if(path==='/api/automations')return json([]);
-    if(path==='/api/markdown/batch')return json({results:route.request().postDataJSON().items.map(()=>({html:'<p>A useful answer</p>'}))});
+    if(path==='/api/markdown/batch')return json({results:route.request().postDataJSON().items.map(()=>markdown||({html:'<p>A useful answer</p>'}))});
     const session=sessions.find(s=>path===`/api/sessions/${s.id}`);if(session)return json(snapshot(session));
     return json({});
   });
-  await page.goto(base);await expect(page.locator('#messages')).toContainText('A useful answer');
+  await page.goto(base);await expect(page.locator('#messages')).toContainText(markdown?'First paragraph':'A useful answer');
   return writes;
 }
 const row=page=>page.locator('[data-session-id="two"]');
@@ -136,7 +136,7 @@ test('keyboard menu navigation renames the pressed session',async({page})=>{
   await expect(menu(page).getByRole('menuitem',{name:'Rename session…',exact:true})).toBeFocused();
   await page.keyboard.press('Enter');await expect(page.locator('#rename-dialog')).toBeVisible();
   await page.locator('#rename-title').fill('Other session (renamed)');await page.keyboard.press('Enter');
-  await expect(writes).toHaveLength(1);expect(writes[0]).toMatchObject({path:'/api/sessions/two',method:'PATCH',body:{title:'Other session (renamed)'}});
+  await expect.poll(()=>writes.length).toBe(1);expect(writes[0]).toMatchObject({path:'/api/sessions/two',method:'PATCH',body:{title:'Other session (renamed)'}});
 });
 test('long press opens on mobile, suppresses activation, and movement cancels it',async({page})=>{
   await page.setViewportSize({width:390,height:844});await fixture(page);await page.locator('#session-home').click();
@@ -149,7 +149,7 @@ test('long press opens on mobile, suppresses activation, and movement cancels it
   await row(page).dispatchEvent('pointermove',{pointerType:'touch',pointerId:6,clientX:50,clientY:230});
   await page.waitForTimeout(650);await expect(menu(page)).toBeHidden();
 });
-test('message menu copies source text and quotes while preserving a draft and native text selection',async({page,context})=>{
+test('message menu copies source text and quotes while preserving a draft and selected text',async({page,context})=>{
   await context.grantPermissions(['clipboard-read','clipboard-write']);await fixture(page);
   const message=page.locator('article.message.assistant');
   await message.click({button:'right'});await menu(page).getByRole('menuitem',{name:'Copy message'}).click();
@@ -158,7 +158,116 @@ test('message menu copies source text and quotes while preserving a draft and na
   await expect(page.locator('#prompt')).toHaveValue('Existing draft\n\n> A useful answer\n\n');await expect(page.locator('#prompt-editor .cm-content')).toBeFocused();
   await message.evaluate(node=>{const range=document.createRange();range.selectNodeContents(node.querySelector('.message-body'));getSelection().removeAllRanges();getSelection().addRange(range);});
   const intercepted=await message.evaluate(node=>{const event=new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:100,clientY:100});node.dispatchEvent(event);return event.defaultPrevented;});
+  expect(intercepted).toBe(true);
+  await menu(page).getByRole('menuitem',{name:'Quote selected text',exact:true}).click();
+  await expect(page.locator('#prompt')).toHaveValue('Existing draft\n\n> A useful answer\n\n\n\n> A useful answer\n\n');
+});
+
+test('Markdown blocks quote their source while keeping whole-message actions',async({page,context})=>{
+  await page.setViewportSize({width:1280,height:1200});
+  await context.grantPermissions(['clipboard-read','clipboard-write']);
+  const blocks=['First paragraph with **bold** and `inline`.','| A | B |\n| --- | --- |\n| x | y |','- First item\n  - Nested item','```js\nconst value = 1;\n```'];
+  const replyClass='awreply-awmermaid-0123456789abcdef';
+  const content=['<p>First paragraph with <strong>bold</strong> and <code>inline</code>.</p>','<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>x</td><td>y</td></tr></tbody></table>','<ul><li>First item<ul><li>Nested item</li></ul></li></ul>','<pre><code class="language-js">const value = 1;\n</code></pre>'];
+  await fixture(page,{markdown:{text:blocks.join('\n\n'),blocks,replyClass,html:content.map((html,i)=>`<div class="${replyClass}-${i}">${html}</div>`).join('')}});
+  const message=page.locator('article.message.assistant'),chunks=message.locator('.markdown-reply-block');
+  await expect(chunks).toHaveCount(4);
+  await page.locator('#prompt-editor .cm-content').fill('Existing draft');
+  await chunks.nth(1).locator('td').first().click({button:'right'});
+  await expect(menu(page)).toHaveAttribute('aria-label','Markdown block actions');
+  await menu(page).getByRole('menuitem',{name:'Quote block in reply',exact:true}).click();
+  await expect(page.locator('#prompt')).toHaveValue('Existing draft\n\n'+blocks[1].split('\n').map(line=>'> '+line).join('\n')+'\n\n');
+  for(const [index,target] of [[0,'code'],[2,'li li'],[3,'pre code']]){
+    await page.locator('#prompt-editor .cm-content').fill('');
+    await chunks.nth(index).locator(target).click({button:'right'});
+    await menu(page).getByRole('menuitem',{name:'Quote block in reply',exact:true}).click();
+    await expect(page.locator('#prompt')).toHaveValue(blocks[index].split('\n').map(line=>'> '+line).join('\n')+'\n\n');
+  }
+  await chunks.nth(1).focus();await page.keyboard.press('Shift+F10');
+  await expect(menu(page).getByRole('menuitem',{name:'Copy formatted',exact:true})).toBeFocused();
+  await page.keyboard.press('Escape');await expect(chunks.nth(1)).toBeFocused();
+  await chunks.nth(1).dispatchEvent('pointerdown',{pointerType:'touch',isPrimary:true,button:0,pointerId:8,clientX:200,clientY:200});
+  await expect(menu(page).getByRole('menuitem',{name:'Quote block in reply',exact:true})).toBeVisible();
+  await chunks.nth(1).dispatchEvent('pointerup',{pointerType:'touch',pointerId:8});
+  await menu(page).getByRole('menuitem',{name:'Copy message',exact:true}).click();
+  expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe(blocks.join('\n\n'));
+});
+
+test('selected text quotes just the captured range and keeps copying available',async({page,context})=>{
+  await page.setViewportSize({width:1280,height:1200});
+  await context.grantPermissions(['clipboard-read','clipboard-write']);
+  const replyClass='awreply-awmermaid-0123456789abcdef';
+  await fixture(page,{markdown:{text:'First paragraph with **bold words** and more.',html:`<div class="${replyClass}-0"><p>First paragraph with <strong>bold words</strong> and more.</p></div>`,replyClass,blocks:['First paragraph with **bold words** and more.']}});
+  const body=page.locator('article.message.assistant .message-body');
+  await expect(body.locator('.markdown-reply-block')).toHaveCount(1);
+  await page.locator('#prompt-editor .cm-content').fill('Existing draft');
+  const select=async()=>body.evaluate(node=>{
+    const bold=node.querySelector('strong').firstChild,after=node.querySelector('strong').nextSibling;
+    const range=document.createRange();range.setStart(bold,5);range.setEnd(after,4);
+    getSelection().removeAllRanges();getSelection().addRange(range);
+    node.querySelector('strong').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:400,clientY:300}));
+  });
+  await select();await expect(menu(page)).toHaveAttribute('aria-label','Selected text actions');
+  await expect(menu(page).getByRole('menuitem',{name:'Quote block in reply',exact:true})).toHaveCount(0);
+  await menu(page).getByRole('menuitem',{name:'Quote selected text',exact:true}).click();
+  await expect(page.locator('#prompt')).toHaveValue('Existing draft\n\n> words and\n\n');
+  await select();await menu(page).getByRole('menuitem',{name:'Copy selected text',exact:true}).click();
+  expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe('words and');
+  // A selection spanning two messages keeps the browser's native selection menu.
+  const intercepted=await body.evaluate(node=>{
+    const range=document.createRange();range.setStart(document.querySelector('article.message.user .message-body').firstChild,0);range.setEnd(node.querySelector('strong').firstChild,4);
+    getSelection().removeAllRanges();getSelection().addRange(range);
+    const event=new MouseEvent('contextmenu',{bubbles:true,cancelable:true});node.dispatchEvent(event);return event.defaultPrevented;
+  });
   expect(intercepted).toBe(false);await expect(menu(page)).toBeHidden();
+});
+
+test('list items quote independently including nested content, with keyboard and touch menus',async({page})=>{
+  await page.setViewportSize({width:1280,height:1200});
+  const replyClass='awreply-awmermaid-0123456789abcdef';
+  const sources=['First paragraph','3. Parent **item**\n   - Child item\n     continued here\n4. Sibling','3. Parent **item**\n   - Child item\n     continued here','- Child item\n  continued here','4. Sibling'];
+  const html=`<div class="${replyClass}-0"><p>First paragraph</p></div><div class="${replyClass}-1"><ol start="3"><li class="${replyClass}-2">Parent <strong>item</strong><ul><li class="${replyClass}-3">Child item\ncontinued here</li></ul></li><li class="${replyClass}-4">Sibling</li></ol></div>`;
+  await fixture(page,{markdown:{text:sources[0]+'\n\n'+sources[1],html,replyClass,blocks:sources}});
+  const items=page.locator('article.message.assistant .markdown-reply-item');await expect(items).toHaveCount(3);
+  await page.locator('#prompt-editor .cm-content').fill('Existing draft');
+  await items.nth(0).locator('strong').click({button:'right'});
+  await expect(menu(page)).toHaveAttribute('aria-label','List item actions');
+  await menu(page).getByRole('menuitem',{name:'Quote list item in reply',exact:true}).click();
+  await expect(page.locator('#prompt')).toHaveValue('Existing draft\n\n'+sources[2].split('\n').map(line=>'> '+line).join('\n')+'\n\n');
+  await page.locator('#prompt-editor .cm-content').fill('');
+  await items.nth(1).focus();await page.keyboard.press('Shift+F10');
+  await expect(menu(page).getByRole('menuitem',{name:'Quote list item in reply',exact:true})).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#prompt')).toHaveValue('> - Child item\n>   continued here\n\n');
+  await items.nth(2).dispatchEvent('pointerdown',{pointerType:'touch',isPrimary:true,button:0,pointerId:15,clientX:400,clientY:300});
+  await expect(menu(page).getByRole('menuitem',{name:'Quote list item in reply',exact:true})).toBeVisible();
+  await items.nth(2).dispatchEvent('pointerup',{pointerType:'touch',pointerId:15});
+  await menu(page).getByRole('menuitem',{name:'Quote list item in reply',exact:true}).click();
+  await expect(page.locator('#prompt')).toHaveValue('> - Child item\n>   continued here\n\n\n\n> 4. Sibling\n\n');
+});
+
+test('table menu copies readable padded columns using visible text',async({page,context})=>{
+  await page.setViewportSize({width:1280,height:1200});
+  await context.grantPermissions(['clipboard-read','clipboard-write']);
+  const replyClass='awreply-awmermaid-0123456789abcdef';
+  const html=`<div class="${replyClass}-0"><p>First paragraph</p></div><div class="${replyClass}-1"><table><thead><tr><th>Name</th><th align="right">Count</th></tr></thead><tbody><tr><td><strong>Longer name</strong></td><td>2</td></tr><tr><td><code>a|b</code></td><td>100</td></tr><tr><td></td><td>0</td></tr></tbody></table></div>`;
+  await fixture(page,{markdown:{text:'First paragraph\n\n| Name | Count |\n| --- | ---: |\n| **Longer name** | 2 |',html,replyClass,blocks:['First paragraph','table source']}});
+  const blocks=page.locator('article.message.assistant .markdown-reply-block');
+  await expect(blocks).toHaveCount(2);
+  await page.locator('#prompt-editor .cm-content').fill('Keep my draft');
+  await blocks.nth(0).click({button:'right'});
+  await expect(menu(page).getByRole('menuitem',{name:'Copy formatted',exact:true})).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await blocks.nth(1).locator('td code').click({button:'right'});
+  await menu(page).getByRole('menuitem',{name:'Copy formatted',exact:true}).click();
+  expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe([
+    '| Name        | Count |',
+    '| ----------- | ----: |',
+    '| Longer name |     2 |',
+    '| a\\|b        |   100 |',
+    '|             |     0 |',
+  ].join('\n'));
+  await expect(page.locator('#prompt')).toHaveValue('Keep my draft');
 });
 
 test('touch messages offer quoting, links retain native context menus, and outside press dismisses',async({page})=>{

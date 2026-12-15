@@ -750,3 +750,12 @@ body[data-code-theme=github-light] .source-line::before{color:#6e7781}
 /* Negotiated ACP version forms a second segment of the harness pill. */
 .provider-name{padding:4px 8px}.provider-protocol{padding:4px 7px;border-left:1px solid #483d56;background:#302839;font-size:10px;font-variant-numeric:tabular-nums;white-space:nowrap}
 @media(max-width:650px){.session-meta .provider-name{padding:0}.session-meta .provider-protocol{margin-left:5px;padding:0 5px;background:none}}
+
+/* Block boundaries are visible without changing Markdown layout. */
+.markdown-reply-block{border-radius:4px;outline-offset:4px}
+.markdown-reply-block:hover:not(:has(.markdown-reply-item:hover)),.markdown-reply-block:focus-visible{outline:1px solid var(--border);background:#ffffff04}
+.markdown>.markdown-reply-block:first-child>:first-child{margin-top:0}
+.markdown>.markdown-reply-block:last-child>:last-child{margin-bottom:0}
+
+.markdown-reply-item{border-radius:4px;outline-offset:3px}
+.markdown-reply-item:hover:not(:has(.markdown-reply-item:hover)),.markdown-reply-item:focus-visible{outline:1px solid var(--border);background:#ffffff04}

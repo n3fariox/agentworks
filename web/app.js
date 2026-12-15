@@ -1607,7 +1607,7 @@ function updateUserMarkdown(message,body){
     try{
       const result=await renderMarkdown({text,user:true,...(sessionId?{sessionId}:{})});
       if(body.dataset.source!==text||body.dataset.format!==format||active?.id!==sessionId)return;
-      message.html=result.html;body.innerHTML=result.html;body.classList.add('markdown');decorateMarkdown(body,message.referenceCwd?message.referenceCwd.replace(/\/$/,'')+'/':'');enhanceMermaid(body,result.mermaidClass);display.enhance(body,message.id);
+      message.html=result.html;body.innerHTML=result.html;body.classList.add('markdown');decorateReplyBlocks(body,result);decorateMarkdown(body,message.referenceCwd?message.referenceCwd.replace(/\/$/,'')+'/':'');enhanceMermaid(body,result.mermaidClass);display.enhance(body,message.id);
     }catch{/* The original text stays readable if rendering is unavailable. */}
   },200);
 }
@@ -1619,7 +1619,7 @@ const MARKDOWN_BATCH_ITEMS=200,MARKDOWN_BATCH_BYTES=96*1024,utf8=new TextEncoder
 // the queue waits briefly for the rest of them; that is small beside a round trip.
 const MARKDOWN_COALESCE_MS=20;
 function renderMarkdown(request){
-  return new Promise((resolve,reject)=>{markdownQueue.push({request,resolve,reject});markdownFlush??=setTimeout(flushMarkdown,MARKDOWN_COALESCE_MS);});
+  return new Promise((resolve,reject)=>{markdownQueue.push({request:{...request,replyBlocks:true},resolve,reject});markdownFlush??=setTimeout(flushMarkdown,MARKDOWN_COALESCE_MS);});
 }
 function flushMarkdown(){
   markdownFlush=null;const pending=markdownQueue.splice(0);
@@ -1637,6 +1637,44 @@ function flushMarkdown(){
       error=>batch.forEach(b=>b.reject(error)));
   }
 }
+// Attach source strings only to wrappers authenticated by the renderer's random
+// class. Keep this on the DOM so a streaming update cannot change an open quote.
+function decorateReplyBlocks(body,result){
+  if(!/^awreply-awmermaid-[a-f0-9]{16}$/.test(result.replyClass||'')||!Array.isArray(result.blocks))return;
+  result.blocks.forEach((source,index)=>{
+    const block=body.querySelector('.'+result.replyClass+'-'+index);
+    if(!block||typeof source!=='string'||!source)return;
+    const item=block.tagName==='LI';
+    block.replyMarkdown=source;block.classList.add(item?'markdown-reply-item':'markdown-reply-block');
+    block.tabIndex=0;block.title='Right-click or long-press to quote this '+(item?'list item':'block');
+  });
+}
+// Copy visible cell text as a Markdown table with padded, readable columns.
+function formatTableForCopy(table){
+  const rows=[...table.rows].map(row=>[...row.cells].map(cell=>
+    (cell.innerText||cell.textContent).replace(/\s+/g,' ').trim().replace(/\|/g,'\\|')
+  ));
+  if(!rows.length)return '';
+  const columns=Math.max(...rows.map(row=>row.length));
+  const align=Array.from({length:columns},(_,i)=>table.rows[0].cells[i]?.align||table.rows[0].cells[i]?.style.textAlign||'');
+  const width=text=>[...text].length;
+  const widths=align.map((alignment,i)=>Math.max(3+(alignment==='center'?2:alignment?1:0),...rows.map(row=>width(row[i]||''))));
+  const line=row=>'| '+widths.map((size,i)=>{
+    const text=row[i]||'',space=size-width(text);
+    const left=align[i]==='right'?space:align[i]==='center'?Math.floor(space/2):0;
+    return ' '.repeat(left)+text+' '.repeat(space-left);
+  }).join(' | ')+' |';
+  const separator='| '+widths.map((size,i)=>{
+    const left=['left','center'].includes(align[i]),right=['right','center'].includes(align[i]);
+    return (left?':':'')+'-'.repeat(size-Number(left)-Number(right))+(right?':':'');
+  }).join(' | ')+' |';
+  return [line(rows[0]),separator,...rows.slice(1).map(line)].join('\n');
+}
+function quoteInReply(text){
+  const quote=text.split('\n').map(line=>'> '+line).join('\n');
+  const prompt=$('prompt');prompt.value=(prompt.value?prompt.value+'\n\n':'')+quote+'\n\n';
+  prompt.dispatchEvent(new Event('input'));prompt.focus();
+}
 function updateMarkdown(message,body){
   if(body.dataset.source===message.text)return;
   body.dataset.source=message.text;
@@ -1649,7 +1687,7 @@ function updateMarkdown(message,body){
     try{
       // Agent messages name their session so its chat.agent formatters apply; inbox deliveries don't.
       const result=await renderMarkdown({text,...(message.inboxDelivery||!active?{}:{sessionId:active.id})});
-      message.html=result.html;body.innerHTML=result.html;body.classList.add('markdown');decorateMarkdown(body,message.referenceCwd?message.referenceCwd.replace(/\/$/,'')+'/':'');enhanceMermaid(body,result.mermaidClass);display.enhance(body,message.id);
+      message.html=result.html;body.innerHTML=result.html;body.classList.add('markdown');decorateReplyBlocks(body,result);decorateMarkdown(body,message.referenceCwd?message.referenceCwd.replace(/\/$/,'')+'/':'');enhanceMermaid(body,result.mermaidClass);display.enhance(body,message.id);
     }catch{body.textContent=message.text;}finally{
       message.markdownPending=false;
       if(text!==message.text){delete body.dataset.source;updateMarkdown(message,body);}
@@ -2684,6 +2722,19 @@ async function removeRetainedWorktree(session){
 $('archive-session').onclick=()=>archiveSession(active);
 $('fork-session').onclick=()=>openFork();
 setupContextMenu({onError:message=>toast(message),resolve(target){
+  const selection=window.getSelection(),selectedText=selection?.toString();
+  if(selectedText&&target.closest('#messages article.message')){
+    const node=target.closest('#messages article.message'),body=node?.querySelector('.message-body');
+    const range=selection.rangeCount===1?selection.getRangeAt(0):null;
+    if(body&&range&&body.contains(range.startContainer)&&body.contains(range.endContainer)&&selectedText.trim()){
+      // Capture before the menu takes focus or a streaming render replaces the DOM.
+      return {origin:node,focus:target.closest('.markdown-reply-item,.markdown-reply-block')||node,label:'Selected text actions',actions:[
+        {label:'Quote selected text',run:()=>quoteInReply(selectedText)},
+        {label:'Copy selected text',run:async()=>{if(!await display.copy(selectedText))throw new Error('Could not copy the selected text.');toast('Selected text copied.','success');}},
+      ]};
+    }
+    return null;
+  }
   const githubContext=workspace?.githubContext(target);if(githubContext)return githubContext;
   if(target.closest('a[href]'))return null;
   const row=target.closest('.session-item');
@@ -2715,17 +2766,18 @@ setupContextMenu({onError:message=>toast(message),resolve(target){
       {label:'Delete project…',danger:true,run:()=>openProjectRemove('delete',project)},
     ]};
   }
-  if(target.closest('a,button,input,textarea,select,img,pre,code')||window.getSelection()?.toString())return null;
+  const block=target.closest('.markdown-reply-block'),item=target.closest('.markdown-reply-item');
+  if(target.closest('a,button,input,textarea,select,img')||(!block&&target.closest('pre,code')))return null;
   const node=target.closest('#messages article.message');
   const message=node&&transcript.find(m=>m.id===node.dataset.messageId);
   if(!message?.text)return null;
-  return {origin:node,label:'Message actions',actions:[
+  const table=target.closest('table')||block?.querySelector(':scope > table');
+  return {origin:item||block||node,label:item?'List item actions':block?'Markdown block actions':'Message actions',actions:[
+    ...(item?.replyMarkdown?[{label:'Quote list item in reply',run:()=>quoteInReply(item.replyMarkdown)}]:[]),
+    ...(table?[{label:'Copy formatted',run:async()=>{if(!await display.copy(formatTableForCopy(table)))throw new Error('Could not copy the table. Select its text and copy manually.');toast('Formatted table copied.','success');}}]:[]),
+    ...(block?.replyMarkdown?[{label:'Quote block in reply',run:()=>quoteInReply(block.replyMarkdown)}]:[]),
     {label:'Copy message',run:async()=>{if(!await display.copy(message.text))throw new Error('Could not copy the message. Select its text and copy manually.');toast('Message copied.','success');}},
-    {label:'Quote in reply',run:()=>{
-      const quote=message.text.split('\n').map(line=>'> '+line).join('\n');
-      const prompt=$('prompt');prompt.value=(prompt.value?prompt.value+'\n\n':'')+quote+'\n\n';
-      prompt.dispatchEvent(new Event('input'));prompt.focus();
-    }},
+    {label:'Quote in reply',run:()=>quoteInReply(message.text)},
   ]};
 }});
 function sessionActionStatus(session){return active?.id===session.id?status:session.status;}
