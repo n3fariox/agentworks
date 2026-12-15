@@ -147,7 +147,7 @@ for(const mobile of [false,true])test(`diff browser ${mobile?'mobile':'desktop'}
   await expect(page.locator('#session-state')).toHaveText('Ready');await page.locator('#prompt-editor .cm-content').fill('Keep diff draft');const before=sockets;
   if(mobile)await page.locator('#session-more').click();
   await page.getByRole('button',{name:'Diff',exact:true}).click();await expect(page.locator('#diff-status')).toContainText('changed file');
-  await expect(page.locator('#diff-stats')).toContainText('+9');await expect(page.locator('#diff-stats')).toContainText('-8');
+  await expect(page.locator('#diff-stats')).toContainText('+11');await expect(page.locator('#diff-stats')).toContainText('-10');
   await expect(page.locator('#diff-files li').filter({has:page.locator('button[data-path="both.txt"]')}).locator('.diff-file-stats')).toHaveText('+1-1');
   await expect(page.locator('#diff-files li').filter({has:page.locator('button[data-path="binary.dat"]')}).locator('.diff-file-stats')).toHaveText('bin');
   await expect(page.locator('#diff-context')).toContainText(nested);await page.locator('#diff-files button').filter({hasText:/^both.txt$/}).click();
@@ -177,6 +177,7 @@ for(const mobile of [false,true])test(`diff browser ${mobile?'mobile':'desktop'}
   await expect(page.locator('#diff-other-unstaged')).toBeHidden();
   await stagedGroup.locator('button[data-path="staged.txt"]').click();
   await expect(page.locator('#diff-patch')).toContainText('+staged only');
+  await expect(page.locator('#diff-stats')).toContainText('+11');await expect(page.locator('#diff-stats')).toContainText('-10');
   await page.locator('#diff-files button[data-path="both.txt"]').click();
   await expect(page.locator('#diff-comparison')).toContainText('Index → current worktree (unstaged only)');
   await expect(page.locator('#diff-patch')).toContainText('-staged version');
@@ -301,6 +302,96 @@ test('mobile tree compacts folder chains and scrolls wide paths locally',async({
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   await tree.locator('button').click();
   await expect(tree.locator('button')).toHaveAttribute('aria-current','true');
+});
+
+test('staged-only changes contribute to total diff stats when unstaged is empty',async({page})=>{
+  await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),session.id);
+  await page.route('**/api/sessions/*/diff?**',route=>route.fulfill({json:{
+    context:{cwd:nested},mode:'unstaged',bases:[],
+    files:[],stats:{added:0,removed:0,files:{}},
+    unstaged:{files:[],stats:{added:0,removed:0,files:{}}},
+    staged:{files:['only-staged.js'],stats:{added:7,removed:3,files:{'only-staged.js':{added:7,removed:3}}}},
+    untracked:{files:[]},patch:null,
+  }}));
+  await page.goto(base);await expect(page.locator('#session-state')).toHaveText('Ready');
+  await page.getByRole('button',{name:'Diff',exact:true}).click();
+  await expect(page.locator('#diff-status')).toHaveText('1 changed file(s)');
+  await expect(page.locator('#diff-stats')).toContainText('+7');
+  await expect(page.locator('#diff-stats')).toContainText('-3');
+});
+
+test('desktop diff file sidebar can be resized, persisted, reset, and hidden on narrow viewports',async({page})=>{
+  await page.setViewportSize({width:1400,height:900});
+  await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),session.id);
+  await page.goto(base);await expect(page.locator('#session-state')).toHaveText('Ready');
+  await page.getByRole('button',{name:'Diff',exact:true}).click();
+  const sidebar=page.locator('#diff-file-label'),handle=page.locator('#diff-sidebar-resize');
+  await expect(handle).toBeVisible();
+  const before=(await sidebar.boundingBox()).width,box=await handle.boundingBox();
+  await page.mouse.move(box.x+box.width/2,box.y+120);await page.mouse.down();await page.mouse.move(box.x+box.width/2+150,box.y+120,{steps:5});await page.mouse.up();
+  const wider=(await sidebar.boundingBox()).width;expect(wider).toBeGreaterThan(before+120);
+  await page.reload();await expect(page.locator('#session-state')).toHaveText('Ready');
+  await expect(sidebar).toBeVisible();
+  expect(Math.abs((await sidebar.boundingBox()).width-wider)).toBeLessThan(2);
+  await handle.focus();await page.keyboard.press('ArrowLeft');expect((await sidebar.boundingBox()).width).toBeLessThan(wider);
+  await handle.dblclick();expect(Math.abs((await sidebar.boundingBox()).width-before)).toBeLessThan(2);
+  await page.setViewportSize({width:900,height:900});
+  await expect(handle).toBeHidden();
+});
+
+test('long paths keep per-file diff stats non-overlapping and sticky across horizontal scroll',async({page})=>{
+  await page.setViewportSize({width:1400,height:900});
+  const longUnstaged='src/features/review/components/deeply-nested-directory/VeryLongFileNameForHorizontalScrollingTesting.js';
+  const longStaged='src/features/review/components/deeply-nested-directory/AnotherVeryLongStagedPathForHorizontalScrollingTesting.js';
+  await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),session.id);
+  await page.route('**/api/sessions/*/diff?**',route=>route.fulfill({json:{
+    context:{cwd:nested},mode:'unstaged',bases:[],
+    files:[longUnstaged,'short.js'],
+    stats:{added:16,removed:4,files:{[longUnstaged]:{added:15,removed:4},'short.js':{added:1,removed:0}}},
+    unstaged:{files:[longUnstaged,'short.js'],stats:{added:16,removed:4,files:{[longUnstaged]:{added:15,removed:4},'short.js':{added:1,removed:0}}}},
+    staged:{files:[longStaged,'short-staged.js'],stats:{added:14,removed:3,files:{[longStaged]:{added:12,removed:3},'short-staged.js':{added:2,removed:0}}}},
+    untracked:{files:[]},patch:null,
+  }}));
+  await page.goto(base);await expect(page.locator('#session-state')).toHaveText('Ready');
+  await page.getByRole('button',{name:'Diff',exact:true}).click();
+
+  for(const [scrollerSel,path] of [['#diff-files',longUnstaged],['#diff-other-staged',longStaged]]){
+    const scroller=page.locator(scrollerSel);
+    const btn=scroller.locator(`button[data-path="${path}"]`);
+    const row=scroller.locator('.diff-file-row').filter({has:page.locator(`button[data-path="${path}"]`)});
+    const stats=row.locator('.diff-file-stats');
+    await expect(stats).toBeVisible();
+    // Button never shrinks below its text width, so text never overflows behind the badge.
+    expect(await btn.evaluate(n=>n.scrollWidth<=n.clientWidth+1)).toBe(true);
+    expect(await stats.evaluate(n=>getComputedStyle(n).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
+    expect(await scroller.evaluate(n=>n.scrollWidth>n.clientWidth)).toBe(true);
+    const initialRight=await stats.evaluate(n=>n.getBoundingClientRect().right);
+    const scrollerRight=await scroller.evaluate(n=>n.getBoundingClientRect().right);
+    expect(Math.abs(initialRight-scrollerRight)).toBeLessThanOrEqual(2);
+    await scroller.evaluate(n=>{n.scrollLeft=120;});
+    expect(await scroller.evaluate(n=>n.scrollLeft)).toBeGreaterThan(0);
+    const midRight=await stats.evaluate(n=>n.getBoundingClientRect().right);
+    expect(Math.abs(midRight-scrollerRight)).toBeLessThanOrEqual(2);
+    await scroller.evaluate(n=>{n.scrollLeft=n.scrollWidth;});
+    const endBoxes=await row.evaluate(r=>({
+      btn:r.querySelector('button').getBoundingClientRect(),
+      stats:r.querySelector('.diff-file-stats').getBoundingClientRect(),
+    }));
+    expect(endBoxes.btn.right).toBeLessThanOrEqual(endBoxes.stats.left);
+  }
+  await page.setViewportSize({width:390,height:844});
+  for(const [scrollerSel,path] of [['#diff-files',longUnstaged],['#diff-other-staged',longStaged]]){
+    const scroller=page.locator(scrollerSel);
+    const row=scroller.locator('.diff-file-row').filter({has:page.locator(`button[data-path="${path}"]`)});
+    const stats=row.locator('.diff-file-stats');
+    expect(await stats.evaluate(n=>getComputedStyle(n).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
+    await scroller.evaluate(n=>{n.scrollLeft=n.scrollWidth;});
+    const endBoxes=await row.evaluate(r=>({
+      btn:r.querySelector('button').getBoundingClientRect(),
+      stats:r.querySelector('.diff-file-stats').getBoundingClientRect(),
+    }));
+    expect(endBoxes.btn.right).toBeLessThanOrEqual(endBoxes.stats.left);
+  }
 });
 
 test('remote session diff routes through the worker and renders in the UI',async({page})=>{
