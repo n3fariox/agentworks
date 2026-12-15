@@ -1,9 +1,11 @@
 // Session diff, shown as the Diff tab of the side panel. show(session) loads it
 // for that session; hide() drops any in-flight response.
 import {languageForPath} from './display-preferences.js';
+import {setupResize} from './resize-handle.js';
 export function setupDiff({api,root,enhanceBlocks}) {
   root.innerHTML=`<div class="diff-shell">
     <nav id="diff-file-label" class="diff-sidebar" aria-label="Changed files">
+      <div id="diff-sidebar-resize" role="separator" aria-orientation="vertical" aria-label="Resize changed files panel" aria-controls="diff-file-label" tabindex="0" title="Drag to resize · double-click to reset"></div>
       <div class="diff-sidebar-head">
         <h3>Changed files</h3>
         <div class="diff-summary"><p id="diff-status" role="status"></p><p id="diff-stats" class="diff-stats" aria-label="Diff statistics"></p></div>
@@ -30,6 +32,7 @@ export function setupDiff({api,root,enhanceBlocks}) {
     </div>
   </div>`;
   const $=id=>document.getElementById(id);
+  setupResize({handle:$('diff-sidebar-resize'),target:root.querySelector('.diff-shell'),panel:$('diff-file-label'),variable:'--diff-sidebar-width',key:'agentworks-diff-sidebar-width',min:180,max:760,initial:270});
   let sessionId=null,generation=0,shown=false,selectedFile=null,workingMode='unstaged';
   const collapsed=new Set();
   function revisionOptions(kind,values){
@@ -118,6 +121,12 @@ export function setupDiff({api,root,enhanceBlocks}) {
     if(data.mode==='branch')return `Merge base ${data.mergeBase} → HEAD ${data.to} (selected base: ${data.base||'main'} = ${data.resolvedBase})`;
     return `${data.rootCommit?'Empty tree':`First parent ${data.from}`} → commit ${data.to}`;
   }
+  function workingStats(data,unstaged){
+    const parts=[unstaged.stats||(data.mode==='unstaged'?data.stats:null),data.staged?.stats||(data.mode==='staged'?data.stats:null)]
+      .filter(stat=>stat&&typeof stat.added==='number'&&typeof stat.removed==='number');
+    if(!parts.length)return null;
+    return parts.reduce((sum,stat)=>({added:sum.added+stat.added,removed:sum.removed+stat.removed}),{added:0,removed:0});
+  }
   async function load(file,mode){
     if(!sessionId)return;
     if(mode)workingMode=mode;
@@ -135,9 +144,10 @@ export function setupDiff({api,root,enhanceBlocks}) {
       const unstaged=data.unstaged||{files:data.mode==='unstaged'?data.files:[]};
       const count=working?new Set([...unstaged.files,...(data.staged?.files||[])]).size:data.files.length;
       $('diff-status').textContent=count?`${count} changed file(s)`:'No changes in this comparison.';
-      if(data.files.length&&data.stats&&typeof data.stats.added==='number'&&typeof data.stats.removed==='number'){
+      const stats=working?(count?workingStats(data,unstaged):null):(data.files.length?data.stats:null);
+      if(stats&&typeof stats.added==='number'&&typeof stats.removed==='number'){
         const label=document.createElement('span');label.className='diff-stats-label';label.textContent='Stats';
-        $('diff-stats').replaceChildren(label,statBadge(data.stats,true));
+        $('diff-stats').replaceChildren(label,statBadge(stats,true));
       }
       $('diff-comparison').textContent=comparisonLabel(data);
       revisionOptions('base',(data.bases||[]).map(revision=>({revision,title:revision})));
