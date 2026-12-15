@@ -774,6 +774,12 @@ impl crate::worktrees::Context for WorkspaceContext {
     fn git_settings(&self) -> agentworks_workspace::config::Settings {
         self.git.clone()
     }
+    fn cow_disabled(&self) -> bool {
+        HOST_ENVIRONMENT
+            .get()
+            .and_then(|env| env.get(agentworks_workspace::config::DISABLE_COW_ENV))
+            .is_some_and(|v| agentworks_workspace::config::cow_disabled_value(Some(v)))
+    }
     fn safe_error(&self, message: &str) -> String {
         crate::provider::safe_error(message)
     }

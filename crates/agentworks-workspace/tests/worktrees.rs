@@ -15,6 +15,7 @@ struct Fixture {
     repo: PathBuf,
     reservations: AtomicUsize,
     reject_reservation: bool,
+    cow_disabled: bool,
     settings: agentworks_workspace::config::Settings,
 }
 
@@ -31,6 +32,7 @@ impl Fixture {
             repo,
             reservations: AtomicUsize::new(0),
             reject_reservation: false,
+            cow_disabled: false,
             settings: Default::default(),
         };
         fixture.git(&["init", "-b", "main"]);
@@ -94,6 +96,9 @@ impl Context for Fixture {
     fn git_settings(&self) -> agentworks_workspace::config::Settings {
         self.settings.clone()
     }
+    fn cow_disabled(&self) -> bool {
+        self.cow_disabled
+    }
     fn roots(&self) -> Vec<PathBuf> {
         vec![self.root.clone()]
     }
@@ -120,9 +125,8 @@ impl Context for Fixture {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn assert_lfs_cow_sharing(owned: &cleanup::Owned) {
-    use std::os::unix::fs::MetadataExt;
     if owned.population.as_deref() != Some("cow") {
         return;
     }
@@ -132,28 +136,39 @@ fn assert_lfs_cow_sharing(owned: &cleanup::Owned) {
         .join(&owned.base_commit)
         .join("asset.bin");
     let target = owned.path.join("asset.bin");
-    assert_ne!(
-        std::fs::metadata(&template).unwrap().ino(),
-        std::fs::metadata(&target).unwrap().ino()
-    );
-    for file in [&template, &target] {
-        std::fs::File::open(file).unwrap().sync_all().unwrap();
-    }
-    if let Ok(extents) = Command::new("filefrag")
-        .arg("-v")
-        .arg(&template)
-        .arg(&target)
-        .output()
+    #[cfg(unix)]
     {
-        assert!(extents.status.success());
-        assert!(
-            String::from_utf8_lossy(&extents.stdout)
-                .matches("shared")
-                .count()
-                >= 2,
-            "Hydrated LFS template and checkout must share physical blocks: {}",
-            String::from_utf8_lossy(&extents.stdout)
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            std::fs::metadata(&template).unwrap().ino(),
+            std::fs::metadata(&target).unwrap().ino()
         );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for file in [&template, &target] {
+            std::fs::File::open(file).unwrap().sync_all().unwrap();
+        }
+        if let Ok(extents) = Command::new("filefrag")
+            .arg("-v")
+            .arg(&template)
+            .arg(&target)
+            .output()
+        {
+            assert!(extents.status.success());
+            assert!(
+                String::from_utf8_lossy(&extents.stdout)
+                    .matches("shared")
+                    .count()
+                    >= 2,
+                "Hydrated LFS template and checkout must share physical blocks: {}",
+                String::from_utf8_lossy(&extents.stdout)
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(template.is_file() && target.is_file());
     }
 }
 
@@ -245,7 +260,7 @@ async fn lfs_checkout(copy: agentworks_workspace::config::CopyMode) {
     };
     let mut owned = owned.unwrap();
     assert_eq!(std::fs::read(path.join("asset.bin")).unwrap(), content);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     assert_lfs_cow_sharing(&owned);
     let inspection = cleanup::inspect_in(&fixture, Some(owned.clone())).await;
     assert!(!inspection.dirty.unwrap().any());
@@ -256,7 +271,7 @@ async fn lfs_checkout(copy: agentworks_workspace::config::CopyMode) {
     cleanup::restore_in(&fixture, &owned).await.unwrap();
     owned.removed = None;
     assert_eq!(std::fs::read(path.join("asset.bin")).unwrap(), content);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     assert_lfs_cow_sharing(&owned);
     assert!(
         !cleanup::inspect_in(&fixture, Some(owned.clone()))
@@ -285,7 +300,7 @@ async fn plain_worktree_hydrates_lfs_on_create_and_restore() {
     lfs_checkout(agentworks_workspace::config::CopyMode::Plain).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[tokio::test]
 async fn cow_worktree_hydrates_lfs_on_create_and_restore() {
     lfs_checkout(agentworks_workspace::config::CopyMode::RequireCow).await;
@@ -539,11 +554,10 @@ async fn repository_config_roundtrips_other_sections_and_refuses_stale_writes() 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[tokio::test]
 async fn cow_checkout_is_clean_isolated_and_restorable_with_a_dirty_source() {
     use agentworks_workspace::config::CopyMode;
-    use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new_in(std::env::current_dir().unwrap().join("target"));
     fixture.settings.copy = CopyMode::RequireCow;
     fixture.settings.share = vec!["build".into()];
@@ -598,28 +612,35 @@ async fn cow_checkout_is_clean_isolated_and_restorable_with_a_dirty_source() {
         .join("v2")
         .join(&owned.base_commit)
         .join("large.bin");
-    std::fs::File::open(&template_file)
-        .unwrap()
-        .sync_all()
-        .unwrap();
-    std::fs::File::open(path.join("large.bin"))
-        .unwrap()
-        .sync_all()
-        .unwrap();
-    if let Ok(extents) = Command::new("filefrag")
-        .arg("-v")
-        .arg(&template_file)
-        .arg(path.join("large.bin"))
-        .output()
+    #[cfg(target_os = "linux")]
     {
-        assert!(extents.status.success());
-        assert!(
-            String::from_utf8_lossy(&extents.stdout)
-                .matches("shared")
-                .count()
-                >= 2,
-            "Template and actual checkout must retain physically shared blocks after Git index setup"
-        );
+        std::fs::File::open(&template_file)
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        std::fs::File::open(path.join("large.bin"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        if let Ok(extents) = Command::new("filefrag")
+            .arg("-v")
+            .arg(&template_file)
+            .arg(path.join("large.bin"))
+            .output()
+        {
+            assert!(extents.status.success());
+            assert!(
+                String::from_utf8_lossy(&extents.stdout)
+                    .matches("shared")
+                    .count()
+                    >= 2,
+                "Template and actual checkout must retain physically shared blocks after Git index setup"
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(template_file.is_file());
     }
 
     assert_eq!(
@@ -630,12 +651,16 @@ async fn cow_checkout_is_clean_isolated_and_restorable_with_a_dirty_source() {
         std::fs::read(path.join("build/cache")).unwrap(),
         vec![42; 8192]
     );
-    assert_ne!(
-        std::fs::metadata(path.join("large.bin")).unwrap().ino(),
-        std::fs::metadata(fixture.repo.join("large.bin"))
-            .unwrap()
-            .ino()
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            std::fs::metadata(path.join("large.bin")).unwrap().ino(),
+            std::fs::metadata(fixture.repo.join("large.bin"))
+                .unwrap()
+                .ino()
+        );
+    }
     let inspection = cleanup::inspect_in(&fixture, Some(owned.clone())).await;
     assert!(!inspection.dirty.unwrap().any());
     assert_eq!(
@@ -771,6 +796,34 @@ async fn prefer_cow_falls_back_and_require_cow_refuses_unsupported_checkout_feat
     assert!(
         output.stdout.is_empty(),
         "Unsupported CoW must not register a branch"
+    );
+}
+
+#[tokio::test]
+async fn host_cow_disable_forces_plain_checkout_even_under_require_cow() {
+    use agentworks_workspace::config::CopyMode;
+    let mut fixture = Fixture::new();
+    fixture.settings.copy = CopyMode::RequireCow;
+    fixture.cow_disabled = true;
+    let (path, owned) = worktrees::prepare_in(
+        &fixture,
+        Some(&fixture.workspace()),
+        Policy::default(),
+        false,
+        fixture.repo.clone(),
+        Some("creation"),
+    )
+    .await
+    .unwrap();
+    let owned = owned.unwrap();
+    assert_eq!(
+        owned.population.as_deref(),
+        Some("plain: disabled by AGENTWORKS_DISABLE_COW")
+    );
+    assert!(!owned.common_dir.join("agentworks-cow").exists());
+    assert_eq!(
+        std::fs::read_to_string(path.join("tracked.txt")).unwrap(),
+        "committed\n"
     );
 }
 

@@ -9,6 +9,15 @@ use std::{
 
 pub const CONFIG_PATH: &str = ".agentworks/config.toml";
 pub const CONFIG_LIMIT: usize = 64 * 1024;
+pub const DISABLE_COW_ENV: &str = "AGENTWORKS_DISABLE_COW";
+
+/// Returns true when `AGENTWORKS_DISABLE_COW` requests disabling CoW (`1` or `true`).
+pub fn cow_disabled_value(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -188,7 +197,7 @@ pub fn read(app: &(impl Context + ?Sized), top: &Path) -> Result<String, Error> 
     let path = config_path(app, top)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);

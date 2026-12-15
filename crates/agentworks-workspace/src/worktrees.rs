@@ -53,6 +53,9 @@ pub trait Context: Sync {
     fn git_settings(&self) -> crate::config::Settings {
         crate::config::Settings::default()
     }
+    fn cow_disabled(&self) -> bool {
+        false
+    }
     fn roots(&self) -> Vec<PathBuf>;
     fn checked(&self, path: &str) -> Result<PathBuf, Error>;
     /// Reserve a creation durably before any filesystem mutation.
