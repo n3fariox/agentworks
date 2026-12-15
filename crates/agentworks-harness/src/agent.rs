@@ -543,7 +543,10 @@ impl Agent {
     /// and no background tasks of its own.
     fn child(&self) -> Agent {
         let mut child = Agent::build(self.model.clone(), self.tools.without_tasks(), false);
-        child.system = SUBAGENT_PROMPT.to_owned();
+        child.system = format!(
+            "{SUBAGENT_PROMPT}\n\nWorking directory: {}",
+            self.tools.cwd().display()
+        );
         child.effort = self.effort;
         child.max_steps = 40;
         child
@@ -1106,8 +1109,17 @@ mod tests {
             if call_id == "d" && output == "it is in etc/app.toml")
         );
         let seen = model.seen.lock().unwrap();
-        // The subagent saw only its own task.
+        // The subagent saw only its own task and knows its working directory.
         assert!(matches!(&seen[1][1], Item::User { text } if text == "find the config"));
+        assert!(child_system_prompt_contains_cwd(&agent));
+    }
+
+    fn child_system_prompt_contains_cwd(agent: &Agent) -> bool {
+        let child = agent.child();
+        child.system.contains(&format!(
+            "Working directory: {}",
+            agent.tools.cwd().display()
+        ))
     }
 
     #[cfg(not(windows))]

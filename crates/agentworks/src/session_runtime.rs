@@ -69,8 +69,12 @@ impl Command {
     }
 }
 
-fn agent_for(provider: &str, host_profile: bool) -> AcpAgent {
-    AcpAgent::new(agent_config(provider, use_api_key(), host_profile))
+fn agent_for(provider: &str, host_profile: bool, cwd: Option<&std::path::Path>) -> AcpAgent {
+    let mut config = agent_config(provider, use_api_key(), host_profile);
+    if let Some(dir) = cwd {
+        config = config.current_dir(dir);
+    }
+    AcpAgent::new(config)
 }
 
 /// Both normal launches and native history deletion must use the original store.
@@ -180,6 +184,7 @@ fn profile_agent(
     host_profile: bool,
     connection: Option<agentworks_runtime::model_providers::Connection>,
     session: Option<&str>,
+    cwd: Option<&std::path::Path>,
     login: std::collections::BTreeMap<String, String>,
     secrets: &[(String, zeroize::Zeroizing<String>)],
 ) -> Result<AcpAgent, String> {
@@ -190,10 +195,13 @@ fn profile_agent(
     let login = login
         .into_iter()
         .filter(|(name, _)| !removed.contains(name));
-    let config = removed.iter().fold(
+    let mut config = removed.iter().fold(
         AcpAgentConfig::new(base.command()).args(base.arguments().iter().cloned()),
         |config, name| config.env_remove(name),
     );
+    if let Some(dir) = cwd {
+        config = config.current_dir(dir);
+    }
     let config = config
         .envs(login)
         .envs(session.map(session_environment).into_iter().flatten())
@@ -561,6 +569,7 @@ pub async fn discover_on(
                     .map(|id| agentworks_runtime::model_providers::connection(id, "local"))
                     .transpose()?,
                 None,
+                Some(&cwd),
                 Default::default(),
                 &[],
             )?),
@@ -584,7 +593,10 @@ pub async fn list_sessions_on(
         (DynConnectTo::new(lines), Some(guard))
     } else {
         prepare(provider)?;
-        (DynConnectTo::new(agent_for(provider, host_profile)), None)
+        (
+            DynConnectTo::new(agent_for(provider, host_profile, cwd.as_deref())),
+            None,
+        )
     };
     agentworks_runtime::acp::list_sessions(transport, provider, cwd, cursor, api_key).await
 }
@@ -673,11 +685,13 @@ pub async fn run(
             goose_launch_environment(&s.provider, false)
                 .map(|(name, value)| (name, zeroize::Zeroizing::new(value))),
         );
+        let cwd = s.cwd();
         let agent = profile_agent(
             &s.provider,
             host_profile,
             launch_connection(&s).await?,
             Some(&s.id),
+            Some(&cwd),
             login,
             &vars,
         )?
@@ -1245,6 +1259,66 @@ mod tests {
         .unwrap();
         assert_eq!(serde_json::to_value(notification.update).unwrap(), update);
     }
+
+    #[test]
+    fn local_harness_launch_sets_working_directory() {
+        let dir = std::path::Path::new("/tmp/agentworks-session-cwd");
+        let agent = super::profile_agent(
+            "harness",
+            false,
+            None,
+            Some("s1"),
+            Some(dir),
+            Default::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(agent.config().working_directory(), Some(dir));
+
+        let discovery = super::agent_for("harness", false, Some(dir));
+        assert_eq!(discovery.config().working_directory(), Some(dir));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_agent_spawns_local_subprocess_in_configured_cwd() {
+        let dir = std::env::temp_dir().join(format!("agentworks-acp-cwd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let script = r#"
+import json, os, sys
+for line in sys.stdin:
+ r = json.loads(line)
+ if r.get('method') == 'initialize':
+  out = {'protocolVersion': 1, 'agentInfo': {'name': os.getcwd(), 'version': '0'}, 'agentCapabilities': {}, 'authMethods': []}
+ else:
+  out = {}
+ print(json.dumps({'jsonrpc': '2.0', 'id': r['id'], 'result': out}), flush=True)
+"#;
+        let agent = AcpAgent::new(
+            AcpAgentConfig::new("python3")
+                .arg("-c")
+                .arg(script)
+                .current_dir(&canonical),
+        );
+        let cwd = canonical.clone();
+        Client
+            .builder()
+            .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
+                let init = connection
+                    .send_request(initialize_request())
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    init.agent_info.as_ref().map(|info| info.name.as_str()),
+                    Some(cwd.to_string_lossy().as_ref())
+                );
+                Ok::<_, agent_client_protocol::Error>(())
+            })
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]
@@ -1523,12 +1597,14 @@ pub async fn delete_provider_history(
     }
     let (transport, _guard): (DynConnectTo<Client>, _) = if s.host_id == "local" {
         prepare(&s.provider)?;
+        let cwd = s.cwd();
         (
             DynConnectTo::new(profile_agent(
                 &s.provider,
                 host_profile,
                 session_connection(s)?,
                 Some(&s.id),
+                Some(&cwd),
                 Default::default(),
                 &[],
             )?),

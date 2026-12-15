@@ -52,6 +52,8 @@ pub struct AcpAgentConfig {
     env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     env_remove: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_dir: Option<PathBuf>,
 }
 
 impl AcpAgentConfig {
@@ -63,6 +65,7 @@ impl AcpAgentConfig {
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: BTreeSet::new(),
+            current_dir: None,
         }
     }
 
@@ -114,6 +117,13 @@ impl AcpAgentConfig {
         self
     }
 
+    /// Set the working directory for the child process.
+    #[must_use]
+    pub fn current_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.current_dir = Some(dir.into());
+        self
+    }
+
     /// The executable path or command name.
     #[must_use]
     pub fn command(&self) -> &Path {
@@ -136,6 +146,12 @@ impl AcpAgentConfig {
     #[must_use]
     pub fn removed_environment(&self) -> &BTreeSet<String> {
         &self.env_remove
+    }
+
+    /// Working directory configured for the child process, if any.
+    #[must_use]
+    pub fn working_directory(&self) -> Option<&Path> {
+        self.current_dir.as_deref()
     }
 }
 
@@ -275,6 +291,9 @@ impl AcpAgent {
     > {
         let mut std_cmd = std::process::Command::new(&self.config.command);
         std_cmd.args(&self.config.args);
+        if let Some(dir) = &self.config.current_dir {
+            std_cmd.current_dir(dir);
+        }
         for name in &self.config.env_remove {
             std_cmd.env_remove(name);
         }
@@ -1633,5 +1652,31 @@ mod tests {
                 .is_some_and(|message| message.contains("unknown field")),
             "unexpected error: {error:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_spawn_uses_configured_current_dir() {
+        use futures::AsyncReadExt as _;
+
+        let dir = std::env::temp_dir().join(format!("acp-agent-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+
+        let agent = AcpAgent::new(
+            AcpAgentConfig::new("/bin/sh")
+                .args(["-c", "pwd"])
+                .current_dir(&canonical),
+        );
+        assert_eq!(agent.config().working_directory(), Some(canonical.as_path()));
+
+        let (stdin, mut stdout, stderr, mut child) = agent.spawn_process().unwrap();
+        drop((stdin, stderr));
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).await.unwrap();
+        let status = child.status().await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(status.success());
+        assert_eq!(out.trim(), canonical.to_string_lossy());
     }
 }

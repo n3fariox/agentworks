@@ -22,7 +22,7 @@ use agent_client_protocol::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -167,10 +167,14 @@ impl Instructions {
         }
     }
 
-    /// The harness's prompt with the project's section, then the client's
-    /// instructions; an override replaces all of it.
-    fn system_prompt(instructions: Option<&Self>, project: &Project) -> String {
-        let base = format!("{SYSTEM_PROMPT}{}", project.prompt_section());
+    /// The harness's prompt with the working directory and project's section,
+    /// then the client's instructions; an override replaces all of it.
+    fn system_prompt(instructions: Option<&Self>, project: &Project, cwd: &Path) -> String {
+        let base = format!(
+            "{SYSTEM_PROMPT}\n\nWorking directory: {}{}",
+            cwd.display(),
+            project.prompt_section()
+        );
         match instructions {
             None => base,
             Some(Self::Append(text)) => format!("{base}\n\n{text}"),
@@ -594,7 +598,8 @@ impl Server {
         }
         let mut agent = Agent::new(Arc::new(model), tools);
         agent.effort = state.effort;
-        agent.system = Instructions::system_prompt(state.instructions.as_ref(), &state.project);
+        agent.system =
+            Instructions::system_prompt(state.instructions.as_ref(), &state.project, &session.cwd);
         let text = match state.project.expand(&text) {
             Ok(expanded) => expanded.unwrap_or(text),
             Err(problem) => return Err(failure(problem)),
@@ -1470,7 +1475,6 @@ mod tests {
         gate.close("c3");
         assert!(gate.opened.is_empty() && gate.held.is_empty());
     }
-    use std::path::Path;
 
     #[test]
     fn prompts_inline_resources_and_carry_images() {
@@ -1616,26 +1620,28 @@ mod tests {
 
     #[test]
     fn instructions_append_to_or_replace_the_harness_prompt() {
+        let cwd = Path::new("/work/repo");
         let role = json!({"mode": "append", "content": [
             {"type": "text", "text": "Agentworks session s1."},
             {"type": "text", "text": "You review code."},
         ]});
         let append = Instructions::parse(&role).unwrap();
-        let prompt = Instructions::system_prompt(append.as_ref(), &Project::default());
+        let prompt = Instructions::system_prompt(append.as_ref(), &Project::default(), cwd);
         assert!(prompt.starts_with(SYSTEM_PROMPT));
+        assert!(prompt.contains("\n\nWorking directory: /work/repo"));
         assert!(prompt.ends_with("\n\nAgentworks session s1.\n\nYou review code."));
         let replace = Instructions::parse(
             &json!({"mode": "override", "content": [{"type": "text", "text": "Only this."}]}),
         )
         .unwrap();
         assert_eq!(
-            Instructions::system_prompt(replace.as_ref(), &Project::default()),
+            Instructions::system_prompt(replace.as_ref(), &Project::default(), cwd),
             "Only this."
         );
         assert_eq!(Instructions::parse(&Value::Null).unwrap(), None);
         assert_eq!(
-            Instructions::system_prompt(None, &Project::default()),
-            SYSTEM_PROMPT
+            Instructions::system_prompt(None, &Project::default(), cwd),
+            format!("{SYSTEM_PROMPT}\n\nWorking directory: /work/repo")
         );
         assert!(Instructions::parse(&json!({"mode": "merge", "content": []})).is_err());
         assert!(Instructions::parse(&json!({"content": [{"type": "image", "data": ""}]})).is_err());

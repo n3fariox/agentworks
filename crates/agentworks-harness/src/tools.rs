@@ -244,6 +244,10 @@ impl Tools {
         }
     }
 
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
     /// Send shell commands' output to `sink` while they run.
     pub fn with_stream(mut self, sink: StreamSink) -> Self {
         self.stream = Some(sink);
@@ -1031,5 +1035,36 @@ mod tests {
         let tools = Tools::new(std::env::temp_dir());
         assert!(tools.call("c", "nope", &json!({})).await.is_error);
         assert!(tools.call("c", SHELL, &json!({})).await.is_error);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn shell_runs_in_configured_cwd_not_process_cwd() {
+        let dir = std::env::temp_dir().join(format!("aw-harness-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let tasks = Tasks::new(dir.join("tasks"));
+        let tools = Tools::new(&canonical).with_tasks(tasks.clone());
+
+        let fg = tools
+            .call("c1", SHELL, &json!({"command": "pwd; echo PWD=$PWD"}))
+            .await;
+        assert!(!fg.is_error, "{}", fg.text);
+        let expected = canonical.to_string_lossy();
+        assert!(
+            fg.text.contains(&format!("stdout:\n{expected}\nPWD={expected}\n")),
+            "{}",
+            fg.text
+        );
+
+        let bg = tools
+            .call("c2", SHELL, &json!({"command": "pwd", "background": true}))
+            .await;
+        assert!(!bg.is_error, "{}", bg.text);
+        let waited = tasks.handle(&json!({"action": "wait", "id": "t1"})).await;
+        assert!(!waited.is_error, "{}", waited.text);
+        assert!(waited.text.contains(expected.as_ref()), "{}", waited.text);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

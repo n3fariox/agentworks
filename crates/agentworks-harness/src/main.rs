@@ -105,7 +105,11 @@ async fn run(args: Args) -> Result<(), String> {
     let prompt = project.expand(&args.prompt)?.unwrap_or(args.prompt);
     let mut agent = Agent::new(Arc::new(model), tools);
     agent.effort = args.effort;
-    agent.system = format!("{SYSTEM_PROMPT}{}", project.prompt_section());
+    agent.system = format!(
+        "{SYSTEM_PROMPT}\n\nWorking directory: {}{}",
+        cwd.display(),
+        project.prompt_section()
+    );
 
     let (updates, mut received) = mpsc::unbounded_channel();
     let printer = tokio::spawn(async move {
