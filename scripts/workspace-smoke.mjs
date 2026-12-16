@@ -7,7 +7,7 @@ async function api(path,method='GET',body){const r=await fetch(base+path,{method
 async function until(check){for(let n=0;n<300;n++){const value=await check();if(value)return value;await new Promise(r=>setTimeout(r,50));}throw new Error('Timed out');}
 const originalSettings=await api('/api/settings');
 const cwd=resolve('.cache/workspace-smoke-'+randomUUID()),created=[],defs=[];let project;
-await mkdir(join(cwd,'docs'),{recursive:true});await writeFile(join(cwd,'docs/note.md'),'# Workspace\n\nA local note.');await writeFile(join(cwd,'.hidden'),'hidden');await writeFile(join(cwd,'sample.pdf'),'%PDF-example');await writeFile(join(cwd,'code.ts'),'export const message = "hello";');await symlink('/etc/passwd',join(cwd,'outside'));
+await mkdir(join(cwd,'docs'),{recursive:true});await writeFile(join(cwd,'docs/note.md'),'# Workspace\n\nA local note.');await writeFile(join(cwd,'.hidden'),'hidden');await writeFile(join(cwd,'sample.pdf'),'%PDF-example');await writeFile(join(cwd,'code.ts'),'export const message = "hello";');await writeFile(join(cwd,'large.bin'),Buffer.alloc(11*1024*1024,0x61));await symlink('/etc/passwd',join(cwd,'outside'));
 try{
   project=await api('/api/projects','POST',{name:'Workspace smoke '+randomUUID()});
   const location=await api('/api/locations','POST',{cwd,projectId:project.id});
@@ -17,6 +17,8 @@ try{
   const file=await fetch(base+'/api/locations/'+location.id+'/file?path=code.ts');assert(file.headers.get('content-type').startsWith('text/'));assert((await file.text()).includes('export const'));
   for(const path of ['/etc/passwd','../','outside']){const r=await fetch(base+'/api/locations/'+location.id+'/file?path='+encodeURIComponent(path));assert.equal(r.status,403);}
   const pdf=await fetch(base+'/api/locations/'+location.id+'/file?path=sample.pdf');assert.equal(pdf.headers.get('content-disposition'),'attachment');
+  assert.equal((await fetch(base+'/api/locations/'+location.id+'/file?path=large.bin')).status,400);
+  const largeDl=await fetch(base+'/api/locations/'+location.id+'/file?path=large.bin&download=true');assert.equal(largeDl.status,200);assert.equal(largeDl.headers.get('content-disposition'),'attachment');assert.equal((await largeDl.arrayBuffer()).byteLength,11*1024*1024);
   await api('/api/settings','PUT',{...originalSettings,roots:[join(cwd,'docs')]});
   assert.equal((await fetch(base+'/api/locations/'+location.id+'/files')).status,403);
   assert.equal((await fetch(base+'/api/locations/'+location.id+'/file?path=code.ts')).status,403);

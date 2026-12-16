@@ -65,6 +65,7 @@ try{
   assert.equal(connected.worker.gitContext,true);
   assert.equal(connected.worker.gitDiff,true);
   assert.equal(connected.worker.files,true);
+  assert.equal(connected.worker.fileStream,true);
   assert.equal(typeof connected.worker.tools,'object');
   assert.equal(workers().length,1);
 
@@ -188,6 +189,8 @@ try{
   await writeFile(join(work,'sub/nested.md'),'# Remote markdown\n');
   await writeFile(join(work,'.hidden-file'),'secret');
   await writeFile(join(work,'doc.pdf'),'%PDF-example');
+  const largeRemote=Buffer.alloc(11*1024*1024,0x5a);
+  await writeFile(join(work,'large.bin'),largeRemote);
   const remoteLoc=await api('/api/locations',{hostId:box.id,cwd:work});
   assert.equal(remoteLoc.hostId,box.id);
   await api('/api/locations',{hostId:box.id,cwd:sibling},'POST',403);
@@ -200,10 +203,17 @@ try{
   assert.equal(await nestedResp.text(),'# Remote markdown\n');
   const pdfResp=await fetch(base+`/api/locations/${remoteLoc.id}/file?path=doc.pdf`);
   assert.equal(pdfResp.status,200);assert.equal(pdfResp.headers.get('content-disposition'),'attachment');
+  assert.equal((await fetch(base+`/api/locations/${remoteLoc.id}/file?path=large.bin`)).status,400);
+  const remoteLocDl=await fetch(base+`/api/locations/${remoteLoc.id}/file?path=large.bin&download=true`);
+  assert.equal(remoteLocDl.status,200);assert.equal(remoteLocDl.headers.get('content-disposition'),'attachment');
+  assert.equal((await remoteLocDl.arrayBuffer()).byteLength,largeRemote.length);
   for(const p of ['/etc/passwd','../','escape'])await api(`/api/locations/${remoteLoc.id}/file?path=${encodeURIComponent(p)}`,undefined,'GET',403);
   await api(`/api/locations/${remoteLoc.id}/file?path=missing`,undefined,'GET',404);
   const sessFile=await fetch(base+`/api/sessions/${remote.id}/file?path=sub/nested.md`);
   assert.equal(sessFile.status,200);assert.equal(await sessFile.text(),'# Remote markdown\n');
+  const sessDl=await fetch(base+`/api/sessions/${remote.id}/file?path=large.bin&download=true`);
+  assert.equal(sessDl.status,200);assert.equal(sessDl.headers.get('content-disposition'),'attachment');
+  assert.equal((await sessDl.arrayBuffer()).byteLength,largeRemote.length);
   await api(`/api/sessions/${remote.id}/file?path=missing`,undefined,'GET',404);
   for(const p of ['/etc/passwd','../','escape'])await api(`/api/sessions/${remote.id}/file?path=${encodeURIComponent(p)}`,undefined,'GET',403);
   await api(`/api/hosts/${box.id}/roots`,{roots:[join(work,'sub')]},'PUT');

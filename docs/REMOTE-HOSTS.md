@@ -105,20 +105,20 @@ to one live link and are not durable session IDs or prompt idempotency keys.
 
 | Direction | Type | Fields and meaning |
 | --- | --- | --- |
-| Worker → server | `hello` | `protocol`: integer; `version`: application version string; `platform`, `hostname`: strings; `providers`: provider-name array; `tools`: discovered CLI paths; `workspace`: worker-side worktree support; `worktreeCleanup`: inspection, removal and restore support; `directories`: folder browsing and creation; `files`: remote file browsing and reading; optional `mcpRelay`: worker-loopback `endpoint` and absolute native facade `command` |
+| Worker → server | `hello` | `protocol`: integer; `version`: application version string; `platform`, `hostname`: strings; `providers`: provider-name array; `tools`: discovered CLI paths; `workspace`: worker-side worktree support; `worktreeCleanup`: inspection, removal and restore support; `directories`: folder browsing and creation; `files`: remote file browsing and reading; `fileStream`: chunked binary file streaming for downloads; optional `mcpRelay`: worker-loopback `endpoint` and absolute native facade `command` |
 | Server → worker | `welcome` | `protocol`: matching integer; `hostId`: stable catalog UUID used for ownership |
 | Worker → server | `ready` | `protocol`: matching integer; worker has acquired ownership |
 | Server → worker | `error` | `message`: handshake rejection diagnostic |
 | Server → worker | `checkDir` | `request`: request ID; `path`: remote directory, optionally beginning with `~/` |
 | Worker → server | `reply` | Same `request`; canonical `path`, workspace/files `result`, or `error` string |
 | Server → worker | `workspace` | `request`, `operation` (`list`, `prepare`, `inspectWorktree`, `removeWorktree`, `restoreWorktree`, `browseDirectories`, `createDirectory`), `cwd`, `roots`; folder operations carry `path`, `hidden` or `name` ([project directories](PROJECT-DIRECTORIES.md)); preparation also includes `workspace` and project `policy`; lifecycle operations carry server-recorded `owned` metadata, with `fingerprint` and `force` for removal |
-| Server → worker | `files` | `request`, `operation` (`list`, `read`), `cwd`, `roots`, `path`; `list` carries `hidden`; `read` carries `scope` (`location` or `session`) and returns base64 `bytes` and `mime` (up to 10 MB) |
+| Server → worker | `files` | `request`, `operation` (`list`, `read`, `readChunk`), `cwd`, `roots`, `path`; `list` carries `hidden`; `read` carries `scope` (`location` or `session`) and returns base64 `bytes` and `mime` (up to 10 MB); `readChunk` carries `scope`, `offset`, `length` and returns a binary channel-0 reply frame with `totalSize`, `mime`, and raw chunk bytes |
 | Server → worker | `spawn` | `channel`: channel ID; `provider`: one of `demo`, `claude`, `codex`, `opencode`; `cwd`: remote path; `hostProfile`: boolean passed to adapter configuration |
 | Server → worker | `kill` | `channel`: stop this adapter's process group |
 | Worker → server | `exit` | `channel`; `message`: startup/exit diagnostic; ends that channel |
 | Worker → server | `mcpRequest` | Link-scoped positive `request`; `call` contains `token`, `operation`, `arguments` in the existing native facade bridge format |
 | Server → worker | `mcpReply` | Same `request`; `result` contains the facade response or structured `error` |
-| Both | Binary | Four-byte unsigned channel ID in network byte order, followed by UTF-8 ACP line bytes, without a trailing newline |
+| Both | Binary | Four-byte unsigned channel ID in network byte order: positive channels carry UTF-8 ACP line bytes without a trailing newline; channel `0` carries a `request` ID (`u64`), `totalSize` (`u64`), `mime` length (`u16`) + UTF-8 `mime`, and raw file chunk bytes for `readChunk` |
 | Both | WebSocket control frames | Ping/Pong for liveness; Close for link termination |
 
 For example, a directory check uses:
@@ -398,7 +398,7 @@ Inbox context is injected by the server. Remote agents can independently discove
 read/send and acknowledge messages through the MCP relay described above; coordinator
 MCP tools remain outside this bounded slice.
 
-Remote file browsing, previews and downloads (`GET /api/locations/{id}/files`, `GET /api/locations/{id}/file`, `GET /api/sessions/{id}/file`, and `POST /api/locations` with `hostId`) run on the worker under the same path-canonicalization, root-containment, symlink, and 10 MB rules as Local. Per-session Git context and diffs (`GET /api/sessions/{id}/workspace` and `GET /api/sessions/{id}/diff`) also run on the worker under the same root-containment and Git bounds as Local.
+Remote file browsing, previews and downloads (`GET /api/locations/{id}/files`, `GET /api/locations/{id}/file`, `GET /api/sessions/{id}/file`, and `POST /api/locations` with `hostId`) run on the worker under the same path-canonicalization, root-containment, symlink, and 10 MB preview rules as Local; `?download=true` streams larger files in bounded binary chunks when the worker advertises `fileStream`. Per-session Git context and diffs (`GET /api/sessions/{id}/workspace` and `GET /api/sessions/{id}/diff`) also run on the worker under the same root-containment and Git bounds as Local.
 
 Additional Agentworks MCP operations, remote account/quota probes and
 explicit remote API-key mode remain unavailable. See the roadmap for remaining enrichment.

@@ -523,6 +523,12 @@ pub fn ws_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_FRAME))
 }
 
+#[derive(Debug)]
+enum Reply {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
 /// A connected worker, as seen by the rest of the server. Each remote process
 /// gets a channel number; its ACP lines travel as binary frames prefixed with
 /// that number, and control messages travel as JSON text frames.
@@ -532,7 +538,7 @@ pub struct Live {
     channels: Mutex<HashMap<u32, UnboundedSender<io::Result<String>>>>,
     next_channel: AtomicU32,
     terminals: Mutex<HashMap<u32, tokio::sync::watch::Sender<crate::terminal::Frame>>>,
-    requests: Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>>,
+    requests: Mutex<HashMap<u64, oneshot::Sender<Result<Reply, String>>>>,
     next_request: AtomicU64,
     worker: Value,
     mcp: Mutex<HashMap<u32, (std::net::SocketAddr, String)>>,
@@ -569,10 +575,27 @@ impl Live {
                 .as_array()
                 .is_some_and(|p| p.iter().any(|p| p == provider))
     }
+    pub fn supports_file_stream(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && self.worker["files"] == true
+            && self.worker["fileStream"] == true
+    }
     fn receive(&self, message: Message) {
         match message {
+            Message::Binary(data)
+                if data.len() >= 12
+                    && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) == 0 =>
+            {
+                let id = u64::from_be_bytes(data[4..12].try_into().unwrap());
+                if let Some(tx) = self.requests.lock().unwrap().remove(&id) {
+                    let _ = tx.send(Ok(Reply::Binary(data[12..].to_vec())));
+                }
+            }
             Message::Binary(data) if data.len() >= 4 => {
                 let channel = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                if channel == 0 {
+                    return;
+                }
                 let line = String::from_utf8_lossy(&data[4..]).into_owned();
                 if let Some(tx) = self.channels.lock().unwrap().get(&channel) {
                     let _ = tx.unbounded_send(Ok(line));
@@ -669,11 +692,11 @@ impl Live {
                         if let Some(tx) = self.requests.lock().unwrap().remove(&id) {
                             let _ = tx.send(match value["error"].as_str() {
                                 Some(error) => Err(error.to_string()),
-                                None => Ok(if value.get("result").is_some() {
+                                None => Ok(Reply::Text(if value.get("result").is_some() {
                                     value["result"].to_string()
                                 } else {
                                     value["path"].as_str().unwrap_or("").to_string()
-                                }),
+                                })),
                             });
                         }
                     }
@@ -835,18 +858,11 @@ impl Live {
         let result = self.request(request).await?;
         serde_json::from_str(&result).map_err(|_| "Invalid workspace reply".into())
     }
-    async fn status_request(
-        &self,
-        kind: &str,
-        mut request: Value,
+    fn parse_status_reply(
+        result: &str,
         invalid_reply: &str,
     ) -> Result<Value, (http::StatusCode, String)> {
-        request["type"] = json!(kind);
-        let result = self
-            .request(request)
-            .await
-            .map_err(|e| (http::StatusCode::CONFLICT, e))?;
-        let value: Value = serde_json::from_str(&result)
+        let value: Value = serde_json::from_str(result)
             .map_err(|_| (http::StatusCode::BAD_GATEWAY, invalid_reply.to_owned()))?;
         if let Some(error) = value.get("error").and_then(Value::as_str) {
             let status = value["status"]
@@ -858,6 +874,19 @@ impl Live {
         }
         Ok(value)
     }
+    async fn status_request(
+        &self,
+        kind: &str,
+        mut request: Value,
+        invalid_reply: &str,
+    ) -> Result<Value, (http::StatusCode, String)> {
+        request["type"] = json!(kind);
+        let result = self
+            .request(request)
+            .await
+            .map_err(|e| (http::StatusCode::CONFLICT, e))?;
+        Self::parse_status_reply(&result, invalid_reply)
+    }
     pub async fn files(&self, request: Value) -> Result<Value, (http::StatusCode, String)> {
         if self.worker["files"] != true {
             return Err((
@@ -867,6 +896,61 @@ impl Live {
         }
         self.status_request("files", request, "Invalid file reply")
             .await
+    }
+    pub async fn file_chunk(
+        &self,
+        mut request: Value,
+    ) -> Result<agentworks_workspace::files::FileChunk, (http::StatusCode, String)> {
+        if self.worker["files"] != true || self.worker["fileStream"] != true {
+            return Err((
+                http::StatusCode::CONFLICT,
+                "Update the worker on this host to stream file downloads.".into(),
+            ));
+        }
+        request["type"] = json!("files");
+        request["operation"] = json!("readChunk");
+        match self
+            .request_raw(request)
+            .await
+            .map_err(|e| (http::StatusCode::CONFLICT, e))?
+        {
+            Reply::Text(text) => {
+                Self::parse_status_reply(&text, "Invalid file chunk reply")?;
+                Err((
+                    http::StatusCode::BAD_GATEWAY,
+                    "Unexpected text file chunk reply".into(),
+                ))
+            }
+            Reply::Binary(mut payload) => {
+                if payload.len() < 10 {
+                    return Err((
+                        http::StatusCode::BAD_GATEWAY,
+                        "Invalid remote file chunk".into(),
+                    ));
+                }
+                let total_size = u64::from_be_bytes(payload[..8].try_into().unwrap());
+                let mime_len = u16::from_be_bytes(payload[8..10].try_into().unwrap()) as usize;
+                if payload.len() < 10 + mime_len {
+                    return Err((
+                        http::StatusCode::BAD_GATEWAY,
+                        "Invalid remote file chunk header".into(),
+                    ));
+                }
+                let mime_raw = std::str::from_utf8(&payload[10..10 + mime_len]).map_err(|_| {
+                    (
+                        http::StatusCode::BAD_GATEWAY,
+                        "Invalid remote file MIME".into(),
+                    )
+                })?;
+                let mime = agentworks_workspace::files::safe_mime(mime_raw);
+                let bytes = payload.split_off(10 + mime_len);
+                Ok(agentworks_workspace::files::FileChunk {
+                    mime,
+                    total_size,
+                    bytes,
+                })
+            }
+        }
     }
     pub async fn git_diff(&self, request: Value) -> Result<Value, (http::StatusCode, String)> {
         if self.worker["gitDiff"] != true {
@@ -893,7 +977,13 @@ impl Live {
         let result = self.request(request).await?;
         serde_json::from_str(&result).map_err(|_| "Invalid model provider reply".into())
     }
-    async fn request(&self, mut request: Value) -> Result<String, String> {
+    async fn request(&self, request: Value) -> Result<String, String> {
+        match self.request_raw(request).await? {
+            Reply::Text(text) => Ok(text),
+            Reply::Binary(_) => Err("Unexpected binary reply".into()),
+        }
+    }
+    async fn request_raw(&self, mut request: Value) -> Result<Reply, String> {
         // Lifecycle operations perform several bounded Git checks plus adapter
         // shutdown. Directory validation retains its shorter deadline.
         let timeout = if request["type"] == "antigravityQuota" {
@@ -1233,6 +1323,7 @@ fn check_hello(hello: &Value) -> Result<Value, String> {
         "worktreeCleanup": hello["worktreeCleanup"] == true,
         "directories": hello["directories"] == true,
         "files": hello["files"] == true,
+        "fileStream": hello["fileStream"] == true,
         "terminal": hello["terminal"].as_bool().unwrap_or(false),
         "hostMetrics": if hello["hostMetrics"].as_u64() == Some(1) { 1 } else { 0 },
         "providerAuthTerminal": hello["providerAuthTerminal"] == true,
@@ -1670,5 +1761,58 @@ mod tests {
         .unwrap();
         assert_eq!(worker["providers"], json!(["demo", "claude"]));
         assert_eq!(worker["hostname"], "box");
+        assert_eq!(worker["fileStream"], false);
+    }
+
+    #[tokio::test]
+    async fn file_chunk_receives_binary_reply_and_reports_errors() {
+        let (out, mut frames) = mpsc::channel(8);
+        let live = Arc::new(Live::new(out, json!({"files": true, "fileStream": true})));
+        assert!(live.supports_file_stream());
+
+        let caller = live.clone();
+        let task = tokio::spawn(async move {
+            caller
+                .file_chunk(json!({"scope":"location","cwd":"/w","roots":["/w"],"path":"a.bin","offset":0,"length":4}))
+                .await
+        });
+        let sent = frames.recv().await.unwrap();
+        let req: Value = serde_json::from_str(sent.to_text().unwrap()).unwrap();
+        assert_eq!(req["type"], "files");
+        assert_eq!(req["operation"], "readChunk");
+        let id = req["request"].as_u64().unwrap();
+
+        let mime = b"application/octet-stream";
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend_from_slice(&1234u64.to_be_bytes());
+        frame.extend_from_slice(&(mime.len() as u16).to_be_bytes());
+        frame.extend_from_slice(mime);
+        frame.extend_from_slice(b"data");
+        live.receive(Message::binary(frame));
+
+        let chunk = task.await.unwrap().unwrap();
+        assert_eq!(chunk.mime, "application/octet-stream");
+        assert_eq!(chunk.total_size, 1234);
+        assert_eq!(chunk.bytes, b"data");
+
+        // Text error replies still propagate HTTP status and message.
+        let caller = live.clone();
+        let err_task = tokio::spawn(async move {
+            caller
+                .file_chunk(json!({"scope":"location","cwd":"/w","roots":["/w"],"path":"missing","offset":0,"length":4}))
+                .await
+        });
+        let sent = frames.recv().await.unwrap();
+        let req: Value = serde_json::from_str(sent.to_text().unwrap()).unwrap();
+        let id = req["request"].as_u64().unwrap();
+        live.receive(Message::text(
+            json!({"type":"reply","request":id,"result":{"status":404,"error":"File unavailable"}})
+                .to_string(),
+        ));
+        let (status, msg) = err_task.await.unwrap().unwrap_err();
+        assert_eq!(status, http::StatusCode::NOT_FOUND);
+        assert_eq!(msg, "File unavailable");
     }
 }

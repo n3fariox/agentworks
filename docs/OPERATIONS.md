@@ -98,7 +98,7 @@ By default, sessions can select the current directory or its subdirectories. Use
 AGENTWORKS_ROOTS="$HOME/projects/agentworks:$HOME/projects/morsh" mise exec -- cargo run --locked
 ```
 
-Enter the full project path in the new-session dialog, or use **Browse…** to pick an existing folder or create a new one beneath an allowed root ([folder picker](PROJECT-DIRECTORIES.md)). Paths are canonicalized and checked against the allowed roots. File preview/download routes are restricted to that session's project directory, with a 10 MB limit. Markdown and raster images can be previewed; PDFs and other binary files can be downloaded. This file gateway restriction does not sandbox agent commands; provider permissions still govern agent execution.
+Enter the full project path in the new-session dialog, or use **Browse…** to pick an existing folder or create a new one beneath an allowed root ([folder picker](PROJECT-DIRECTORIES.md)). Paths are canonicalized and checked against the allowed roots. File preview/download routes are restricted to that session's project directory, with a 10 MB limit for inline previews; explicit downloads (`?download=true`) stream larger files. Markdown and raster images can be previewed; PDFs and other binary files can be downloaded. This file gateway restriction does not sandbox agent commands; provider permissions still govern agent execution.
 
 Use `AGENTWORKS_PORT=4318` to choose a different port. The default bind address is loopback. For direct access over your private network/VPN:
 

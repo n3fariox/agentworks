@@ -15,7 +15,7 @@ semantics. Each side of each diff hunk is tokenized separately, preserving multi
 comments within the available context. Omitted context cannot establish lexer state.
 Decoration is limited to 60,000 UTF-16 code units and 3,000 rows; larger text,
 NUL-containing input and binary patch summaries remain plain. The existing source
-preview cap (100,000 code units), file endpoint cap (10 MB), patch cap (256 KiB)
+preview cap (100,000 code units), preview endpoint cap (10 MB; downloads stream), patch cap (256 KiB)
 and binary download/summary behavior are retained.
 
 Review of rendering/security constraints:

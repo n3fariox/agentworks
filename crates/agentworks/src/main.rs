@@ -4948,23 +4948,7 @@ async fn file(
 ) -> Result<Response, (StatusCode, String)> {
     let s = session(&app, &id)?;
     let cwd = s.cwd().to_string_lossy().into_owned();
-    if s.host_id != "local" {
-        let (mime, bytes) = hosts::read_file(&app, &s.host_id, &cwd, &req.path, true).await?;
-        return Ok(workspace::file_response(mime, bytes, req.download));
-    }
-    checked_cwd(&app, &cwd)?;
-    let roots = effective_roots(&app);
-    let path = req.path;
-    let data = tokio::task::spawn_blocking(move || {
-        agentworks_workspace::files::read_in_session(&roots, &cwd, &path)
-    })
-    .await
-    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "File read failed"))??;
-    Ok(workspace::file_response(
-        data.mime,
-        data.bytes,
-        req.download,
-    ))
+    workspace::serve_file(&app, &s.host_id, &cwd, &req.path, req.download, true).await
 }
 
 #[derive(Deserialize)]

@@ -85,6 +85,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "worktreeCleanup": true,
         "directories": true,
         "files": true,
+        "fileStream": true,
         "terminal": true,
         "hostMetrics": if crate::metrics::supported() { 1 } else { 0 },
         "providerAuthTerminal": true,
@@ -365,12 +366,31 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     Some("files") => {
                         let out = out.clone();
                         tokio::spawn(async move {
-                            send_status_reply(
-                                out,
-                                request["request"].clone(),
-                                files_request(&request).await,
-                            )
-                            .await;
+                            let id = request["request"].clone();
+                            if request["operation"].as_str() == Some("readChunk") {
+                                match files_chunk_request(&request).await {
+                                    Ok(chunk) => {
+                                        let Some(req_id) = id.as_u64() else {
+                                            return;
+                                        };
+                                        let mime = chunk.mime.as_bytes();
+                                        let mime_len = u16::try_from(mime.len()).unwrap_or(0);
+                                        let mut frame = Vec::with_capacity(
+                                            22 + (mime_len as usize) + chunk.bytes.len(),
+                                        );
+                                        frame.extend_from_slice(&0u32.to_be_bytes());
+                                        frame.extend_from_slice(&req_id.to_be_bytes());
+                                        frame.extend_from_slice(&chunk.total_size.to_be_bytes());
+                                        frame.extend_from_slice(&mime_len.to_be_bytes());
+                                        frame.extend_from_slice(&mime[..mime_len as usize]);
+                                        frame.extend_from_slice(&chunk.bytes);
+                                        let _ = out.send(Message::binary(frame)).await;
+                                    }
+                                    Err(err) => send_status_reply(out, id, Err(err)).await,
+                                }
+                                return;
+                            }
+                            send_status_reply(out, id, files_request(&request).await).await;
                         });
                     }
                     Some("gitDiff") => {
@@ -964,14 +984,21 @@ fn parse_roots(request: &Value) -> Result<Vec<PathBuf>, (http::StatusCode, Strin
         .collect())
 }
 
-async fn files_request(request: &Value) -> Result<Value, (http::StatusCode, String)> {
+fn parse_file_args(
+    request: &Value,
+) -> Result<(Vec<PathBuf>, String, String, String), (http::StatusCode, String)> {
     let roots = parse_roots(request)?;
     let cwd = check_dir(request["cwd"].as_str().unwrap_or(""))
         .map_err(|e| (http::StatusCode::BAD_REQUEST, e))?;
-    let operation = request["operation"].as_str().unwrap_or("").to_owned();
     let path = request["path"].as_str().unwrap_or("").to_owned();
-    let hidden = request["hidden"].as_bool().unwrap_or(false);
     let scope = request["scope"].as_str().unwrap_or("location").to_owned();
+    Ok((roots, cwd, path, scope))
+}
+
+async fn files_request(request: &Value) -> Result<Value, (http::StatusCode, String)> {
+    let (roots, cwd, path, scope) = parse_file_args(request)?;
+    let operation = request["operation"].as_str().unwrap_or("").to_owned();
+    let hidden = request["hidden"].as_bool().unwrap_or(false);
     tokio::task::spawn_blocking(move || match operation.as_str() {
         "list" => agentworks_workspace::files::list(&roots, &cwd, &path, hidden),
         "read" => {
@@ -990,6 +1017,28 @@ async fn files_request(request: &Value) -> Result<Value, (http::StatusCode, Stri
             http::StatusCode::BAD_REQUEST,
             "Unsupported file operation".into(),
         )),
+    })
+    .await
+    .map_err(|_| {
+        (
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            "File operation failed".into(),
+        )
+    })?
+}
+
+async fn files_chunk_request(
+    request: &Value,
+) -> Result<agentworks_workspace::files::FileChunk, (http::StatusCode, String)> {
+    let (roots, cwd, path, scope) = parse_file_args(request)?;
+    let offset = request["offset"].as_u64().unwrap_or(0);
+    let length = request["length"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(agentworks_workspace::files::DOWNLOAD_CHUNK_BYTES);
+    let session_scope = scope == "session";
+    tokio::task::spawn_blocking(move || {
+        agentworks_workspace::files::read_chunk(&roots, &cwd, &path, session_scope, offset, length)
     })
     .await
     .map_err(|_| {
@@ -1439,6 +1488,22 @@ mod tests {
             .0,
             http::StatusCode::FORBIDDEN
         );
+
+        let large = vec![b'z'; (agentworks_workspace::files::MAX_FILE_BYTES as usize) + 64];
+        std::fs::write(app.join("big.bin"), &large).unwrap();
+        let chunk = files_chunk_request(&json!({
+            "scope": "location",
+            "roots": [root],
+            "cwd": app,
+            "path": "big.bin",
+            "offset": agentworks_workspace::files::MAX_FILE_BYTES,
+            "length": 64
+        }))
+        .await
+        .unwrap();
+        assert_eq!(chunk.total_size, large.len() as u64);
+        assert_eq!(chunk.bytes, vec![b'z'; 64]);
+
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]

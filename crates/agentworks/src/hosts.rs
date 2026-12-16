@@ -199,7 +199,7 @@ pub(crate) async fn list_files(
     .map(Json)
 }
 
-/// Reads a bounded file on a remote host for preview or download.
+/// Reads a bounded file on a remote host for preview (or download fallback on older workers).
 pub(crate) async fn read_file(
     app: &App,
     host_id: &str,
@@ -236,10 +236,133 @@ pub(crate) async fn read_file(
     if bytes.len() as u64 > agentworks_workspace::files::MAX_FILE_BYTES {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Preview/download limit: 10 MB",
+            "Preview limit: 10 MB. Use Download for larger files.",
         ));
     }
     Ok((mime, bytes))
+}
+
+/// Streams a file download from a remote host in bounded chunks, falling back to
+/// `read_file` when connected to an older worker without `fileStream`.
+pub(crate) async fn download_file(
+    app: &App,
+    host_id: &str,
+    cwd: &str,
+    path: &str,
+    session_scope: bool,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let roots = host_roots(app, host_id)?;
+    if roots.is_empty() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Add working directories for this host first.",
+        ));
+    }
+    let live = connected(app, host_id)?;
+    if !live.supports_file_stream() {
+        let (mime, bytes) = read_file(app, host_id, cwd, path, session_scope).await?;
+        return Ok(crate::workspace::file_response(mime, bytes, Some(true)));
+    }
+    let scope = if session_scope { "session" } else { "location" };
+    let chunk_size = agentworks_workspace::files::DOWNLOAD_CHUNK_BYTES;
+    let first = live
+        .file_chunk(json!({
+            "scope": scope,
+            "cwd": cwd,
+            "roots": roots,
+            "path": path,
+            "offset": 0u64,
+            "length": chunk_size,
+        }))
+        .await?;
+    let total_size = first.total_size;
+    let mime = first.mime;
+    if total_size == 0 {
+        return Ok(crate::workspace::file_response(
+            mime,
+            Vec::new(),
+            Some(true),
+        ));
+    }
+    if first.bytes.is_empty() {
+        return Err(fail(
+            StatusCode::BAD_GATEWAY,
+            "Remote file shrunk during download",
+        ));
+    }
+    let first_len = first.bytes.len() as u64;
+    if first_len >= total_size {
+        let mut bytes = first.bytes;
+        bytes.truncate(total_size as usize);
+        return Ok(crate::workspace::file_response(mime, bytes, Some(true)));
+    }
+    struct RemoteStream {
+        app: App,
+        host_id: String,
+        live: std::sync::Arc<agentworks_runtime::remote::Live>,
+        scope: &'static str,
+        cwd: String,
+        path: String,
+        total_size: u64,
+        offset: u64,
+        pending: Option<Vec<u8>>,
+    }
+    let state = RemoteStream {
+        app: app.clone(),
+        host_id: host_id.to_owned(),
+        live,
+        scope,
+        cwd: cwd.to_owned(),
+        path: path.to_owned(),
+        total_size,
+        offset: first_len,
+        pending: Some(first.bytes),
+    };
+    let stream = futures::stream::try_unfold(state, |mut state| async move {
+        if let Some(bytes) = state.pending.take() {
+            return Ok::<_, std::io::Error>(Some((axum::body::Bytes::from(bytes), state)));
+        }
+        if state.offset >= state.total_size {
+            return Ok(None);
+        }
+        let roots = host_roots(&state.app, &state.host_id)
+            .map_err(|(code, msg)| std::io::Error::other(format!("{code}: {msg}")))?;
+        let len = (state.total_size - state.offset)
+            .min(agentworks_workspace::files::DOWNLOAD_CHUNK_BYTES as u64)
+            as usize;
+        let chunk = state
+            .live
+            .file_chunk(json!({
+                "scope": state.scope,
+                "cwd": state.cwd,
+                "roots": roots,
+                "path": state.path,
+                "offset": state.offset,
+                "length": len,
+            }))
+            .await
+            .map_err(|(code, msg)| std::io::Error::other(format!("{code}: {msg}")))?;
+        if chunk.bytes.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Remote file shrunk during download",
+            ));
+        }
+        let take = chunk
+            .bytes
+            .len()
+            .min((state.total_size - state.offset) as usize);
+        let mut bytes = chunk.bytes;
+        bytes.truncate(take);
+        state.offset += bytes.len() as u64;
+        Ok(Some((axum::body::Bytes::from(bytes), state)))
+    });
+    Ok(crate::workspace::file_stream_response(
+        mime,
+        total_size,
+        Some(true),
+        stream,
+    ))
 }
 
 /// Validate files and provider availability on the machine owning the path.
