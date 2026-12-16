@@ -1149,6 +1149,17 @@ fn live(update: &Update, message: Option<&str>) -> Vec<Value> {
             if meter.window.is_some() && meter.unpriced == 0 {
                 update["cost"] = json!({"amount": meter.cost, "currency": "USD"});
             }
+            // Measured model-call throughput, in the shape the web client's
+            // usage panel reads; consumers replace a sample by its id.
+            if let Some((sample, output, millis)) = meter.throughput() {
+                update["_meta"] = json!({"_agentworks/throughput": {
+                    "version": 1,
+                    "sampleId": sample,
+                    "outputTokens": output,
+                    "elapsedMs": millis,
+                    "timing": "api",
+                }});
+            }
             vec![update]
         }
     }
@@ -1578,6 +1589,21 @@ mod tests {
         assert_eq!(updates[2]["title"], "ls -la …");
         assert_eq!(updates[2]["kind"], "execute");
         assert_eq!(updates[3]["status"], "failed");
+    }
+
+    #[test]
+    fn usage_update_carries_a_throughput_sample_once_calls_are_timed() {
+        let mut meter = Meter::new(Some(1000));
+        let plain = live(&Update::Meter(meter.clone()), None);
+        assert!(plain[0].get("_meta").is_none());
+        meter.record_model(20, 500);
+        let update = live(&Update::Meter(meter), None);
+        let meta = &update[0]["_meta"]["_agentworks/throughput"];
+        assert_eq!(meta["version"], 1);
+        assert_eq!(meta["outputTokens"], 500);
+        assert_eq!(meta["elapsedMs"], 20);
+        assert_eq!(meta["timing"], "api");
+        assert!(meta["sampleId"].as_str().is_some());
     }
 
     #[test]

@@ -205,6 +205,13 @@ pub struct Meter {
     pub cache_write: u64,
     pub cost: f64,
     pub unpriced: u64,
+    /// Identifies this meter's throughput sample to usage consumers, which
+    /// replace earlier samples under the same id.
+    sample: String,
+    /// Milliseconds spent inside model calls, excluding tool time.
+    model_ms: u64,
+    /// Output tokens from the calls the timer covered.
+    timed_output: u64,
 }
 
 impl Meter {
@@ -224,7 +231,24 @@ impl Meter {
             cache_write: 0,
             cost: 0.0,
             unpriced: 0,
+            sample: uuid::Uuid::new_v4().to_string(),
+            model_ms: 0,
+            timed_output: 0,
         }
+    }
+
+    /// Adds one timed model call. Only measured calls count, so the sample
+    /// stays an honest milliseconds-per-output-token rate.
+    pub fn record_model(&mut self, millis: u64, output: u64) {
+        self.model_ms = self.model_ms.saturating_add(millis);
+        self.timed_output = self.timed_output.saturating_add(output);
+    }
+
+    /// The throughput sample for usage reports: this meter's id, the output
+    /// tokens of its timed model calls, and the milliseconds they took.
+    /// `None` until a timed call has landed.
+    pub fn throughput(&self) -> Option<(&str, u64, u64)> {
+        (self.model_ms > 0).then_some((&self.sample, self.timed_output, self.model_ms))
     }
 
     pub fn record(&mut self, usage: &Usage) {
@@ -473,10 +497,15 @@ impl Agent {
                 cache_key: Some(history.id()),
                 message_id: &message_id,
             };
+            let started = Instant::now();
             let result = match self.model.turn(&request, events) {
                 Ok(reply) => tokio::join!(reply, forward).0,
                 Err(error) => Err(error),
             };
+            if let Ok(reply) = &result {
+                self.meter
+                    .record_model(started.elapsed().as_millis() as u64, reply.usage.output);
+            }
             match result {
                 Ok(reply) => return Ok(reply),
                 Err(error) if error.overflow && !compacted => {
@@ -1525,6 +1554,19 @@ mod tests {
         );
         assert!(model.seen.lock().unwrap().is_empty());
         assert_eq!(history.items().len(), 1, "nothing was recorded");
+    }
+
+    #[test]
+    fn throughput_sample_tracks_only_timed_model_calls() {
+        let mut meter = Meter::new(None);
+        assert!(meter.throughput().is_none());
+        meter.record_model(12, 300);
+        meter.record_model(8, 200);
+        let (sample, output, millis) = meter.throughput().unwrap();
+        assert!(!sample.is_empty());
+        assert_eq!((output, millis), (500, 20));
+        // The sample id is stable so consumers replace rather than double-count.
+        assert_eq!(sample, meter.throughput().unwrap().0);
     }
 
     #[test]
