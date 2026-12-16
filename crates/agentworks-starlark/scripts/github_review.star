@@ -7,7 +7,7 @@ def review_requested(ctx: WorkflowContext, event: Event) -> list[Action]:
     matches = sessions_for_pr(ctx.sessions, pr, archived = False)
     if event.kind == "pr.pushed":
         author = (pr.get("author") or "").lower()
-        if not author or author == event.data["subscription"]["login"]:
+        if not author or author == event.data["subscription"]["login"].lower():
             return [skip("Push to the watched account's own PR, or its author is unknown")]
         checked_out = event.data.get("checkedOut") or []
         targets = [s for s in matches if s["id"] not in checked_out]

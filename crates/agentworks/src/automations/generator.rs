@@ -49,7 +49,14 @@ pub(super) fn generate(form: &Form) -> Result<String, String> {
 /// template or (without push events, which it lacks) the one before it.
 /// Either way the form owns the file and saving regenerates it.
 pub(super) fn is_generated(form: &Form, source: &str) -> bool {
-    generate(form).is_ok_and(|s| s == source)
+    generate(form).is_ok_and(|s| {
+        s == source
+            // Keep form ownership for files generated before login normalization.
+            || s.replace(
+                "author == event.data[\"subscription\"][\"login\"].lower():",
+                "author == event.data[\"subscription\"][\"login\"]:",
+            ) == source
+    })
         || (!form.pushed
             && !form.commented
             && generate_from(form, agentworks_starlark::GITHUB_REVIEW_SCRIPT_V1)
@@ -280,6 +287,19 @@ mod tests {
         form.pushed = true;
         assert!(!is_generated(&form, &legacy));
         assert!(generate(&form).unwrap().contains("\"pr.pushed\""));
+    }
+    #[test]
+    fn files_before_push_login_normalization_still_count_as_generated() {
+        let mut form = form("/projects/service");
+        form.pushed = true;
+        let current = generate(&form).unwrap();
+        let previous = current.replace(
+            "author == event.data[\"subscription\"][\"login\"].lower():",
+            "author == event.data[\"subscription\"][\"login\"]:",
+        );
+        assert_ne!(current, previous);
+        assert!(is_generated(&form, &previous));
+        assert!(!is_generated(&form, &format!("{previous}\n# custom edit\n")));
     }
     #[test]
     fn generated_file_is_self_contained_and_round_trips_without_rewriting_strings() {
