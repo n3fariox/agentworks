@@ -161,14 +161,24 @@ test('UI: attach, preview, send and render; unsupported files and busy turns are
   await expect(page.locator('#attachment-list')).toBeHidden();
   const sent=page.locator('.message.user .message-attachments');
   await expect(sent.locator('img.attachment-sent-image')).toHaveAttribute('alt','pixel.png');
-  await expect(sent.locator('a.attachment-chip')).toContainText('notes.txt');
+  const preview=sent.locator('details.attachment-preview');
+  await expect(preview.locator('summary.attachment-chip')).toContainText('notes.txt');
+  await expect(preview).not.toHaveAttribute('open','');
+  await expect(preview.locator('.attachment-preview-panel')).toBeHidden();
+  await preview.locator('summary.attachment-chip').click();
+  await expect(preview).toHaveAttribute('open','');
+  await expect(preview.locator('.attachment-preview-body')).toContainText('remember the milk');
+  await expect(preview.locator('a.attachment-download')).toHaveAttribute('download','notes.txt');
+  await preview.locator('summary.attachment-chip').click();
+  await expect(preview).not.toHaveAttribute('open','');
   await expect(page.locator('.message.agent, .message:not(.user)').last()).toContainText('image image/png');
   await expect(page.locator('#session-state')).toHaveText('Ready');
   const events=(await snapshot()).events.filter(e=>e.kind==='user');
   expect(events.at(-1).data.attachments.map(a=>a.name)).toEqual(['pixel.png','notes.txt']);
-  // Reloading renders sent attachments from metadata only.
+  // Reloading renders sent attachments collapsed from metadata only.
   await page.reload();
   await expect(page.locator('.message.user .message-attachments img')).toHaveCount(1);
+  await expect(page.locator('.message.user .message-attachments details.attachment-preview')).not.toHaveAttribute('open','');
   // While busy, attachments are not queued; the draft and chips stay.
   await page.locator('#prompt-editor .cm-content').fill('slow turn');await page.locator('#prompt-editor .cm-content').press('Enter');
   await expect(page.locator('#stop')).toBeVisible();
@@ -179,4 +189,36 @@ test('UI: attach, preview, send and render; unsupported files and busy turns are
   await expect(page.locator('#prompt')).toHaveValue('follow up with file');
   await expect(page.locator('#attachment-list .attachment-chip')).toHaveCount(1);
   await expect(page.locator('#input-queue')).toBeHidden();
+});
+
+test('UI: large user messages stay collapsed in the log until selected, with attachments visible',async({page})=>{
+  const large=Array.from({length:24},(_,i)=>`Line ${i+1}: stack trace entry`).join('\n');
+  await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),session.id);
+  await page.goto('/');
+  await expect(page.locator('#session-state')).toHaveText('Ready');
+  await page.locator('#attach-input').setInputFiles({name:'trace.log',mimeType:'text/plain',buffer:Buffer.from('first\nsecond')});
+  await expect(page.locator('#attachment-list .attachment-chip.ready')).toHaveCount(1);
+  await page.locator('#prompt-editor .cm-content').fill(large);
+  await page.locator('#prompt-editor .cm-content').press('Enter');
+  await expect(page.locator('#session-state')).toHaveText('Ready');
+
+  const userMessage=page.locator('.message.user').last();
+  const fold=userMessage.locator('details.user-message-fold');
+  await expect(fold).toHaveCount(1);
+  await expect(fold).not.toHaveAttribute('open','');
+  await expect(fold.locator('summary.user-message-summary')).toContainText('24 lines');
+  await expect(fold.locator('.message-body')).toBeHidden();
+  // Attachments remain visible while the large message text is collapsed.
+  await expect(userMessage.locator('.message-attachments summary.attachment-chip')).toContainText('trace.log');
+
+  await fold.locator('summary.user-message-summary').click();
+  await expect(fold).toHaveAttribute('open','');
+  await expect(fold.locator('.message-body')).toBeVisible();
+  await expect(fold.locator('.message-body')).toContainText('Line 24: stack trace entry');
+
+  await page.reload();
+  await expect(page.locator('#session-state')).toHaveText('Ready');
+  const reloadedFold=page.locator('.message.user').last().locator('details.user-message-fold');
+  await expect(reloadedFold).not.toHaveAttribute('open','');
+  await expect(reloadedFold.locator('.message-body')).toBeHidden();
 });

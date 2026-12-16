@@ -19,7 +19,7 @@ import {setupCommunication} from './communication.js';
 import {setupPalettes,rememberVisit} from './palettes.js';
 import {enhanceMermaid} from './mermaid.js';
 import {setupMarkdownComposer} from './markdown-composer.bundle.js';
-import {setupDisplayPreferences} from './display-preferences.js';
+import {setupDisplayPreferences,languageForPath} from './display-preferences.js';
 import {setupWorkLogs,observeTool} from './work-logs.js';
 import {applyCompaction,renderCompaction} from './compaction.js';
 import {setupUsageStatus, watchSharedQuota, quotaFamily} from './usage-status.js';
@@ -64,7 +64,7 @@ import {setupQuestions} from './questions.js';
 import {setupMentions} from './mentions.js';
 import {setupTaskMentions} from './task-mentions.js';
 import {setupTasks} from './tasks.js';
-import {setupAttachments} from './attachments.js';
+import {setupAttachments,isLargeUserMessage,textMetrics,formatSize} from './attachments.js';
 import {setupModelProviders} from './model-providers.js';
 import {setupSessionModelProvider} from './session-model-provider.js';
 import {setupModelCatalog} from './model-catalog.js';
@@ -1550,7 +1550,7 @@ function updateControls(){
 function scheduleDraw(){if(!drawTimer)drawTimer=setTimeout(()=>{drawTimer=null;draw();},70);}
 function fileUrl(path,download=false){return appUrl(`/api/sessions/${active.id}/file?path=${encodeURIComponent(path)}${download?'&download=true':''}`);}
 const imageViewer=setupImageViewer($('messages'));
-const attachments=setupAttachments({appUrl,el,toast,uuid,getSession:()=>active,canAttach:()=>!!active&&!$('prompt').disabled&&!STARTING.includes(status),button:$('attach'),input:$('attach-input'),list:$('attachment-list'),dropTarget:$('composer')});
+const attachments=setupAttachments({appUrl,el,toast,uuid,getSession:()=>active,canAttach:()=>!!active&&!$('prompt').disabled&&!STARTING.includes(status),button:$('attach'),input:$('attach-input'),list:$('attachment-list'),dropTarget:$('composer'),enhanceBlocks:display.enhance,languageForPath});
 const decorateMarkdown=setupChatReferences({getSession:()=>active,getSessions:()=>sessions,openSession:async id=>{
   try{const target=sessions.find(s=>s.id===id)||(await api('/api/sessions/'+encodeURIComponent(id))).session;selectSession(target);}
   catch(e){globalThis.browserDiagnostics?.report(e);toast('Cannot open session: '+e.message);}
@@ -1577,6 +1577,7 @@ function paintUserLines(body,text,lines){
   });
 }
 function renderUserMessage(message,body){
+  if(body.closest('.user-message-fold:not([open])'))return;
   if(display.preferences().userMarkdown==='on'){updateUserMarkdown(message,body);return;}
   body.classList.remove('markdown');
   if(body.dataset.format!=='plain'){delete body.dataset.source;body.dataset.format='plain';}
@@ -1728,7 +1729,19 @@ function draw(){
         const content=el('div','message-content'),label=el('div','message-label',item.inboxDelivery?'Agentworks':item.role==='user'?'You':labels[active.provider]);
         // Event time, not provider time; older stored events carry none.
         if(item.time){const at=new Date(item.time),time=el('time','message-time',messageTime(at));time.dateTime=at.toISOString();time.title=at.toLocaleString();label.append(time);}
-        content.append(label,el('div','message-body'));node.append(content);
+        const body=el('div','message-body');
+        if(item.role==='user'&&!item.inboxDelivery&&isLargeUserMessage(item.text)){
+          const {lines,bytes}=textMetrics(item.text);
+          const fold=el('details','user-message-fold'),summary=el('summary','user-message-summary');
+          summary.append(el('span','user-fold-icon','¶'),el('span','user-fold-label','Large message'),el('span','user-fold-meta',`${lines} lines · ${formatSize(bytes)}`),el('span','user-fold-action'));
+          summary.querySelector('.user-fold-icon').setAttribute('aria-hidden','true');
+          summary.querySelector('.user-fold-action').setAttribute('aria-hidden','true');
+          body.textContent=item.text;
+          fold.append(summary,body);
+          fold.addEventListener('toggle',()=>{if(fold.open)renderUserMessage(item,body);});
+          content.append(label,fold);
+        }else content.append(label,body);
+        node.append(content);
       }else if(item.type==='tool'){
         node=el('details','tool-card');node.append(el('summary'),el('pre'));
       }else if(item.type==='job'){
@@ -1768,7 +1781,7 @@ function draw(){
     }else if(!node.isConnected)area.append(node);
     if(item.type==='message'){
       const body=node.querySelector('.message-body');
-      if(item.role==='user'&&!item.inboxDelivery){renderUserMessage(item,body);if(item.attachments&&!node.querySelector('.message-attachments')){const sent=el('div','message-attachments');attachments.renderSent(sent,active.id,item.attachments);for(const img of sent.querySelectorAll('img'))imageViewer.decorate(img);body.after(sent);}}else updateMarkdown(item,body);
+      if(item.role==='user'&&!item.inboxDelivery){renderUserMessage(item,body);if(item.attachments&&!node.querySelector('.message-attachments')){const sent=el('div','message-attachments');attachments.renderSent(sent,active.id,item.attachments);for(const img of sent.querySelectorAll('img'))imageViewer.decorate(img);(body.closest('.user-message-fold')||body).after(sent);}}else updateMarkdown(item,body);
     }else if(item.type==='tool'){
       renderToolActivity(node,item,['running','waiting','cancelling'].includes(status));
     }else if(item.type==='job')renderJobResult(node,item);
