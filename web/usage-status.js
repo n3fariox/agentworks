@@ -119,6 +119,10 @@ export function applyUsageEvent(state,e,observedAt=null){
       resetsAt:reset===undefined?null:(reset<1e12?reset*1000:reset),...fresh};
   }
   next.codexQuota=applyCodexQuota(state.codexQuota,d._meta?.['_codex/subscriptionLimits'],fresh);
+  const contextTools=d._meta?.['_agentworks/contextTools'];
+  if(contextTools?.version===1&&['calls','list','trim','summarize'].every(key=>Number.isSafeInteger(contextTools[key])&&contextTools[key]>=0)&&
+    contextTools.list+contextTools.trim+contextTools.summarize<=contextTools.calls)
+    next.contextTools={...contextTools};
   const sample=d._meta?.['_agentworks/throughput'];
   if(sample?.version===1&&typeof sample.sampleId==='string'&&sample.sampleId&&
     Number.isSafeInteger(sample.outputTokens)&&sample.outputTokens>=0&&
@@ -286,6 +290,7 @@ export function usageView(state,{now=Date.now(),provider,model}={}){
   const details=[
     c?`Context: ${tokens(c.used)} / ${tokens(c.size)} tokens${c.percent!==undefined?` (${c.percent.toFixed(1)}%)`:''} · ${cf.text}`:'Context: not reported yet',
     speed?`Generation: ${speedLabel} · ${tokens(speed.outputTokens)} output tokens / ${(speed.elapsedMs/1000).toFixed(1)}s · ${Object.keys(speed.samples).length} measured samples`:'Generation speed: not reported yet',
+    state.contextTools?`Context tool calls: ${tokens(state.contextTools.calls)} · list ${tokens(state.contextTools.list)} · trim ${tokens(state.contextTools.trim)} · summarize ${tokens(state.contextTools.summarize)} (attempts; excludes automatic compaction)`:'',
     c?.dropped?'Context shrank since the last report':'',
     c?.sizeChanged?'Context window size changed':'',
     state.model?`Model: ${state.model.name}`:'',

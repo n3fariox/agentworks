@@ -123,3 +123,17 @@ assert.equal(quotaFamily('harness'),'harness/default');
   assert.equal(withSharedQuota(emptyUsage(),state).throughput,null,'speed belongs to the session, not the account');
 }
 console.log('usage-status: all checks passed');
+
+// Harness totals are reported snapshots, not increments: replay must not double count.
+const contextToolEvent=counts=>({kind:'acp',data:{sessionUpdate:'usage_update',_meta:{'_agentworks/contextTools':counts}}});
+const counts={version:1,calls:6,list:3,trim:1,summarize:2};
+const counted=applyUsageEvent(emptyUsage(),contextToolEvent(counts));
+assert.deepEqual(applyUsageEvent(counted,contextToolEvent(counts)).contextTools,counts);
+assert.ok(usageView(counted).details.includes('Context tool calls: 6 · list 3 · trim 1 · summarize 2 (attempts; excludes automatic compaction)'));
+assert.equal(usageView(counted).label,usageView(emptyUsage()).label,'counts only appear in expanded details');
+assert.ok(!usageView(emptyUsage()).details.some(d=>d.startsWith('Context tool calls:')),'other providers do not show fabricated zero counts');
+assert.ok(usageView(applyUsageEvent(emptyUsage(),contextToolEvent({version:1,calls:0,list:0,trim:0,summarize:0}))).details.some(d=>d.startsWith('Context tool calls: 0')));
+for(const invalid of [{...counts,version:2},{...counts,calls:-1},{...counts,trim:0.5},{...counts,list:9},{...counts,summarize:undefined}]){
+  assert.deepEqual(applyUsageEvent(counted,contextToolEvent(invalid)).contextTools,counts,'invalid metadata does not replace the last valid count');
+}
+assert.deepEqual(applyUsageEvent(counted,{kind:'acp',data:{sessionUpdate:'usage_update',used:40,size:100}}).contextTools,counts);

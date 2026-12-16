@@ -192,6 +192,11 @@ pub struct TurnEnd {
 pub struct Meter {
     started: Instant,
     pub calls: u64,
+    /// Explicit context-tool invocations, including failed calls (not auto-compaction).
+    pub context_calls: u64,
+    pub context_lists: u64,
+    pub context_trims: u64,
+    pub context_summaries: u64,
     pub context: u64,
     pub window: Option<u64>,
     pub input: u64,
@@ -207,6 +212,10 @@ impl Meter {
         Self {
             started: Instant::now(),
             calls: 0,
+            context_calls: 0,
+            context_lists: 0,
+            context_trims: 0,
+            context_summaries: 0,
             context: 0,
             window,
             input: 0,
@@ -353,6 +362,17 @@ impl Agent {
                     finish: reply.finish,
                     calls: step + 1,
                 });
+            }
+            for (_, name, arguments) in &calls {
+                if name == context::CONTEXT {
+                    self.meter.context_calls += 1;
+                    match arguments["action"].as_str() {
+                        Some("list") => self.meter.context_lists += 1,
+                        Some("trim") => self.meter.context_trims += 1,
+                        Some("summarize") => self.meter.context_summaries += 1,
+                        _ => {}
+                    }
+                }
             }
             let agent = &*self;
             // At most MAX_PARALLEL_CALLS run at once; results keep the calls' order.
@@ -890,6 +910,49 @@ mod tests {
 
     #[cfg(not(windows))]
     #[tokio::test]
+    async fn context_calls_count_attempts_across_turns() {
+        let model = Arc::new(Scripted {
+            replies: Mutex::new(vec![
+                reply(
+                    ["list", "trim", "summarize", "invalid"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, action)| Part::ToolCall {
+                            id: format!("context-{i}"),
+                            name: context::CONTEXT.into(),
+                            arguments: json!({"action": action}),
+                        })
+                        .collect(),
+                    Finish::ToolCalls,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "done".into(),
+                    }],
+                    Finish::Stop,
+                ),
+                reply(
+                    vec![Part::Text {
+                        text: "again".into(),
+                    }],
+                    Finish::Stop,
+                ),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(model, Tools::new(std::env::temp_dir()));
+        let mut history = History::in_memory();
+        for text in ["inspect", "continue"] {
+            let (updates, _received) = mpsc::unbounded_channel();
+            agent.turn(&mut history, text, updates).await.unwrap();
+            assert_eq!(agent.meter.context_calls, 4);
+            assert_eq!(agent.meter.context_lists, 1);
+            assert_eq!(agent.meter.context_trims, 1);
+            assert_eq!(agent.meter.context_summaries, 1);
+        }
+    }
+
+    #[tokio::test]
     async fn context_edits_reach_the_next_request() {
         let model = Arc::new(Scripted {
             replies: Mutex::new(vec![
@@ -922,6 +985,10 @@ mod tests {
         let mut history = History::in_memory();
         let (updates, _received) = mpsc::unbounded_channel();
         agent.turn(&mut history, "count", updates).await.unwrap();
+        assert_eq!(agent.meter.context_calls, 1);
+        assert_eq!(agent.meter.context_summaries, 1);
+        assert_eq!(agent.meter.context_lists, 0);
+        assert_eq!(agent.meter.context_trims, 0);
         let seen = model.seen.lock().unwrap();
         // #2 call a, #3 its result, #4 the meter note became one summary.
         assert!(

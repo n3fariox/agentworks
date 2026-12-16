@@ -1136,14 +1136,21 @@ fn live(update: &Update, message: Option<&str>) -> Vec<Value> {
             "agent_thought_chunk",
             &format!("Summarized {replaced} earlier items to stay within the context window.\n"),
         )],
-        Update::Meter(meter) => meter.window.map_or_else(Vec::new, |size| {
-            let mut update =
-                json!({"sessionUpdate": "usage_update", "used": meter.context, "size": size});
-            if meter.unpriced == 0 {
+        Update::Meter(meter) => {
+            let mut update = json!({"sessionUpdate": "usage_update",
+            "_meta": {"_agentworks/contextTools": {
+                "version": 1, "calls": meter.context_calls, "list": meter.context_lists,
+                "trim": meter.context_trims, "summarize": meter.context_summaries
+            }}});
+            if let Some(size) = meter.window {
+                update["used"] = json!(meter.context);
+                update["size"] = json!(size);
+            }
+            if meter.window.is_some() && meter.unpriced == 0 {
                 update["cost"] = json!({"amount": meter.cost, "currency": "USD"});
             }
             vec![update]
-        }),
+        }
     }
 }
 
@@ -1583,12 +1590,32 @@ mod tests {
             ..Default::default()
         });
         let update = live(&Update::Meter(meter.clone()), None);
+        assert_eq!(update[0]["_meta"]["_agentworks/contextTools"]["calls"], 0);
         assert_eq!(update[0]["used"], 100);
         assert_eq!(update[0]["size"], 1000);
         assert_eq!(update[0]["cost"]["amount"], 0.5);
         meter.record(&provider::Usage::default());
         let update = live(&Update::Meter(meter), None);
         assert!(update[0].get("cost").is_none());
+    }
+
+    #[test]
+    fn usage_reports_context_tool_counts_even_without_a_known_window() {
+        let mut meter = Meter::new(None);
+        meter.context_calls = 7;
+        meter.context_lists = 3;
+        meter.context_trims = 1;
+        meter.context_summaries = 2;
+        let update = live(&Update::Meter(meter), None);
+        assert!(update[0].get("used").is_none());
+        assert!(update[0].get("size").is_none());
+        assert!(update[0].get("cost").is_none());
+        assert_eq!(
+            update[0]["_meta"]["_agentworks/contextTools"],
+            json!({
+                "version": 1, "calls": 7, "list": 3, "trim": 1, "summarize": 2
+            })
+        );
     }
 
     #[test]
