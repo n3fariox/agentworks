@@ -148,8 +148,8 @@ test('browser loads multiple older pages, keeps the reading position and ends at
   await messages.evaluate(n=>n.scrollTo({top:0,behavior:'instant'}));
   // Anchor on a fully rendered prompt near the top and remember where the reader sees it.
   const anchorText=`Prompt ${initial.prompts[1]}`;
-  // Formatted user Markdown renders as a paragraph, so its text ends with a newline.
-  const anchor=page.locator('#messages .message.user .message-body',{hasText:new RegExp(`^${anchorText}\\s*$`)});
+  // Formatted user Markdown wraps the paragraph in a reply block, so its text has surrounding whitespace.
+  const anchor=page.locator('#messages .message.user .message-body',{hasText:new RegExp(`^\\s*${anchorText}\\s*$`)});
   const offset=async()=>{const [a,m]=await Promise.all([anchor.boundingBox(),messages.boundingBox()]);return a.y-m.y;};
   const seen=await offset();
   await page.locator('.history-more').click();
@@ -229,4 +229,72 @@ test('notification deep links load older pages and focus the result of the sourc
   await page.goto(base+'/?'+new URLSearchParams({notificationSession:session.id,notificationSeq:String(seq),notificationEvent:'turnEnd'}));
   await expect(page.locator('.notification-target')).toContainText('Reply 1 done');
   await expect(page.locator('.notification-target')).toBeInViewport();
+});
+
+test('browser opens long history immediately at the newest message without smooth-scroll animation and renders newest markdown first',async({page})=>{
+  const pad='\n\n'+'- list item with **markdown** formatting\n'.repeat(420);
+  const big=await api('/api/sessions',{provider:'demo',cwd:join(fixture,'project'),title:'Newest first history'});
+  try{
+    for(let i=0;i<150;i++){const s=await api(`/api/sessions/${big.id}`);if(s.session.status==='idle')break;await new Promise(r=>setTimeout(r,100));}
+    await stopChild(server);
+    const d=new DatabaseSync(db());
+    try{
+      let seq=JSON.parse(d.prepare('SELECT state FROM sessions WHERE id=?').get(big.id).state).seq;
+      const insert=d.prepare('INSERT INTO events(session_id,seq,payload) VALUES (?,?,?)');
+      d.exec('BEGIN');
+      for(let i=1;i<=8;i++){
+        const reply=i===8?`Reply 8 newest\n\n\`\`\`js\n${'const line = 1;\n'.repeat(40)}\`\`\`\n`:`Reply ${i}${pad}`;
+        for(const e of [{kind:'user',data:{text:`Big prompt ${i}`,requestId:`big-${i}`}},
+          {kind:'acp',data:{sessionUpdate:'agent_message_chunk',messageId:`big-msg-${i}`,content:{type:'text',text:reply}}},
+          {kind:'turn_end',data:{stopReason:'end_turn'}}]){
+          seq++;insert.run(big.id,seq,JSON.stringify({seq,...e}));
+        }
+      }
+      d.prepare("UPDATE sessions SET state=json_set(state,'$.seq',CAST(? AS INTEGER)) WHERE id=?").run(seq,big.id);
+      d.exec('COMMIT');
+    }finally{d.close();}
+    await start();
+
+    const batches=[];
+    await page.route('**/api/markdown/batch',async route=>{
+      batches.push(route.request().postDataJSON().items.map(i=>i.text.split('\n')[0]));
+      await route.continue();
+    });
+    await page.addInitScript(id=>{
+      localStorage.setItem('agentworks-session',id);
+      window.__scrollSamples=[];
+      const attach=()=>{
+        const area=document.getElementById('messages');
+        if(!area)return false;
+        area.addEventListener('scroll',()=>{
+          window.__scrollSamples.push({top:area.scrollTop,height:area.scrollHeight,client:area.clientHeight,count:area.querySelectorAll('.message').length});
+        },{passive:true});
+        return true;
+      };
+      document.addEventListener('DOMContentLoaded',attach,{once:true});
+    },big.id);
+
+    await page.goto(base+'/');
+    await expect(page.locator('#prompt')).toBeEnabled({timeout:15000});
+    await expect(page.locator('#messages .message.assistant .message-body.markdown').last()).toContainText('Reply 8 newest');
+
+    // Multiple batches were sent, and the newest message was in the very first batch.
+    expect(batches.length).toBeGreaterThan(1);
+    expect(batches[0][0]).toBe('Reply 8 newest');
+
+    // Every scroll sample after messages populated stayed at the bottom (no top-to-bottom animation).
+    const state=await page.evaluate(()=>{
+      const area=document.getElementById('messages');
+      return {samples:window.__scrollSamples,top:area.scrollTop,height:area.scrollHeight,client:area.clientHeight};
+    });
+    expect(state.height).toBeGreaterThan(state.client*2);
+    expect(state.top+state.client).toBeGreaterThanOrEqual(state.height-2);
+    const populatedSamples=state.samples.filter(s=>s.count>=16&&s.height>s.client);
+    expect(populatedSamples.length).toBeGreaterThan(0);
+    for(const sample of populatedSamples){
+      expect(sample.top+sample.client).toBeGreaterThanOrEqual(sample.height-2);
+    }
+  }finally{
+    await fetch(base+`/api/sessions/${big.id}`,{method:'DELETE',headers:{Origin:base}}).catch(()=>{});
+  }
 });

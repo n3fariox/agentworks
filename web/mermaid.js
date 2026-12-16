@@ -2,7 +2,7 @@ import {appUrl} from './hosting.js';
 
 // Only the unpredictable class supplied by the Markdown parser can opt a fence in.
 // Raw HTML language-mermaid elements and ordinary source previews stay literal.
-export function enhanceMermaid(container,marker){
+export function enhanceMermaid(container,marker,onLayout){
   if(!/^language-awmermaid-[a-f0-9]{16}$/.test(marker||''))return;
   for(const code of container.querySelectorAll('pre > code')){
     if(!code.classList.contains(marker)||code.parentElement.closest('.mermaid-block'))continue;
@@ -21,9 +21,12 @@ export function enhanceMermaid(container,marker){
     pre.replaceWith(block);block.append(button,frame,pre,status);show();
     function finish(error,height){
       if(done)return;done=true;clearTimeout(timer);window.removeEventListener('message',receive);
-      if(error){failed=true;source=true;button.hidden=true;frame.remove();block.classList.add('mermaid-error');status.textContent='Unable to render Mermaid diagram: '+error;}
-      else{status.hidden=true;frame.style.height=Math.min(1600,Math.max(80,height||200))+'px';}
-      show();
+      const apply=()=>{
+        if(error){failed=true;source=true;button.hidden=true;frame.remove();block.classList.add('mermaid-error');status.textContent='Unable to render Mermaid diagram: '+error;}
+        else{status.hidden=true;frame.style.height=Math.min(1600,Math.max(80,height||200))+'px';}
+        show();
+      };
+      if(onLayout)onLayout(apply);else apply();
     }
     function receive(event){
       if(event.source!==frame.contentWindow||event.data?.type!=='agentworks-mermaid-result')return;

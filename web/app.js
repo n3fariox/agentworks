@@ -88,7 +88,23 @@ let sidebarView=localStorage.getItem('agentworks-sidebar-view')==='hosts'?'hosts
 let collapsedGroups=new Set(readStorage(localStorage,'agentworks-tree-collapsed',[]));
 let editingProject=null,savingProject=false;
 const drafts=readStorage(sessionStorage,'agentworks-drafts',{});
-const scrollPositions=new Map();let restoreScroll=null;
+const scrollPositions=new Map();let restoreScroll=null,pendingInitialScroll=false,pinBottomScheduled=false,pinBottomNeeded=false;
+function isAtBottom(area){return !area.hidden&&!$('session-chat').hidden&&area.scrollHeight-area.scrollTop-area.clientHeight<100;}
+// Keep the bottom anchored across async Markdown/Mermaid height changes when the reader hasn't scrolled up.
+function pinBottomBeforeMutation(body){
+  const area=$('messages');
+  if(!pinBottomNeeded&&restoreScroll===null&&!notificationTarget&&(!body||body.closest('#messages')===area)&&isAtBottom(area))pinBottomNeeded=true;
+  if(pinBottomNeeded&&!pinBottomScheduled){
+    pinBottomScheduled=true;
+    queueMicrotask(()=>{
+      pinBottomScheduled=false;
+      if(!pinBottomNeeded)return;
+      pinBottomNeeded=false;
+      const area=$('messages');
+      if(!area.hidden&&!$('session-chat').hidden)area.scrollTo({top:area.scrollHeight,behavior:'instant'});
+    });
+  }
+}
 let config, sessions=[], active=null, socket=null, generation=0, connected=false;
 // U-07: per-session composer usage statusline. Context and cost come only from this
 // session's events; account quota also takes newer reports from sessions sharing its account.
@@ -804,7 +820,7 @@ function clearLiveNotices(){
     return true;
   });
 }
-function resetTranscript(){messageEntities=new Map();planEntities=new Map();seenNotices=new Set();eventSeq=null;backgroundJobs.reset();subagents.reset();transcript=[];tools=new Map();compactions=new Map();approvals=new Map();assistant=null;nodes.clear();turnEnds=new Map();workLogs?.reset();$('messages').replaceChildren();$('approval-area').replaceChildren();}
+function resetTranscript(){pinBottomNeeded=false;messageEntities=new Map();planEntities=new Map();seenNotices=new Set();eventSeq=null;backgroundJobs.reset();subagents.reset();transcript=[];tools=new Map();compactions=new Map();approvals=new Map();assistant=null;nodes.clear();turnEnds=new Map();workLogs?.reset();$('messages').replaceChildren();$('approval-area').replaceChildren();}
 // Keep the session identity in sync across desktop and phone layouts.
 function setTitle(title){$('header-title').textContent=title;$('session-heading-title').textContent=title;$('session-location-title').textContent=title;$('session-location-title').title=title;}
 // Phone navigation: the session browser and a chat are separate history
@@ -979,7 +995,7 @@ async function revealNotificationTarget(){
       const item=transcript.findLast(item=>{const seq=Number(item.id.split(':').at(-2));return Number.isSafeInteger(seq)&&seq<=target.seq;});
       node=item&&nodes.get(item.id);
     }
-    node??=$('session-state');node.tabIndex=-1;node.classList.add('notification-target');node.scrollIntoView({block:'center'});node.focus({preventScroll:true});
+    node??=$('session-state');node.tabIndex=-1;node.classList.add('notification-target');node.scrollIntoView({block:'center',behavior:'instant'});node.focus({preventScroll:true});
     setTimeout(()=>node.classList.remove('notification-target'),3000);notificationTarget=null;
   }catch(error){toast('Could not locate the alert in session history: '+error.message);notificationTarget=null;}
   finally{revealingNotification=false;if(notificationTarget&&notificationTarget!==target)requestAnimationFrame(revealNotificationTarget);}
@@ -1005,7 +1021,7 @@ function selectSession(s,{history:pushHistory=true}={}) {
     return;
   }
   if(active){drafts[active.id]=$('prompt').value;sessionStorage.setItem('agentworks-drafts',JSON.stringify(drafts));scrollPositions.set(active.id,$('messages').scrollTop);}
-  $('prompt').value=drafts[s.id]||'';restoreScroll=scrollPositions.get(s.id)??null;
+  $('prompt').value=drafts[s.id]||'';restoreScroll=scrollPositions.get(s.id)??null;pendingInitialScroll=restoreScroll===null;
   clearTimeout(retryTimer);generation++;socket?.close();socket=null;connected=false;
   active=s;storedEvents=[];older={mode:'none',loading:false,error:''};currentUserSeq=null;promptRecovery.render();status=s.status;modelConfig=null;permissionModes=null;sessionConfig=null;availableCommands=[];commandsOpen=false;renderCommands();mentions.close();taskMentions.close();taskMentions.refresh();composerMenu.close();sessionMenu.close();resetTranscript();usageStatus.reset();inputQueue.reset();
   localStorage.setItem('agentworks-session',s.id);$('welcome').hidden=true;$('conversation').hidden=false;
@@ -1588,7 +1604,7 @@ function renderUserMessage(message,body){
       message.userFormatPending=true;
       formatUserLines(id,message.text).then(lines=>{
         message.userLines=lines;
-        if(lines&&body.dataset.source===message.text&&body.dataset.format==='plain'){paintUserLines(body,message.text,lines);decorateMarkdown(body);}
+        if(lines&&body.dataset.source===message.text&&body.dataset.format==='plain'){pinBottomBeforeMutation(body);paintUserLines(body,message.text,lines);decorateMarkdown(body);}
       }).catch(()=>{}).finally(()=>{message.userFormatPending=false;});
     }
   }
@@ -1608,9 +1624,10 @@ function updateUserMarkdown(message,body){
     try{
       const result=await renderMarkdown({text,user:true,...(sessionId?{sessionId}:{})});
       if(body.dataset.source!==text||body.dataset.format!==format||active?.id!==sessionId)return;
-      message.html=result.html;body.innerHTML=result.html;body.classList.add('markdown');decorateReplyBlocks(body,result);decorateMarkdown(body,message.referenceCwd?message.referenceCwd.replace(/\/$/,'')+'/':'');enhanceMermaid(body,result.mermaidClass);display.enhance(body,message.id);
+      pinBottomBeforeMutation(body);
+      message.html=result.html;body.innerHTML=result.html;body.classList.add('markdown');decorateReplyBlocks(body,result);decorateMarkdown(body,message.referenceCwd?message.referenceCwd.replace(/\/$/,'')+'/':'');enhanceMermaid(body,result.mermaidClass,apply=>{pinBottomBeforeMutation(body);apply();});display.enhance(body,message.id);
     }catch{/* The original text stays readable if rendering is unavailable. */}
-  },200);
+  },0);
 }
 // Messages rendered in the same tick share one request: opening a transcript renders
 // every message, and over a slow link one round trip each dominates the load.
@@ -1629,9 +1646,9 @@ function flushMarkdown(){
     // (`{"items":[...]}` plus a comma per item); an oversized message goes alone.
     const batch=[];let bytes=12;
     while(pending.length&&batch.length<MARKDOWN_BATCH_ITEMS){
-      const size=utf8.encode(JSON.stringify(pending[0].request)).byteLength+1;
+      const size=utf8.encode(JSON.stringify(pending.at(-1).request)).byteLength+1;
       if(batch.length&&bytes+size>MARKDOWN_BATCH_BYTES)break;
-      bytes+=size;batch.push(pending.shift());
+      bytes+=size;batch.push(pending.pop());
     }
     api('/api/markdown/batch',{method:'POST',body:JSON.stringify({items:batch.map(b=>b.request)})}).then(
       response=>batch.forEach((b,i)=>response?.results?.[i]?b.resolve(response.results[i]):b.reject(new Error('Markdown result missing'))),
@@ -1688,12 +1705,13 @@ function updateMarkdown(message,body){
     try{
       // Agent messages name their session so its chat.agent formatters apply; inbox deliveries don't.
       const result=await renderMarkdown({text,...(message.inboxDelivery||!active?{}:{sessionId:active.id})});
-      message.html=result.html;body.innerHTML=result.html;body.classList.add('markdown');decorateReplyBlocks(body,result);decorateMarkdown(body,message.referenceCwd?message.referenceCwd.replace(/\/$/,'')+'/':'');enhanceMermaid(body,result.mermaidClass);display.enhance(body,message.id);
+      pinBottomBeforeMutation(body);
+      message.html=result.html;body.innerHTML=result.html;body.classList.add('markdown');decorateReplyBlocks(body,result);decorateMarkdown(body,message.referenceCwd?message.referenceCwd.replace(/\/$/,'')+'/':'');enhanceMermaid(body,result.mermaidClass,apply=>{pinBottomBeforeMutation(body);apply();});display.enhance(body,message.id);
     }catch{body.textContent=message.text;}finally{
       message.markdownPending=false;
       if(text!==message.text){delete body.dataset.source;updateMarkdown(message,body);}
     }
-  },status==='idle'?0:250);
+  },BUSY.includes(status)?250:0);
 }
 function renderComposer(){
   markdownComposer.sync({markdown:display.preferences().userMarkdown==='on',sessionId:active?.id});
@@ -1804,7 +1822,9 @@ function draw(){
       };card.append(button);
     }pending.append(card);
   }
-  if(restoreScroll!==null&&visible){area.scrollTop=restoreScroll;restoreScroll=null;}else if(atBottom)area.scrollTop=area.scrollHeight;
+  const loaded=transcript.length>0||eventSeq!==null;
+  if(restoreScroll!==null&&visible&&loaded){area.scrollTo({top:restoreScroll,behavior:'instant'});restoreScroll=null;}
+  else if(visible&&!notificationTarget&&((pendingInitialScroll&&loaded)||atBottom)){area.scrollTo({top:area.scrollHeight,behavior:'instant'});if(loaded)pendingInitialScroll=false;}
 }
 $('new-session').onclick=()=>openCreate();$('welcome-new').onclick=()=>openCreate();
 $('view-hosts').onclick=()=>setSidebarView('hosts');$('view-projects').onclick=()=>setSidebarView('projects');
@@ -2149,7 +2169,7 @@ async function deleteSession(session,providerHistory=false){
 }
 $('close-session').onclick=()=>deleteSession(active);
 $('delete-provider-history').onclick=()=>deleteSession(active,true);
-function closeActive({history:historyMode='replace'}={}){generation++;socket?.close();clearTimeout(retryTimer);active=null;github.sessionChanged();localStorage.removeItem('agentworks-session');$('conversation').hidden=true;$('welcome').hidden=false;setTitle('Overview');if(historyMode)navigateHistory(historyMode);}
+function closeActive({history:historyMode='replace'}={}){generation++;socket?.close();clearTimeout(retryTimer);active=null;restoreScroll=null;pendingInitialScroll=false;pinBottomNeeded=false;github.sessionChanged();localStorage.removeItem('agentworks-session');$('conversation').hidden=true;$('welcome').hidden=false;setTitle('Overview');if(historyMode)navigateHistory(historyMode);}
 function applyRoots(){
   $('project-roots').replaceChildren();
   for(const root of config.roots){const option=el('option');option.value=root;$('project-roots').append(option);}
