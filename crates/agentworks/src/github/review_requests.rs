@@ -229,6 +229,7 @@ mod tests {
                 assigned: true,
                 review_requested: true,
                 pushed: false,
+                commented: false,
                 include_existing: false,
             };
             mode.store(0, Ordering::SeqCst);

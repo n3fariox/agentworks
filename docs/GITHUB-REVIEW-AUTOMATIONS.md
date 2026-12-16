@@ -123,6 +123,16 @@ GitHub API requests and `gh` credential lookup stay on the main host. The accoun
 
 Callbacks receive the existing typed `WorkflowContext` and `Event`. `event.kind` is a selected observed transition. `event.data` contains `pr`, `assigned`, `reviewRequested`, `initial`, and `subscription`. If both selected transitions happen together they coalesce into one occurrence (`event.kind` is `pr.review_requested`, with both flags true). `pr` includes host/owner/repo/number, normalized PR status, URL and head SHA.
 
+## Comment events
+
+Select `pr.commented` in `events`, or choose **New comments on a PR one of my sessions follows** in the automation form. Assignment (`pr.assigned_to_me`) and review-request (`pr.review_requested`) events remain available independently.
+
+Comments are polled on open PRs tracked by non-archived sessions in the automation's project and selected repository. Conversation comments, published inline review comments, and submitted reviews each produce an occurrence with `event.data.comment`: `id`, `kind` (`conversation`, `inline`, or `review`), `body`, `author`, `url`, `createdAt`, and optional `path`, `line`, and review `state`. Pending reviews are excluded. Each new identity fires once; editing an existing comment does not fire again. A submitted review and its inline comments are separate occurrences.
+
+The first observation of each PR establishes a baseline unless `include_existing` is true. Comment baselines are independent of assignment, review-request, and push selection, and persist across restarts. Fetches use the selected account, share the host's serialized request and backoff machinery, and cache each PR for the polling interval. Each category is bounded to 500 entries per PR; incomplete, oversized, or failed responses retain the previous baseline and report a polling error. Comments removed entirely between polls may be missed.
+
+The generated handler skips drafts and comments authored by the selected account, then queues the comment body and configured instructions to the single matching session. With zero or multiple matching sessions it skips. Handwritten handlers receive comments from every author and can choose their own policy.
+
 ## Push events
 
 `pr.pushed` fires when the head SHA changes on an open PR in the subscription's repository that a non-archived session of the automation's project tracks, by explicit attachment or by its checkout's branch. It needs no GitHub request: the scheduler reads the sessions' own PR tracking baselines, so pushes are seen at the polling interval, and within seconds when an octobot stream is connected (a hint refreshes that PR and wakes the sessions showing it). Push detection keeps its own baseline (`<trigger>#pushed`) and runs even while the review-request search fails; a failure of either is reported in the poll status without blocking the other.

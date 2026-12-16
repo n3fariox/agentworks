@@ -1,8 +1,10 @@
 //! GitHub context. Git metadata may come from workers; credentials and API
 //! traffic always belong to this server's OS user. No agent write tools here.
 mod browser;
+mod comments;
 pub(crate) mod octobot;
 mod review_requests;
+pub(crate) use comments::comments;
 mod session_pivot;
 use crate::{ApiResult, App, fail, session};
 use axum::{
@@ -83,6 +85,7 @@ pub struct Hub {
 #[derive(Default)]
 struct HubState {
     review_requests: HashMap<String, (Instant, Value)>,
+    comments: HashMap<String, (Instant, Value)>,
     discovery: Option<(Instant, Result<Vec<Account>, String>)>,
     snapshots: HashMap<String, (Instant, Value)>,
     failures: HashMap<String, (u64, String)>,

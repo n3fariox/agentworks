@@ -127,6 +127,7 @@ pub(super) fn resolve_source(
             assigned: events.contains(&json!("pr.assigned_to_me")),
             review_requested: events.contains(&json!("pr.review_requested")),
             pushed: events.contains(&json!("pr.pushed")),
+            commented: events.contains(&json!("pr.commented")),
             include_existing: descriptor["includeExisting"] == true,
         };
         if schedule.is_some() {

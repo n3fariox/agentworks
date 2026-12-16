@@ -21,6 +21,8 @@ pub struct GithubReview {
     /// Head changes on open PRs linked to sessions in the automation's project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pushed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commented: bool,
     #[serde(default)]
     pub include_existing: bool,
 }
@@ -41,7 +43,7 @@ impl GithubReview {
                 .login
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-            || !(self.assigned || self.review_requested || self.pushed)
+            || !(self.assigned || self.review_requested || self.pushed || self.commented)
         {
             return Err(
                 "Choose a GitHub host, owner, repository, account and at least one GitHub trigger",
@@ -119,6 +121,7 @@ fn observe(
     // reset it and replay existing requests.
     let scope = serde_json::to_string(&GithubReview {
         pushed: false,
+        commented: false,
         ..review_scope.clone()
     })?;
     let trigger_name = trigger_name(recipe);
@@ -178,6 +181,59 @@ fn observe(
         .save_baseline(&def.id, trigger_name, &scope, &snapshot.to_string())?;
     tx.commit()?;
     Ok(fired)
+}
+/// Comments have their own baseline; membership and push choices cannot reset it.
+fn observe_comments(
+    db: &mut Store,
+    def: &Definition,
+    recipe: &scripts::Resolved,
+    snapshot: &Value,
+    at: u64,
+) -> Result<()> {
+    let scope = recipe.scope.as_ref().ok_or("Missing comment scope")?;
+    let key = format!("{}#commented", trigger_name(recipe));
+    let identity = json!([
+        "commented",
+        scope.host,
+        scope.owner,
+        scope.repo,
+        scope.login
+    ])
+    .to_string();
+    let tx = db.transaction()?;
+    let previous: Option<Value> = tx
+        .reviews()
+        .baseline(&def.id, &key)?
+        .filter(|(s, _)| *s == identity)
+        .map(|(_, s)| serde_json::from_str(&s))
+        .transpose()?;
+    for (number, row) in snapshot.as_object().ok_or("Invalid comment snapshot")? {
+        let old = previous.as_ref().and_then(|p| p.get(number));
+        let initial = old.is_none();
+        if initial && !scope.include_existing {
+            continue;
+        }
+        for (id, comment) in row["comments"].as_object().ok_or("Invalid comment list")? {
+            if old.is_some_and(|p| p["comments"].get(id).is_some()) {
+                continue;
+            }
+            let payload = json!({"kind":"pr.commented","number":number.parse::<u64>()?,
+                "pr":event_pr(scope, number, &row["pr"]),"comment":comment,"initial":initial,
+                "assigned":false,"reviewRequested":false,"subscription":scope,
+                "recipe":{"script":recipe.script.name,"hash":recipe.script.hash,"source":recipe.source,"handler":trigger_name(recipe)}});
+            tx.reviews().append_event(
+                &Uuid::new_v4().to_string(),
+                &def.id,
+                def.revision,
+                &payload.to_string(),
+                at,
+            )?;
+        }
+    }
+    tx.reviews()
+        .save_baseline(&def.id, &key, &identity, &snapshot.to_string())?;
+    tx.commit()?;
+    Ok(())
 }
 /// Head SHAs a push baseline remembers per PR. A head seen before never counts
 /// as a push again, so a lagging session cannot move it backwards and forwards.
@@ -564,8 +620,19 @@ async fn tick(app: &App) -> Result<()> {
                     } else {
                         None
                     };
-                    let linked = if scope.pushed {
+                    let linked = if scope.pushed || scope.commented {
                         Some(linked_heads(app, &def, scope, now()).await)
+                    } else {
+                        None
+                    };
+                    let comments = if scope.commented {
+                        match &linked {
+                            Some(Ok(linked)) => {
+                                Some(crate::github::comments(app, scope, linked).await)
+                            }
+                            Some(Err(e)) => Some(Err(e.clone())),
+                            None => None,
+                        }
                     } else {
                         None
                     };
@@ -610,7 +677,18 @@ async fn tick(app: &App) -> Result<()> {
                         Some(Err(e)) => errors.push(format!("{name}: {e}")),
                         None => {}
                     }
-                    match linked {
+                    match comments {
+                        Some(Ok(snapshot)) => observe_comments(
+                            &mut app.store.lock().unwrap(),
+                            &def,
+                            &recipe,
+                            &snapshot,
+                            now(),
+                        )?,
+                        Some(Err(e)) => errors.push(format!("{name} comments: {e}")),
+                        None => {}
+                    }
+                    match linked.filter(|_| scope.pushed) {
                         Some(Ok(linked)) => observe_pushes(
                             &mut app.store.lock().unwrap(),
                             &def,
@@ -972,6 +1050,9 @@ async fn decide(
     } else {
         json!({"pr":payload["pr"],"assigned":payload["assigned"],"reviewRequested":payload["reviewRequested"],"initial":payload["initial"],"subscription":payload["subscription"]})
     };
+    if kind == "pr.commented" {
+        data["comment"] = payload["comment"].clone();
+    }
     if kind == "pr.pushed" {
         data["before"] = payload["before"].clone();
         data["checkedOut"] = payload["checkedOut"].clone();
@@ -1621,6 +1702,64 @@ mod tests {
     fn observe(db: &mut Store, def: &Definition, value: &Value, at: u64) -> Result<()> {
         super::observe(db, def, &recipe(def), value, &HashMap::new(), at).map(drop)
     }
+    #[tokio::test]
+    async fn comment_occurrences_baseline_edits_restarts_and_dispatch() {
+        let f = crate::github_tracking::tests::Fixture::new().await;
+        let def = configure_with(
+            &f,
+            json!({"assigned":false,"reviewRequested":false,"commented":true}),
+        );
+        attach(&f.app, &f.s.id, 17);
+        let recipe = recipe_with(
+            &def,
+            &json!({"assigned":false,"reviewRequested":false,"commented":true}),
+        );
+        let mut snapshot = json!({"17":{"pr":{"number":17,"state":"OPEN","headSha":"a".repeat(40)},"comments":{"conversation:1":{"id":1,"kind":"conversation","body":"Old comment","author":"reviewer"}}}});
+        {
+            let mut store = f.app.store.lock().unwrap();
+            observe_comments(&mut store, &def, &recipe, &snapshot, 1).unwrap();
+            assert!(events(store.test_connection()).is_empty());
+            snapshot["17"]["comments"]["conversation:1"]["body"] = json!("Edited comment");
+            observe_comments(&mut store, &def, &recipe, &snapshot, 2).unwrap();
+            assert!(events(store.test_connection()).is_empty());
+            snapshot["17"]["comments"]["inline:2"] = json!({"id":2,"kind":"inline","body":"Please fix the race","author":"reviewer","url":"https://github.com/team/repo/pull/17#discussion_r2"});
+            observe_comments(&mut store, &def, &recipe, &snapshot, 3).unwrap();
+            // Re-resolving the recipe preserves the persisted baseline.
+            let restored = recipe_with(&def, &json!({"commented":true}));
+            observe_comments(&mut store, &def, &restored, &snapshot, 4).unwrap();
+            assert_eq!(events(store.test_connection()).len(), 1);
+        }
+        let rows = events(f.app.store.lock().unwrap().test_connection());
+        assert_eq!(rows[0].1["kind"], "pr.commented");
+        assert_eq!(rows[0].1["comment"]["body"], "Please fix the race");
+        dispatch_with_snapshot(&f.app, &def, &rows[0].0, &rows[0].1)
+            .await
+            .unwrap();
+        assert!(
+            f.s.data.lock().unwrap().input_queue.items[0]
+                .text
+                .contains("Please fix the race")
+        );
+        snapshot["17"]["comments"]["conversation:3"] = json!({"id":3,"kind":"conversation","body":"My reply","author":"fixture"});
+        {
+            let mut store = f.app.store.lock().unwrap();
+            observe_comments(&mut store, &def, &recipe, &snapshot, 5).unwrap();
+        }
+        let rows = events(f.app.store.lock().unwrap().test_connection());
+        let own = rows.iter().find(|(_, p)| p["comment"]["author"] == "fixture").unwrap();
+        dispatch_with_snapshot(&f.app, &def, &own.0, &own.1).await.unwrap();
+        assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
+        // Opting into existing comments applies when a PR is first observed.
+        let backlog = recipe_with(&def, &json!({"commented":true,"includeExisting":true}));
+        snapshot["18"] = snapshot["17"].clone();
+        snapshot["18"]["pr"]["number"] = json!(18);
+        let mut store = f.app.store.lock().unwrap();
+        observe_comments(&mut store, &def, &backlog, &snapshot, 6).unwrap();
+        let rows = events(store.test_connection());
+        assert_eq!(rows.iter().filter(|(_, p)| p["number"] == 18 && p["initial"] == true).count(), 3);
+
+    }
+
     #[test]
     fn script_bindings_are_untimed_and_validated() {
         let mut def = definition();

@@ -213,8 +213,8 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
                 && events
                     .items
                     .iter()
-                    .all(|s| { matches!(s.as_str(), "pr.assigned_to_me" | "pr.review_requested" | "pr.pushed") }),
-            "events must select one or more of pr.assigned_to_me, pr.review_requested and pr.pushed"
+                    .all(|s| { matches!(s.as_str(), "pr.assigned_to_me" | "pr.review_requested" | "pr.pushed" | "pr.commented") }),
+            "events must select one or more of pr.assigned_to_me, pr.review_requested, pr.pushed and pr.commented"
         );
         // Repeating an event selects it once, as it always has.
         let mut events = events.items;
