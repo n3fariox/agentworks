@@ -1740,14 +1740,18 @@ mod tests {
                 .text
                 .contains("Please fix the race")
         );
-        snapshot["17"]["comments"]["conversation:3"] = json!({"id":3,"kind":"conversation","body":"My reply","author":"fixture"});
+        snapshot["17"]["comments"]["conversation:3"] = json!({"id":3,"kind":"conversation","body":"My reply","author":"FiXtUrE"});
         {
             let mut store = f.app.store.lock().unwrap();
             observe_comments(&mut store, &def, &recipe, &snapshot, 5).unwrap();
         }
         let rows = events(f.app.store.lock().unwrap().test_connection());
-        let own = rows.iter().find(|(_, p)| p["comment"]["author"] == "fixture").unwrap();
-        dispatch_with_snapshot(&f.app, &def, &own.0, &own.1).await.unwrap();
+        let own = rows.iter().find(|(_, p)| p["comment"]["id"] == 3).unwrap();
+        // The normal observer lowercases login; the handler must also tolerate
+        // a mixed-case subscription in an event snapshot.
+        let mut mixed_case = own.1.clone();
+        mixed_case["subscription"]["login"] = json!("Fixture");
+        dispatch_with_snapshot(&f.app, &def, &own.0, &mixed_case).await.unwrap();
         assert_eq!(f.s.data.lock().unwrap().input_queue.items.len(), 1);
         // Opting into existing comments applies when a PR is first observed.
         let backlog = recipe_with(&def, &json!({"commented":true,"includeExisting":true}));

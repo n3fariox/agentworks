@@ -109,7 +109,7 @@ fn generate_from(form: &Form, template: &str) -> Result<String, String> {
     if form.commented {
         source = source.replace("    if event.kind == \"pr.pushed\":", r#"    if event.kind == "pr.commented":
         comment = event.data["comment"]
-        if (comment.get("author") or "").lower() == event.data["subscription"]["login"]:
+        if (comment.get("author") or "").lower() == event.data["subscription"]["login"].lower():
             return [skip("Comment from the watched account")]
         if len(matches) != 1:
             return [skip("No single session to handle this comment")]
