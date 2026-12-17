@@ -974,12 +974,6 @@ impl Session {
         if newly_failed.is_empty() {
             return Ok(());
         }
-        for failure in &newly_failed {
-            eprintln!(
-                "agentworks-claude-acp: MCP server '{}' {}",
-                failure.name, failure.detail
-            );
-        }
         if bridge.notices.load(Ordering::Relaxed) {
             update(cx, &self.id, mcp_notice_update(&newly_failed))?;
         } else {

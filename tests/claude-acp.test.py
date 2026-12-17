@@ -1201,6 +1201,9 @@ class V2Tests(BridgeFixture):
         notices = self.updates("notice")
         self.assertEqual(len(notices), 2)
         self.assertEqual(notices[1]["description"], "crashed")
+        self.process.stdin.close()
+        self.process.wait(timeout=5)
+        self.assertEqual(self.process.stderr.read(), "")
 
 
 if __name__ == "__main__":
