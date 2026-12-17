@@ -133,7 +133,7 @@ pub fn report(app: &App, s: &Session, req: Report) -> mail::Result<Value> {
 }
 pub fn get(app: &App, a: &mail::Actor, req: Query) -> mail::Result<Value> {
     let grants = mail::actor_access(app, a)?;
-    if !grants.communicate && !mail::coordinator(&grants) {
+    if !grants.communicate && !mail::coordinator(&grants) && !mail::is_paired(a) {
         return Err(fail(
             StatusCode::FORBIDDEN,
             "Completion report access is not granted",
@@ -144,7 +144,11 @@ pub fn get(app: &App, a: &mail::Actor, req: Query) -> mail::Result<Value> {
         None
     } else {
         let target = mail::peer_for(app, a, id)?;
-        if !mail::coordinator(&grants) {
+        let pair_link = a
+            .session
+            .as_ref()
+            .is_some_and(|s| mail::is_pair_between(s, &target));
+        if !mail::coordinator(&grants) && !pair_link {
             mail::require(app, &target, "communicate")?;
         }
         // The orchestrator reads reports saved in the target's current project.

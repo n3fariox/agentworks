@@ -43,6 +43,7 @@ pub(crate) async fn inspect(app: &App, s: &Session) -> Inspection {
                 .values()
                 .filter(|other| {
                     other.id != s.id
+                        && !crate::communication::is_pair_between(s, other)
                         && other.host_id == s.host_id
                         && other.cwd().starts_with(&o.path)
                 })
@@ -736,5 +737,51 @@ mod tests {
         let restored = restore_in(&f.app, &owned).await.unwrap().unwrap();
         assert_eq!(restored["branch"], "elsewhere");
         assert_eq!(git(&f.worktree, &["branch", "--show-current"]), "elsewhere");
+    }
+
+    #[tokio::test]
+    async fn paired_partner_does_not_block_owned_worktree_cleanup_on_archive() {
+        let f = Fixture::new();
+        f.app.sessions.lock().unwrap().remove("early");
+        let owner = f.owner();
+        let partner = f.session("partner", None);
+        owner.data.lock().unwrap().pair = Some(agentworks_session::model::Pair {
+            partner_id: "partner".into(),
+            role: agentworks_session::model::PairRole::Parent,
+        });
+        partner.data.lock().unwrap().pair = Some(agentworks_session::model::Pair {
+            partner_id: "owner".into(),
+            role: agentworks_session::model::PairRole::Child,
+        });
+
+        let shown = inspect(&f.app, &owner).await;
+        assert!(!shown.in_use);
+        assert!(shown.shared_with.is_empty());
+        assert!(shown.blocker.is_none());
+
+        // Archiving the pair child cleans up the parent's clean owned worktree and archives both.
+        let Json(res) = crate::lifecycle::update(
+            State(f.app.clone()),
+            Path("partner".into()),
+            Json(crate::lifecycle::Update::archive()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["worktreeCleanup"]["outcome"], "removed");
+        assert!(owner.data.lock().unwrap().lifecycle.archived);
+        assert!(partner.data.lock().unwrap().lifecycle.archived);
+        assert!(!f.worktree.exists());
+
+        // Unarchiving restores the worktree and unarchives both.
+        let _ = crate::lifecycle::update(
+            State(f.app.clone()),
+            Path("owner".into()),
+            Json(serde_json::from_value(json!({"archived":false})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(!owner.data.lock().unwrap().lifecycle.archived);
+        assert!(!partner.data.lock().unwrap().lifecycle.archived);
+        assert!(f.worktree.is_dir());
     }
 }

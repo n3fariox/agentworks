@@ -188,7 +188,17 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 /// Session-only tools (self-authored completion reports, service restart) are never listed
 /// for external controllers, regardless of stored grants.
 fn tools(a: &mail::Access, session: bool, tasks_enabled: bool, orchestrates: bool) -> Value {
+    tools_for(a, session, tasks_enabled, orchestrates, false)
+}
+fn tools_for(
+    a: &mail::Access,
+    session: bool,
+    tasks_enabled: bool,
+    orchestrates: bool,
+    paired: bool,
+) -> Value {
     let mut tools = Vec::new();
+    let can_communicate = a.communicate || paired;
     if orchestrates {
         tools.push(tool("list_projects","List every project you orchestrate: id, slug, name, default directories per host (with host name and status), and session counts. Pass a slug or id as project, and a host as hostId, to start_session.",json!({}),&[]));
     }
@@ -199,19 +209,19 @@ fn tools(a: &mail::Access, session: bool, tasks_enabled: bool, orchestrates: boo
     if session && a.share_secrets {
         tools.push(tool("share_secrets","Set which of your passable secrets another session in your scope has from you, by name. Replaces what you shared with it before; an empty list withdraws everything you shared. Copies are never looser than yours, never replace the user's assignments, and go when you lose yours.",json!({"sessionId":{"type":"string"},"secrets":{"type":"array","maxItems":16,"items":{"type":"object","properties":{"name":{"type":"string"},"delivery":{"type":"string","enum":["tool","environment"],"description":"Default tool. environment only if you have it as an environment variable."},"delegation":{"type":"string","enum":["restricted","passable"],"description":"Whether it may pass it on in turn. Default restricted."},"approval":{"type":"string","enum":["none","eachUse"],"description":"Default: yours. eachUse cannot be turned off."}},"required":["name"],"additionalProperties":false}}}),&["sessionId","secrets"]));
     }
-    if a.enabled() {
+    if a.enabled() || paired {
         tools.push(tool("list_sessions",if orchestrates {"List participating sessions in every project, each with projectId and projectSlug. Each has an id and an agentworks://sessions/<id> uri; tools accept either."} else {"List participating peers and their status in this project. Each has an id and an agentworks://sessions/<id> uri; tools accept either. Coordinators and archive controllers also see project sessions without messaging access. orchestrator, when present, is the cross-project orchestrator session you may also message."},json!({}),&[]));
     }
-    if a.communicate {
+    if can_communicate {
         tools.push(tool("read_inbox","Read received and sent messages after a cursor. Messages and sessions carry agentworks:// uris that tools accept verbatim. Listing does not acknowledge or run a turn; use read_message to read one in full.",json!({"after":{"type":"integer","minimum":0}}),&[]));
         tools.push(tool("read_message","Read one message in full by number or agentworks://messages/<n> URI. Reading a message you received acknowledges it.",json!({"messageId":{"type":"string","description":"Message number or agentworks://messages/<n> URI, passed exactly as given in read_inbox or a prompt."}}),&["messageId"]));
         tools.push(tool("send_message","Persist a message to a participating project peer. Wakes it once idle unless its human disabled inbox turns; never interrupts a running turn. Set expectReply to be woken by its reply even if yours are disabled. Reuse requestId only for the same message.",json!({"recipient":{"type":"string","description":"Session ID or agentworks://sessions/<id> URI, passed exactly as given in list_sessions or a prompt."},"text":{"type":"string","maxLength":16384},"requestId":{"type":"string","maxLength":100},"replyTo":{"type":"string","description":"Message number or agentworks://messages/<n> URI, passed exactly as given in read_inbox or a prompt."},"expectReply":{"type":"boolean","description":"Wake you with the recipient's first reply (a message with replyTo set to this one), even if you are idle. Use for requests you are waiting on, such as reviews."}}),&["recipient","text","requestId"]));
         tools.push(tool("acknowledge_message","Acknowledge receipt of a message in your own inbox; does not indicate task completion.",json!({"messageId":{"type":"string","description":"Message number or agentworks://messages/<n> URI, passed exactly as given in read_inbox or a prompt."}}),&["messageId"]));
     }
-    if a.communicate && session {
+    if can_communicate && session {
         tools.push(tool("report_completion", "Persist your own completion claim. Does not review, merge, test, or change turn status. Reuse requestId only for identical payloads.", json!({"status":{"type":"string","enum":["completed","blocked"]},"summary":{"type":"string","maxLength":4096},"branch":{"type":"string","maxLength":256},"commit":{"type":"string","pattern":"^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"},"checks":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"name":{"type":"string","maxLength":256},"result":{"type":"string","maxLength":2048}},"required":["name","result"],"additionalProperties":false}},"requestId":{"type":"string","maxLength":100}}), &["status","summary","requestId"]));
     }
-    if a.communicate || mail::coordinator(a) {
+    if can_communicate || mail::coordinator(a) {
         tools.push(tool("get_completion", "Read the latest agent claim for yourself or a permitted same-project session. Claims are not proof of review or success.", json!({"sessionId":{"type":"string","description":"Session ID or agentworks://sessions/<id> URI, passed exactly as given in list_sessions or a prompt."}}), &[]));
     }
     let task_id = json!({"oneOf":[{"type":"integer","minimum":1},{"type":"string","pattern":"^agentworks://projects/[^/]+/tasks/[1-9][0-9]*$"}]});
@@ -392,7 +402,13 @@ async fn dispatch(app: &App, a: &Actor, operation: &str, args: Value) -> mail::R
                 app.catalog.lock().unwrap().data.projects.iter().any(|p| {
                     p.tasks_enabled && (orchestrates || a.project.as_deref() == Some(&p.id))
                 });
-            let mut listed = tools(&grants, a.session.is_some(), tasks_enabled, orchestrates);
+            let mut listed = tools_for(
+                &grants,
+                a.session.is_some(),
+                tasks_enabled,
+                orchestrates,
+                mail::is_paired(a),
+            );
             listed["tools"]
                 .as_array_mut()
                 .unwrap()
@@ -438,7 +454,9 @@ async fn dispatch(app: &App, a: &Actor, operation: &str, args: Value) -> mail::R
         }
         "resolve_secrets" => crate::secrets::resolve_use(app, session_only(a)?, args),
         "read_inbox" => {
-            mail::require_actor(app, a, "communicate")?;
+            if !mail::is_paired(a) {
+                mail::require_actor(app, a, "communicate")?;
+            }
             let after = args
                 .get("after")
                 .map(|v| {
@@ -467,7 +485,9 @@ async fn dispatch(app: &App, a: &Actor, operation: &str, args: Value) -> mail::R
             mail::send_as(app, a, req)
         }
         "acknowledge_message" => {
-            mail::require_actor(app, a, "communicate")?;
+            if !mail::is_paired(a) {
+                mail::require_actor(app, a, "communicate")?;
+            }
             let id = mail::message_ref(&args["messageId"]).ok_or_else(invalid_message_id)?;
             let result = mail::acknowledge(app, &a.id, id)?;
             if let Some(s) = &a.session {
@@ -476,7 +496,9 @@ async fn dispatch(app: &App, a: &Actor, operation: &str, args: Value) -> mail::R
             Ok(result)
         }
         "read_message" => {
-            mail::require_actor(app, a, "communicate")?;
+            if !mail::is_paired(a) {
+                mail::require_actor(app, a, "communicate")?;
+            }
             let id = mail::message_ref(&args["messageId"]).ok_or_else(invalid_message_id)?;
             let message = app.store.lock().unwrap().read_message(&a.id, id)?;
             if let Some(s) = &a.session {

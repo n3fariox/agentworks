@@ -67,7 +67,11 @@ use agentworks_presentation::markdown::{
     inline_html, render_markdown_with_marker, render_reply_markdown_with_marker,
 };
 use agentworks_runtime::provider::{cli_provider, installed, key_present, use_api_key};
-use agentworks_session::{SessionData, timeouts};
+use agentworks_session::{
+    SessionData,
+    model::{Pair as PairMeta, PairRole},
+    timeouts,
+};
 use agentworks_workspace::sha256;
 use catalog::{Catalog, Settings};
 
@@ -465,7 +469,7 @@ impl Session {
         });
         json!({"id":self.id,"provider":self.provider,"cwd":self.cwd(),"additionalDirectories":data.additional_directories,"title":data.lifecycle.title.as_deref().unwrap_or(&self.title),"model":model,
             "archived":data.lifecycle.archived,"explicitlySuspended":data.lifecycle.suspended,"asleep":data.lifecycle.asleep,"created":self.created,"status":data.status,"turnRunning":data.turn_active,"lastUserSeq":data.last_prompt.as_ref().map(|e| &e["seq"]),
-            "projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"acpProtocolVersion":data.acp_protocol_version,"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None}})
+            "projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"pair":data.pair,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"acpProtocolVersion":data.acp_protocol_version,"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None}})
     }
     /// Full snapshot for the HTTP API, with every retained event as stored.
     fn snapshot(&self) -> Value {
@@ -521,7 +525,7 @@ impl Session {
         let window = self.window(&data);
         let (events, resumed) = events(&window, data.seq);
         json!({"kind":"snapshot","seq":data.seq,"resumed":resumed,"session":{"id":self.id,"provider":self.provider,"acpProtocolVersion":data.acp_protocol_version,
-            "cwd":self.cwd(),"additionalDirectories":data.additional_directories,"title":data.lifecycle.title.as_deref().unwrap_or(&self.title),"archived":data.lifecycle.archived,"explicitlySuspended":data.lifecycle.suspended,"asleep":data.lifecycle.asleep,"status":data.status,"projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"timeouts":data.timeouts,"effectiveTimeouts":timeouts::effective(data.timeouts.clone()),"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None},"inputQueue":data.input_queue,"lastUserSeq":data.last_prompt.as_ref().map(|e| &e["seq"]),"unacknowledged":unacknowledged,"startup":data.startup} ,"events":events,
+            "cwd":self.cwd(),"additionalDirectories":data.additional_directories,"title":data.lifecycle.title.as_deref().unwrap_or(&self.title),"archived":data.lifecycle.archived,"explicitlySuspended":data.lifecycle.suspended,"asleep":data.lifecycle.asleep,"status":data.status,"projectId":data.project_id,"hostId":self.host_id,"locationId":self.location_id(),"modelProvider":data.model_provider,"automation":data.automation,"initiatedBy":data.control_origin,"continuation":data.continuation,"fork":data.lineage,"pair":data.pair,"worktree":worktree_summary(&data),"role":role_summary(&data),"routing":data.routing,"timeouts":data.timeouts,"effectiveTimeouts":timeouts::effective(data.timeouts.clone()),"providerHistoryDeletion":if data.provider_history_deleted {Some("deleted")} else if data.provider_history_delete_pending {Some("pending")} else {None},"inputQueue":data.input_queue,"lastUserSeq":data.last_prompt.as_ref().map(|e| &e["seq"]),"unacknowledged":unacknowledged,"startup":data.startup} ,"events":events,
             "truncated":window.front().is_some_and(|e|event_compaction::first_seq(e)>1),
             "liveNotices":if resumed.is_none() && accepts_live_notice(&data) { &data.live_notices[..] } else { &[] },
             "asyncTasks":data.async_tasks.snapshot(),"providerCapabilities":data.agent_capabilities["sessionCapabilities"],"acpProtocolVersion":data.acp_protocol_version,"sessionConfig":data.session_config,"permissionModes":data.permission_modes,"models":data.models,"attachments":attachments::policy(&self.provider,&data.prompt_capabilities),"commands":data.available_commands,"storageError":data.storage_error,
@@ -1922,6 +1926,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             get(session_config::get).post(session_config::set),
         )
         .route("/api/sessions/{id}/fork", post(fork_session))
+        .route("/api/sessions/{id}/pair", post(pair_session))
         .route(
             "/api/sessions/{id}/permission-mode",
             get(permission_modes::get).post(permission_modes::set),
@@ -3141,6 +3146,13 @@ async fn assign_project(
     let _gate = app.communication_lock.lock().await;
     let _run = app.run_lock.lock().await;
     let s = session(&app, &id)?;
+    let partner = s
+        .data
+        .lock()
+        .unwrap()
+        .pair
+        .as_ref()
+        .and_then(|p| session(&app, &p.partner_id).ok());
     let mut catalog = app.catalog.lock().unwrap();
     if req.project_id.is_some() && catalog.data.orchestrator.as_deref() == Some(&s.id) {
         return Err(fail(
@@ -3164,11 +3176,28 @@ async fn assign_project(
                     "Could not save project directory",
                 )
             })?;
+        if let Some(partner) = partner.as_ref() {
+            catalog
+                .attach_location(project, &partner.location_id())
+                .map_err(|_| {
+                    fail(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not save project directory",
+                    )
+                })?;
+        }
     }
     drop(catalog);
     inbox_delivery::drop_from_sender(&app, &s, "Sender moved to another project")?;
+    if let Some(partner) = partner.as_ref() {
+        inbox_delivery::drop_from_sender(&app, partner, "Sender moved to another project")?;
+    }
     s.data.lock().unwrap().project_id = req.project_id.clone();
     s.emit("session_updated", json!({"projectId":req.project_id}));
+    if let Some(partner) = partner.as_ref() {
+        partner.data.lock().unwrap().project_id = req.project_id.clone();
+        partner.emit("session_updated", json!({"projectId":req.project_id}));
+    }
     Ok(Json(s.meta()))
 }
 async fn list_sessions(
@@ -3454,6 +3483,7 @@ async fn fork_session_locked(app: &App, id: &str, req: Fork, orchestrator_slot: 
             fork: Some(seed),
             already_routed,
             orchestrator_slot,
+            pair_parent: None,
             secrets: secrets::fork_grants(&app, &parent.id)?,
         },
         Some(&key),
@@ -3461,6 +3491,184 @@ async fn fork_session_locked(app: &App, id: &str, req: Fork, orchestrator_slot: 
     .await;
     if let Err((_, message)) = &result {
         let _ = app.store.lock().unwrap().creation_error(&key, message);
+    }
+    result
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PairRequest {
+    title: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    #[serde(default, rename = "modelProvider", deserialize_with = "profile_choice")]
+    model_provider: Option<Option<String>>,
+    cwd: Option<String>,
+    role: Option<String>,
+    reason: Option<String>,
+    prompt: Option<String>,
+    #[serde(rename = "requestId")]
+    request_id: Option<String>,
+    #[serde(rename = "resumePolicy")]
+    resume_policy: Option<limit_resume::PolicyInput>,
+}
+
+#[derive(Clone)]
+struct PairSeed {
+    parent_id: String,
+    reason: Option<String>,
+}
+
+async fn pair_session(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<PairRequest>,
+) -> ApiResult {
+    let _gate = app.communication_lock.lock().await;
+    let (result, parent, parent_had_communicate) = {
+        let _run = app.run_lock.lock().await;
+        let _workspace = app.workspace_lock.lock().await;
+        service_restart::allow_start(&app)?;
+        limit_resume::new_policy(req.resume_policy.clone())?;
+        let request_id = req
+            .request_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && id.len() <= 100 && !id.chars().any(char::is_control))
+            .ok_or_else(|| {
+                fail(
+                    StatusCode::BAD_REQUEST,
+                    "Pair creation requires a stable requestId",
+                )
+            })?;
+        let reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
+        if reason.as_ref().is_some_and(|r| r.chars().count() > 500) {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Pair reason must be at most 500 characters",
+            ));
+        }
+        let key = format!("pair:{id}:{request_id}");
+        let payload = serde_json::to_string(&req).unwrap();
+        let prior = app
+            .store
+            .lock()
+            .unwrap()
+            .reserve_creation(&key, &payload)
+            .map_err(|e| fail(StatusCode::CONFLICT, e.to_string()))?;
+        if let Some(child) = prior {
+            return session(&app, &child).map(|s| Json(s.meta()));
+        }
+        let parent = session(&app, &id)?;
+        communication::not_slotted(&app, &parent, "Pairing")?;
+        let (parent_title, project_id) = {
+            let data = parent.data.lock().unwrap();
+            if data.lifecycle.archived {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "Unarchive this session before pairing it",
+                ));
+            }
+            if data.pair.is_some() {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "This session already has a paired session",
+                ));
+            }
+            (
+                data.lifecycle
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| parent.title.clone()),
+                data.project_id.clone(),
+            )
+        };
+        let parent_had_communicate = communication::access(&app, &parent)
+            .map(|a| a.communicate)
+            .unwrap_or(false);
+        let provider = req
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if (provider.is_empty() || provider == "auto")
+            && routing::effective_mode(&app, project_id.as_deref()) == routing::Mode::Off
+        {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Choose an agent harness for the pair session",
+            ));
+        }
+        let effective_title = req
+            .title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("{parent_title} (pair)"))
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let model_provider = req.model_provider.flatten();
+        let result = create_session_inner(
+            &app,
+            Create {
+                resume_policy: req.resume_policy,
+                inherited_resume: None,
+                workspace: Some(worktrees::Workspace {
+                    mode: worktrees::Mode::Directory,
+                    path: None,
+                    branch: None,
+                    base_ref: None,
+                    pull_request: None,
+                }),
+                request_id: req.request_id,
+                // Pair child can message its parent, and never receives coordinator grants.
+                agent_access: Some(communication::Role::Participant.access()),
+                role: req.role,
+                inherited_role: None,
+                provider,
+                cwd: req
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| parent.cwd().to_string_lossy().into_owned()),
+                title: Some(effective_title),
+                model: req.model,
+                model_provider,
+                model_provider_input: Default::default(),
+                project_id,
+                host_id: Some(parent.host_id.clone()),
+                prompt: req.prompt,
+                description: None,
+                external_id: None,
+                external_host: false,
+                automation: None,
+                queued_prompt: None,
+                control_origin: None,
+                fork: None,
+                already_routed: None,
+                orchestrator_slot: false,
+                pair_parent: Some(PairSeed {
+                    parent_id: parent.id.clone(),
+                    reason,
+                }),
+                secrets: Vec::new(),
+            },
+            Some(&key),
+        )
+        .await;
+        if let Err((_, message)) = &result {
+            let _ = app.store.lock().unwrap().creation_error(&key, message);
+        }
+        (result, parent, parent_had_communicate)
+    };
+    if result.is_ok() && !parent_had_communicate {
+        let _ = communication::refresh_harness(&app, &parent, false).await;
     }
     result
 }
@@ -3526,6 +3734,9 @@ struct Create {
     /// Created by the orchestrator slot: the only way into the orchestrator directory.
     #[serde(skip)]
     orchestrator_slot: bool,
+    /// Built by the pair endpoint; never deserialized from clients.
+    #[serde(skip)]
+    pair_parent: Option<PairSeed>,
     /// Secrets the session starts with: passed on by the session starting it, or a
     /// fork's copy of its parent's. Never set by a client.
     #[serde(skip)]
@@ -3687,6 +3898,9 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
     let routing_decision = if let Some(decision) = req.already_routed.take() {
         Some(decision)
     } else if !req.orchestrator_slot
+        && !(req.pair_parent.is_some()
+            && !req.provider.trim().is_empty()
+            && req.provider != "auto")
         && routing::should_route(routing_mode, &req.provider, req.external_id.is_some())
     {
         let requested_role = if let Some(role) = &req.inherited_role {
@@ -3880,7 +4094,10 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
     }
     // Prepare workspaces on the machine that owns their files.
     let step = std::time::Instant::now();
-    let (cwd, owned_worktree) = if let Some(host) = remote_host.as_deref() {
+    let (cwd, owned_worktree) = if req.pair_parent.is_some() {
+        // Pair sessions share the parent's existing directory directly without a new worktree.
+        (source, None)
+    } else if let Some(host) = remote_host.as_deref() {
         hosts::prepare_workspace(app, host, &req, source, creation_key).await?
     } else if req.orchestrator_slot {
         // The orchestrator directory is used as is: no worktree, no further root check.
@@ -3944,6 +4161,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         .take(80)
         .collect();
     let fork = req.fork;
+    let pair_parent = req.pair_parent;
     let initial_secrets = req.secrets;
     let s = Arc::new(Session {
         id: Uuid::new_v4().to_string(),
@@ -4037,6 +4255,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
             timeouts: None,
             lineage: Default::default(),
             carried_context: None,
+            pair: None,
             additional_directories: Vec::new(),
             prompt_capabilities: Value::Null,
             worktree: owned_worktree,
@@ -4107,6 +4326,61 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
         if let Some(seed) = fork {
             fork::apply(&s, seed, &s.cwd())?;
         }
+        let mut pair_commit = None;
+        if let Some(pair_seed) = pair_parent {
+            let parent = sessions
+                .get(&pair_seed.parent_id)
+                .cloned()
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Parent session not found"))?;
+            let parent_data = parent.data.lock().unwrap();
+            if parent_data.lifecycle.archived {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "Unarchive this session before pairing it",
+                ));
+            }
+            if parent_data.pair.is_some() {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "This session already has a paired session",
+                ));
+            }
+            let prev_parent = parent_data.clone();
+            let mut next_parent = prev_parent.clone();
+            next_parent.pair = Some(PairMeta {
+                partner_id: s.id.clone(),
+                role: PairRole::Parent,
+            });
+            let model_note = s
+                .initial_model
+                .as_deref()
+                .map(|m| format!(" ({}, model {m})", s.provider))
+                .unwrap_or_else(|| format!(" ({})", s.provider));
+            let reason_note = pair_seed
+                .reason
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" Reason: {r}"))
+                .unwrap_or_default();
+            let note = format!(
+                "Agentworks attached a pair session ({}, “{}”{}) sharing your working directory ({}). Only you and the human can message it directly (via send_message); other agents cannot.{}",
+                s.id,
+                s.title,
+                model_note,
+                s.cwd().display(),
+                reason_note
+            );
+            next_parent.carried_context = Some(match next_parent.carried_context.take() {
+                Some(pending) => format!("{pending}\n\n{note}"),
+                None => note,
+            });
+            s.data.lock().unwrap().pair = Some(PairMeta {
+                partner_id: parent.id.clone(),
+                role: PairRole::Child,
+            });
+            drop(parent_data);
+            pair_commit = Some((parent, prev_parent, next_parent, pair_seed.reason));
+        }
         worktrees::arm_creation(app, creation_key)?;
         app.store
             .lock()
@@ -4124,6 +4398,27 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
                     "Could not save this session to disk",
                 )
             })?;
+        if let Some((parent, _prev_parent, next_parent, reason)) = pair_commit {
+            if let Err(err) = app.store.lock().unwrap().save_state(&parent.id, &next_parent) {
+                tracing::warn!("Could not persist pair link on parent {}: {err}", parent.id);
+                s.data.lock().unwrap().pair = None;
+            } else {
+                *parent.data.lock().unwrap() = next_parent;
+                let meta = parent.meta();
+                parent.emit("session_updated", json!({"pair": meta["pair"]}));
+                parent.emit(
+                    "pair_attached",
+                    json!({
+                        "partnerId": s.id,
+                        "partnerTitle": s.title,
+                        "provider": s.provider,
+                        "model": s.initial_model,
+                        "cwd": s.cwd(),
+                        "reason": reason,
+                    }),
+                );
+            }
+        }
         sessions.insert(s.id.clone(), s.clone());
     }
     s.emit("status", json!({"status":"starting"}));
@@ -4646,12 +4941,31 @@ async fn delete_slot_session(app: &App, s: &Session) -> Result<(), (StatusCode, 
 /// Callers hold the communication and run locks, have stopped the harness, and completed exit hooks.
 async fn delete_session_locked(app: &App, s: &Session) -> Result<(), (StatusCode, String)> {
     inbox_delivery::drop_from_sender(app, s, "Sender deleted")?;
+    let partner = s
+        .data
+        .lock()
+        .unwrap()
+        .pair
+        .as_ref()
+        .and_then(|p| session(app, &p.partner_id).ok());
     // The secret copies this session passed on are revoked in the same commit.
     let revoked = secrets::delete_session(app, &s.id)?;
     terminal::stop(&s.id, true).await;
     attachments::delete_session(&s.id);
     secrets::forget(&s.id);
     app.sessions.lock().unwrap().remove(&s.id);
+    if let Some(partner) = partner {
+        let mut data = partner.data.lock().unwrap();
+        let mut next = data.clone();
+        next.pair = None;
+        if let Err(err) = app.store.lock().unwrap().save_state(&partner.id, &next) {
+            tracing::warn!("Could not clear pair link on {}: {err}", partner.id);
+        } else {
+            *data = next;
+            drop(data);
+            partner.emit("session_updated", json!({"pair": Value::Null}));
+        }
+    }
     // The revoked copies are already gone. Notices and harness restarts follow once the
     // deletion has finished: a restart needs the run lock the caller holds.
     if !revoked.is_empty() {
@@ -5351,5 +5665,351 @@ mod tests {
             data.status = inactive.into();
             assert!(!accepts_live_notice(&data), "{inactive}");
         }
+    }
+
+    struct PairTestFixture {
+        app: App,
+        root: PathBuf,
+    }
+    impl Drop for PairTestFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    impl PairTestFixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("pair-session-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let store = Arc::new(Mutex::new(
+                store::Store::open(&root.join("db.sqlite3")).unwrap(),
+            ));
+            let catalog = Arc::new(Mutex::new(
+                Catalog::open(root.join("catalog.json")).unwrap(),
+            ));
+            let app = App {
+                sessions: Default::default(),
+                roots: Arc::new(vec![root.clone()]),
+                port: 4519,
+                bind: "127.0.0.1".parse().unwrap(),
+                catalog: catalog.clone(),
+                discovery: Arc::new(tokio::sync::Semaphore::new(1)),
+                store,
+                run_lock: Default::default(),
+                workspace_lock: Default::default(),
+                communication_lock: Default::default(),
+                mcp_endpoint: "127.0.0.1:4519".parse().unwrap(),
+                restart: Arc::new(service_restart::Manager::new()),
+                notifications: notifications::Hub::new(catalog),
+                hosts: hosts::Hosts::new(),
+                host_usage: Arc::default(),
+                account_quota: Arc::default(),
+                router: Arc::default(),
+                github: Arc::default(),
+                web_auth: Default::default(),
+                scripts: agentworks_scripting::Hub::empty(),
+            };
+            service_restart::initialize(&app).unwrap();
+            Self { app, root }
+        }
+        fn project(&self, name: &str) -> String {
+            let mut catalog = self.app.catalog.lock().unwrap();
+            let p = catalog.project(None, name, None).unwrap();
+            p.id
+        }
+        fn session(
+            &self,
+            id: &str,
+            project_id: Option<&str>,
+            access: Option<communication::Access>,
+        ) -> Arc<Session> {
+            let mut d: SessionData = serde_json::from_value(json!({
+                "status":"suspended","seq":0,"requests":[],"models":null,
+                "available_commands":[],"turn_active":false
+            }))
+            .unwrap();
+            d.project_id = project_id.map(str::to_owned);
+            d.lifecycle.suspended = true;
+            let meta = store::Metadata {
+                id: id.into(),
+                provider: "demo".into(),
+                cwd: self.root.clone(),
+                title: id.into(),
+                initial_model: None,
+                created: 1,
+                host_id: "local".into(),
+                location_id: "loc".into(),
+            };
+            self.app
+                .store
+                .lock()
+                .unwrap()
+                .insert(&meta, &d, access.as_ref(), None)
+                .unwrap();
+            let s = Arc::new(Session {
+                id: id.into(),
+                provider: "demo".into(),
+                title: id.into(),
+                initial_model: None,
+                created: 1,
+                host_id: "local".into(),
+                place: Place::at(self.root.clone(), "loc".into()),
+                data: Mutex::new(d),
+                tx: broadcast::channel(16).0,
+                commands: Mutex::new(None),
+                store: self.app.store.clone(),
+                approvals: Default::default(),
+                worker: Default::default(),
+                mcp_endpoint: self.app.mcp_endpoint,
+                mcp_token: Mutex::new("tok".into()),
+                mcp_refresh_pending: Default::default(),
+                mcp_upstreams: Default::default(),
+                fresh_environment: Default::default(),
+                notifications: self.app.notifications.clone(),
+                scripts: self.app.scripts.clone(),
+                account_quota: self.app.account_quota.clone(),
+            });
+            self.app
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(id.into(), s.clone());
+            s
+        }
+    }
+
+    #[tokio::test]
+    async fn pair_session_links_both_sides_isolates_child_and_couples_lifecycle() {
+        let f = PairTestFixture::new();
+        let proj_a = f.project("Alpha");
+        let proj_b = f.project("Beta");
+        // Parent starts with communication Off to verify pair-only communication still works.
+        let parent = f.session("parent", Some(&proj_a), Some(communication::Role::Off.access()));
+        let peer = f.session(
+            "peer",
+            Some(&proj_a),
+            Some(communication::Role::Participant.access()),
+        );
+        let coordinator = f.session(
+            "coord",
+            Some(&proj_a),
+            Some(communication::Role::Coordinator.access()),
+        );
+        let orch = f.session("orch", None, Some(communication::Role::Coordinator.access()));
+        f.app.catalog.lock().unwrap().set_orchestrator(Some("orch".into())).unwrap();
+
+        // Orchestrator cannot be paired.
+        let err = pair_session(
+            State(f.app.clone()),
+            Path("orch".into()),
+            Json(serde_json::from_value(json!({
+                "provider":"demo","requestId":"r-orch"
+            })).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+
+        // Create pair on parent.
+        let Json(created) = pair_session(
+            State(f.app.clone()),
+            Path("parent".into()),
+            Json(serde_json::from_value(json!({
+                "provider":"demo","reason":"Review auth edits","requestId":"r-1"
+            })).unwrap()),
+        )
+        .await
+        .unwrap();
+        let child_id = created["id"].as_str().unwrap().to_owned();
+        let child = session(&f.app, &child_id).unwrap();
+        assert_eq!(created["cwd"], f.root.to_string_lossy().as_ref());
+        assert_eq!(created["projectId"], proj_a);
+        assert_eq!(created["pair"]["partnerId"], "parent");
+        assert_eq!(created["pair"]["role"], "child");
+
+        // Parent received the pair link and carried_context note.
+        {
+            let pd = parent.data.lock().unwrap();
+            assert_eq!(
+                pd.pair,
+                Some(PairMeta {
+                    partner_id: child_id.clone(),
+                    role: PairRole::Parent,
+                })
+            );
+            let ctx = pd.carried_context.as_deref().unwrap();
+            assert!(ctx.contains(&child_id));
+            assert!(ctx.contains("Review auth edits"));
+        }
+
+        // Idempotent retry returns the same child.
+        let Json(retry) = pair_session(
+            State(f.app.clone()),
+            Path("parent".into()),
+            Json(serde_json::from_value(json!({
+                "provider":"demo","reason":"Review auth edits","requestId":"r-1"
+            })).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry["id"], child_id);
+
+        // 1:1 limit: neither parent nor child can be paired again.
+        for target in ["parent", child_id.as_str()] {
+            let err = pair_session(
+                State(f.app.clone()),
+                Path(target.into()),
+                Json(serde_json::from_value(json!({
+                    "provider":"demo","requestId":format!("r-again-{target}")
+                })).unwrap()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT);
+        }
+
+        // Discovery isolation: child sees only parent; peer/coord/orch never see child; parent sees child.
+        let child_peers = communication::peers(&f.app, &child).unwrap();
+        let child_peer_ids: Vec<_> = child_peers["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(child_peer_ids, ["parent"]);
+        assert!(child_peers["orchestrator"].is_null());
+
+        for third_party in [&peer, &coordinator, &orch] {
+            let listed = communication::peers(&f.app, third_party).unwrap();
+            assert!(
+                !listed["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["id"] == child_id),
+                "third party {} should not see pair child",
+                third_party.id
+            );
+        }
+        let parent_peers = communication::peers(&f.app, &parent).unwrap();
+        assert_eq!(
+            parent_peers["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![child_id.as_str()]
+        );
+
+        // Messaging isolation: third parties cannot message child; child cannot message third parties.
+        for third_party in [&peer, &coordinator, &orch] {
+            let err = communication::send(
+                &f.app,
+                third_party,
+                serde_json::from_value(json!({
+                    "recipient": child_id, "text": "hi", "requestId": format!("m-{}", third_party.id)
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN);
+            let err = communication::send(
+                &f.app,
+                &child,
+                serde_json::from_value(json!({
+                    "recipient": third_party.id, "text": "hi", "requestId": format!("c-{}", third_party.id)
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN);
+        }
+
+        // Parent <-> child messaging succeeds even with parent general communication Off.
+        communication::send(
+            &f.app,
+            &parent,
+            serde_json::from_value(json!({
+                "recipient": child_id, "text": "please review", "requestId": "p-to-c"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        communication::send(
+            &f.app,
+            &child,
+            serde_json::from_value(json!({
+                "recipient": "parent", "text": "looks good", "requestId": "c-to-p"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Child cannot be elevated to coordinator.
+        let err = communication::set_access(
+            State(f.app.clone()),
+            Path(child_id.clone()),
+            Json(communication::Role::Coordinator.access()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+
+        // Project move keeps both together.
+        let _ = assign_project(
+            State(f.app.clone()),
+            Path(child_id.clone()),
+            Json(ProjectChoice {
+                project_id: Some(proj_b.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(parent.data.lock().unwrap().project_id.as_deref(), Some(proj_b.as_str()));
+        assert_eq!(child.data.lock().unwrap().project_id.as_deref(), Some(proj_b.as_str()));
+
+        // Archiving refuses if either side is mid-turn.
+        parent.data.lock().unwrap().turn_active = true;
+        let err = lifecycle::update(
+            State(f.app.clone()),
+            Path(child_id.clone()),
+            Json(lifecycle::Update::archive()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(!child.data.lock().unwrap().lifecycle.archived);
+        parent.data.lock().unwrap().turn_active = false;
+
+        // Archiving child archives both; unarchiving parent restores both.
+        let _ = lifecycle::update(
+            State(f.app.clone()),
+            Path(child_id.clone()),
+            Json(lifecycle::Update::archive()),
+        )
+        .await
+        .unwrap();
+        assert!(parent.data.lock().unwrap().lifecycle.archived);
+        assert!(child.data.lock().unwrap().lifecycle.archived);
+
+        let _ = lifecycle::update(
+            State(f.app.clone()),
+            Path("parent".into()),
+            Json(serde_json::from_value(json!({"archived":false})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(!parent.data.lock().unwrap().lifecycle.archived);
+        assert!(!child.data.lock().unwrap().lifecycle.archived);
+
+        // Deleting child unlinks parent cleanly.
+        {
+            let _gate = f.app.communication_lock.lock().await;
+            let _run = f.app.run_lock.lock().await;
+            delete_session_locked(&f.app, &child).await.unwrap();
+        }
+        assert!(parent.data.lock().unwrap().pair.is_none());
     }
 }

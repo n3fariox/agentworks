@@ -69,27 +69,75 @@ pub async fn update(
     if req.archived == Some(true) {
         crate::communication::not_slotted(&app, &s, "Archiving")?;
     }
+    let partner = if req.archived.is_some() {
+        s.data
+            .lock()
+            .unwrap()
+            .pair
+            .as_ref()
+            .and_then(|p| session(&app, &p.partner_id).ok())
+    } else {
+        None
+    };
+    if req.archived == Some(true)
+        && let Some(p) = partner.as_ref()
+    {
+        crate::communication::not_slotted(&app, p, "Archiving")?;
+    }
     let was_archived = s.data.lock().unwrap().lifecycle.archived;
+    let partner_was_archived = partner
+        .as_ref()
+        .is_some_and(|p| p.data.lock().unwrap().lifecycle.archived);
     let mut cleanup = None;
-    if req.archived == Some(true) && !was_archived {
-        between_turns(&s)?;
-        cleanup = Some(
-            crate::worktree_cleanup::cleanup(
-                &app,
-                &s,
-                req.worktree.unwrap_or_default(),
-                req.confirm_dirty.as_deref(),
-                &req.confirm_unused,
-            )
-            .await?,
-        );
+    if req.archived == Some(true) && (!was_archived || (partner.is_some() && !partner_was_archived))
+    {
+        if !was_archived {
+            between_turns(&s)?;
+        }
+        if let Some(p) = partner.as_ref()
+            && !partner_was_archived
+        {
+            between_turns(p)?;
+        }
+        let owner = std::iter::once(&s)
+            .chain(partner.as_ref())
+            .find(|sess| sess.data.lock().unwrap().worktree.is_some())
+            .cloned();
+        if let Some(owner) = owner
+            && !owner.data.lock().unwrap().lifecycle.archived
+        {
+            cleanup = Some(
+                crate::worktree_cleanup::cleanup(
+                    &app,
+                    &owner,
+                    req.worktree.unwrap_or_default(),
+                    req.confirm_dirty.as_deref(),
+                    &req.confirm_unused,
+                )
+                .await?,
+            );
+        }
     }
     let mut restored = None;
-    if req.archived == Some(false) && was_archived {
-        // A failed or occupied restore leaves the session archived.
-        restored = crate::worktree_cleanup::restore(&app, &s).await?;
+    if req.archived == Some(false) && (was_archived || partner_was_archived) {
+        // A failed or occupied restore leaves both paired sessions archived.
+        let owner = std::iter::once(&s)
+            .chain(partner.as_ref())
+            .find(|sess| sess.data.lock().unwrap().worktree.is_some())
+            .cloned();
+        if let Some(owner) = owner
+            && owner.data.lock().unwrap().lifecycle.archived
+        {
+            restored = crate::worktree_cleanup::restore(&app, &owner).await?;
+        }
     }
     let Json(mut meta) = apply(&app, &s, title, req.archived).await?;
+    if let Some(archived) = req.archived
+        && let Some(p) = partner.as_ref()
+        && ((archived && !partner_was_archived) || (!archived && partner_was_archived))
+    {
+        let _ = apply(&app, p, None, Some(archived)).await?;
+    }
     if let Some(outcome) = cleanup {
         meta["worktreeCleanup"] = outcome;
     }

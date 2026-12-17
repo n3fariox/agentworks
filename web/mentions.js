@@ -24,15 +24,21 @@ export function setupMentions({prompt,list,getActive,getSessions,getProjects=()=
   let items=[],index=0,range=null;
   function peers(){
     const active=getActive();if(!active)return [];
-    const orchestrator=getOrchestrator(),everywhere=orchestrator===active.id&&!active.projectId;
-    if(!active.projectId&&!everywhere)return [];
     const all=getSessions().filter(s=>s.id!==active.id&&!s.archived);
-    const pool=everywhere?all.filter(s=>s.projectId):all.filter(s=>s.projectId===active.projectId);
+    if(active.pair?.role==='child'){
+      const parent=all.find(s=>s.id===active.pair.partnerId);
+      return parent?[{session:parent,slug:slug(parent.title)}]:[];
+    }
+    const orchestrator=getOrchestrator(),everywhere=orchestrator===active.id&&!active.projectId;
+    const pool=everywhere
+      ?all.filter(s=>s.projectId&&s.pair?.role!=='child')
+      :all.filter(s=>(active.projectId&&s.projectId===active.projectId&&s.pair?.role!=='child')||s.id===active.pair?.partnerId);
+    if(!active.projectId&&!everywhere&&!pool.length)return [];
     const prefix=s=>{if(!everywhere)return '';const p=getProjects().find(p=>p.id===s.projectId);return (p?.slug||slug(p?.name))+'/';};
     const counts={};for(const s of pool){const k=prefix(s)+slug(s.title);counts[k]=(counts[k]||0)+1;}
     const items=pool.map(s=>{const k=prefix(s)+slug(s.title);return {session:s,slug:counts[k]>1?`${k}-${s.id.slice(0,4)}`:k};});
     // Only sessions that can message see the orchestrator; its slug never shadows a peer.
-    const hub=!everywhere&&canCommunicate()&&all.find(s=>s.id===orchestrator&&!s.projectId);
+    const hub=!everywhere&&active.projectId&&canCommunicate()&&all.find(s=>s.id===orchestrator&&!s.projectId);
     if(hub&&!items.some(i=>i.slug==='orchestrator'))items.push({session:hub,slug:'orchestrator'});
     return items;
   }
@@ -45,8 +51,9 @@ export function setupMentions({prompt,list,getActive,getSessions,getProjects=()=
   }
   function render(){
     list.replaceChildren();list.hidden=false;
-    if(!getActive()?.projectId&&getOrchestrator()!==getActive()?.id){const note=document.createElement('p');note.className='field-note';note.textContent='Assign this session to a project, or make it the orchestrator, to mention peers.';list.append(note);return;}
-    if(!items.length){const note=document.createElement('p');note.className='field-note';note.textContent='No matching project sessions.';list.append(note);return;}
+    const active=getActive();
+    if(active?.pair?.role!=='child'&&!active?.pair&&!active?.projectId&&getOrchestrator()!==active?.id){const note=document.createElement('p');note.className='field-note';note.textContent='Assign this session to a project, or make it the orchestrator, to mention peers.';list.append(note);return;}
+    if(!items.length){const note=document.createElement('p');note.className='field-note';note.textContent=active?.pair?.role==='child'?'Only the paired parent session can be mentioned.':'No matching project sessions.';list.append(note);return;}
     items.forEach((item,i)=>{
       const button=document.createElement('button');button.type='button';button.id='mention-option-'+i;button.setAttribute('role','option');button.setAttribute('aria-selected',String(i===index));
       if(i===index)button.classList.add('active');

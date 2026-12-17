@@ -108,6 +108,9 @@ pub struct SessionData {
     /// L-08 fork context held until the first prompt hands it to the harness.
     #[serde(default)]
     pub carried_context: Option<String>,
+    /// 1:1 pairing between a parent session and its child sidekick sharing one directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<Pair>,
     /// ACP `additionalDirectories`: extra workspace roots, re-sent on every open request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<std::path::PathBuf>,
@@ -130,6 +133,22 @@ pub struct SessionData {
     /// The startup step in progress, shown until the session is ready.
     #[serde(skip)]
     pub startup: Option<String>,
+}
+
+/// 1:1 pairing between a parent session and a child session sharing its directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pair {
+    pub partner_id: String,
+    pub role: PairRole,
+}
+
+/// Side of a 1:1 session pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PairRole {
+    Parent,
+    Child,
 }
 
 /// Recorded decision from the session router at creation time.
@@ -254,5 +273,20 @@ mod binding_tests {
         let restored: SessionData =
             serde_json::from_value(serde_json::to_value(&data).unwrap()).unwrap();
         assert_eq!(restored.goose_binding_model.as_deref(), Some("new-choice"));
+    }
+
+    #[test]
+    fn pair_metadata_defaults_empty_and_round_trips() {
+        let mut data = legacy();
+        assert!(data.pair.is_none());
+        data.pair = Some(Pair {
+            partner_id: "child-1".into(),
+            role: PairRole::Parent,
+        });
+        let saved = serde_json::to_value(&data).unwrap();
+        assert_eq!(saved["pair"]["partnerId"], "child-1");
+        assert_eq!(saved["pair"]["role"], "parent");
+        let restored: SessionData = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.pair, data.pair);
     }
 }

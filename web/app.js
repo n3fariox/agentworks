@@ -175,7 +175,7 @@ let eventSeq=null;
 const nodes=new Map();
 let pendingCreate=readStorage(sessionStorage,'agentworks-pending-create',null);
 // L-08: set only while the new-session dialog is pre-filled from an existing session.
-let forkSource=null,forkGeneration=0,modelPicked=false,roleLibrary=[],slotIntent=false,pendingRole=null;
+let forkSource=null,pairSource=null,forkGeneration=0,modelPicked=false,roleLibrary=[],slotIntent=false,pendingRole=null;
 const modelCatalog=setupModelCatalog(api);
 const worktrees=setupWorktreeControls({$,api,onChange:()=>{if(config)providerNote();}});
 const createSections=setupCreateSections({$,storage:localStorage});
@@ -208,7 +208,7 @@ function el(tag,className,text) {const node=document.createElement(tag);if(class
 function basename(path) {return path.replaceAll('\\','/').split('/').filter(Boolean).at(-1)||path;}
 function effectiveSessionRouting(projectId=$('create-project')?.value||null){
   // The orchestrator's own harness is the human's choice; the sessions it starts are still routed.
-  if(slotIntent)return {mode:'off'};
+  if(slotIntent||pairSource)return {mode:'off'};
   const global=config?.sessionRouting||{mode:'off',approach:'quota_round_robin',candidates:[]};
   if((global.mode||'off')==='off')return {...global,mode:'off'};
   const project=projectId?projects.find(p=>p.id===projectId)?.sessionRouting:null;
@@ -270,6 +270,13 @@ function updateRoleNote(){
 }
 const communicationLabels={off:'Off',participant:'Participant',coordinator:'Coordinator'};
 function updateCommunicationDefault(){
+  if(pairSource){
+    $('create-agent-access').value='participant';
+    $('create-agent-access').disabled=true;
+    $('create-communication-note').textContent='Pair child sessions can only communicate with their parent session.';
+    createChanged();return;
+  }
+  $('create-agent-access').disabled=false;
   const project=projects.find(p=>p.id===$('create-project').value);
   const role=project?.defaultCommunicationRole||config.defaultCommunicationRole||'participant';
   $('create-agent-access').querySelector('option[value=""]').textContent=`Use ${project?.defaultCommunicationRole?'project':'global'} default · ${communicationLabels[role]}`;
@@ -301,12 +308,14 @@ function openCreate(context={}) {
   githubCreate=context.githubPr||null;worktrees.setPrefill(context.worktreePrefill||null);
   $('create-github-note').hidden=!githubCreate;$('create-github-note').textContent=githubCreate?`PR #${githubCreate.number} · ${githubCreate.host}/${githubCreate.owner}/${githubCreate.repo}. Choose a matching project/source directory. The worktree starts at this PR head; the session opens without a prompt.`:'';
   if(context.provider)context.provider=currentProvider(context.provider);
-  forkSource=context.fork||null;slotIntent=!!context.orchestrator;pendingRole=context.role||null;const generation=++forkGeneration;modelPicked=false;
+  forkSource=context.fork||null;pairSource=context.pair||null;slotIntent=!!context.orchestrator;pendingRole=context.role||null;const generation=++forkGeneration;modelPicked=false;
+  worktrees.setPairLocked(!!pairSource);
   const workspaceContext=workspace?.context();
   const projectId=Object.hasOwn(context,'projectId')?context.projectId:workspaceContext?.projectId??active?.projectId??null;
   const defaultDirectory=projectDirectories(projects.find(p=>p.id===projectId))[0];
   const hostId=context.hostId||defaultDirectory?.hostId||'local';
   $('create-project').value=projectId||'';
+  $('create-place').disabled=!!pairSource;$('create-project-new').disabled=!!pairSource;
   renderProviderPicker(context.provider,projectId);
   updateProjectControls();
   $('create-resume-policy').checked=false;
@@ -318,7 +327,7 @@ function openCreate(context={}) {
   if(effective.mode==='always')$('provider').value='auto';
   else if(context.provider&&$('provider').querySelector(`option[value="${context.provider}"]`))$('provider').value=context.provider;
   else if(effective.mode==='default'&&!forkSource)$('provider').value='auto';
-  $('fork-boundary').replaceChildren(new Option('Latest completed turn at submission',''));$('fork-context').value='auto';$('fork-summary').value='';
+  $('fork-boundary').replaceChildren(new Option('Latest completed turn at submission',''));$('fork-context').value='auto';$('fork-summary').value='';$('pair-reason').value='';
   renderForkHeader();fillCreateHosts(hostId,context.cwd??$('directory').value);providerNote();updateRoleNote();
   // The slot owns the orchestrator's place, workspace and access; only harness, model and title are asked.
   $('create-description').dataset.default??=$('create-description').firstChild.textContent;$('create-description').firstChild.textContent=$('create-description').dataset.default;
@@ -400,13 +409,18 @@ $('directory-browse').onclick=async()=>{
   if(path){$('directory').value=path;$('directory').dispatchEvent(new Event('input'));$('directory').dispatchEvent(new Event('change'));}
 };
 function renderForkHeader(){
-  const fork=forkSource;
+  const fork=forkSource,pair=pairSource;
   $('create-fork-note').hidden=!fork;$('fork-options').hidden=!fork;
-  $('create-eyebrow').textContent=fork?'BRANCH OFF':'MAKE SOME SPACE';
-  $('create-heading').textContent=fork?'Fork session':'New session';
-  $('create-submit').textContent=fork?'Fork session ↗':'Create session ↗';
-  $('create-import').hidden=!!fork;
+  $('create-pair-note').hidden=!pair;$('pair-options').hidden=!pair;
+  $('create-eyebrow').textContent=fork?'BRANCH OFF':pair?'PAIR UP':'MAKE SOME SPACE';
+  $('create-heading').textContent=fork?'Fork session':pair?'Pair session':'New session';
+  $('create-submit').textContent=fork?'Fork session ↗':pair?'Pair session ↗':'Create session ↗';
+  $('create-import').hidden=!!fork||!!pair;
+  $('create-initial-prompt-label').firstChild.textContent=pair?'First message to pair session ':'Initial prompt ';
+  $('create-initial-prompt').placeholder=pair?'Optional first message sent immediately to the new pair session':'Optional task description or first message (scored by the session router when enabled)';
+  $('create-send-initial-prompt-row').hidden=!!pair;
   if(fork)$('create-fork-note').textContent=`Carrying over ${fork.turns?`${fork.turns} finished turn${fork.turns===1?'':'s'}`:'the recorded conversation'} from “${fork.title}”. A supported native fork is preferred; otherwise its transcript is handed over with your first message, not as hidden harness state.`;
+  if(pair)$('create-pair-note').textContent=`Attaching a paired session to “${pair.title}” in ${pair.cwd}. Only the parent session and you can message this pair child directly.`;
 }
 // A model only carries over to the same harness. Applied once the parent's own
 // snapshot answers, so it does not depend on the event stream being connected.
@@ -435,6 +449,26 @@ async function openFork(parent=active,extra={}){
     for(const [i,e] of completed.entries())$('fork-boundary').append(new Option(`Completed turn ${i+1} · event ${e.seq}`,String(e.seq)));
     renderForkHeader();
   }catch(e){toast(e);}
+}
+function pairDefaultProvider(parent){
+  const parentProvider=currentProvider(parent.provider);
+  const remote=hosts.find(h=>h.id===(parent.hostId||'local')&&h.kind==='remote');
+  const available=p=>!p.hidden&&(remote?remote.status==='connected'&&remote.worker?.providers?.includes(p.id):p.installed&&(p.authMode!=='api_key'||p.keyPresent));
+  const candidates=(config?.providers||[]).filter(available);
+  return candidates.find(p=>p.id!==parentProvider)?.id||candidates[0]?.id||parentProvider;
+}
+function openPair(parent=active){
+  if(!parent||!config||parent.id===orchestratorId||parent.pair||parent.archived)return;
+  $('lifecycle-menu').open=false;
+  openCreate({
+    pair:{id:parent.id,title:parent.title,provider:parent.provider,hostId:parent.hostId||'local',cwd:parent.cwd},
+    hostId:parent.hostId||'local',
+    projectId:parent.projectId??null,
+    cwd:parent.cwd,
+    title:`${parent.title} (pair)`,
+    provider:pairDefaultProvider(parent),
+    workspaceMode:'directory',
+  });
 }
 function resetCreateModels(){
   discoveryGeneration++;
@@ -690,10 +724,11 @@ function sessionHostName(s){
 }
 function sessionButton(s,{showHost=sidebarView!=='hosts'}={}){
   const hasAlert=notificationTray?.hasSessionAlert?.(s.id);
-  const row=el('div','session-item'+(hasAlert?' has-notifications':'')+(active?.id===s.id&&document.body.dataset.workspaceView!=='host-terminal'?' selected':''));row.dataset.sessionId=s.id;row.title=s.cwd;
+  const pairClass=s.pair?.role==='child'?' is-pair-child':s.pair?.role==='parent'?' is-pair-parent':'';
+  const row=el('div','session-item'+pairClass+(hasAlert?' has-notifications':'')+(active?.id===s.id&&document.body.dataset.workspaceView!=='host-terminal'?' selected':''));row.dataset.sessionId=s.id;row.title=s.cwd;
   row.append(el('span','session-icon',icons[s.provider]));
   const copy=el('span','session-copy'),select=el('button','session-select'),sessionBadges=el('span','session-badges');select.type='button';
-  const meta=[s.archived&&'Archived',s.automation&&'Automation',showHost&&sessionHostName(s),labels[s.provider]||s.provider,s.model].filter(Boolean).join(' · ');
+  const meta=[s.archived&&'Archived',s.pair?.role==='child'&&'Pair',s.automation&&'Automation',showHost&&sessionHostName(s),labels[s.provider]||s.provider,s.model].filter(Boolean).join(' · ');
   select.append(el('strong','',s.title),el('small','',meta));
   copy.append(select,sessionBadges);row.append(copy,el('span','status-dot '+s.status));
   select.onclick=()=>selectSession(s);
@@ -720,8 +755,23 @@ function sidebar(){
   const sectionAdd=sidebarView==='hosts'?'Add host':'New project';$('new-project').setAttribute('aria-label',sectionAdd);$('new-project').title=sectionAdd;
   const area=$('sessions'),scroll=area.scrollTop;area.replaceChildren();
   const buckets=[...visibleProjects.map(p=>({id:p.id,name:p.name,archived:!!p.archived})).sort((a,b)=>a.name.localeCompare(b.name)),{id:null,name:'Ungrouped'}];
+  function orderPairedSessions(items){
+    const byId=new Map(items.map(s=>[s.id,s]));
+    const pinnedChildren=new Map();
+    for(const s of items){
+      if(s.pair?.role==='child'&&byId.has(s.pair.partnerId))pinnedChildren.set(s.pair.partnerId,s);
+    }
+    const ordered=[];
+    for(const s of items){
+      if(s.pair?.role==='child'&&byId.has(s.pair.partnerId))continue;
+      ordered.push(s);
+      const child=pinnedChildren.get(s.id);
+      if(child)ordered.push(child);
+    }
+    return ordered;
+  }
   function addSessions(container,items){
-    for(const session of items)container.append(sessionButton(session));
+    for(const session of orderPairedSessions(items))container.append(sessionButton(session));
     if(!items.length)container.append(el('div','empty-group','No sessions yet'));
   }
   if(sidebarView==='hosts'){
@@ -1400,6 +1450,7 @@ function consume(e,live=false){
   else if(e.kind==='additional_directories_changed'){assistant=null;transcript.push({id:itemId(),type:'notice',text:d.directories.length?`Additional directories: ${d.directories.join(', ')}. The agent is told with its next message.`:'Additional directories removed. The agent is told with its next message.'});}
   else if(e.kind==='additional_directories_ignored'){assistant=null;transcript.push({id:itemId(),type:'notice',text:`This harness does not support additional directories, so it was started without ${d.directories.join(', ')}.`});}
   else if(e.kind==='fork_mode'){assistant=null;transcript.push({id:itemId(),type:'notice',text:d.mode==='native'?'Provider native fork created at the recorded boundary.':`${d.detail}${d.truncated?' Available source history is truncated.':''}`});}
+  else if(e.kind==='pair_attached'){assistant=null;const reason=d.reason?` Reason: ${d.reason.replace(/[.!?]$/,'')}.`:'';transcript.push({id:itemId(),type:'notice',text:`Paired with “${d.partnerTitle}” (${labels[d.provider]||d.provider}${d.model?' · '+d.model:''}) in ${d.cwd}.${reason} It will be told on your next message.`});}
   else if(e.kind==='carried_context'){assistant=null;transcript.push({id:itemId(),type:'notice',text:'Context handoff dispatched with this message; interrupted delivery requires inspection.'});}
   else if(e.kind==='acp'){
     if(d.acpProtocolVersion===2&&['user_message','agent_message','agent_thought','user_message_chunk','agent_message_chunk','agent_thought_chunk'].includes(d.sessionUpdate)){
@@ -1528,7 +1579,15 @@ function updateControls(){
   $('delete-provider-history').hidden=!active?.providerCapabilities?.delete;
   // The slotted orchestrator is managed only through its slot.
   const slotted=!!active&&active.id===orchestratorId;
-  for(const id of ['fork-session','change-directory','additional-directories','archive-session','close-session','session-project','session-files','session-diff'])$(id).hidden=slotted;
+  for(const id of ['fork-session','pair-session','change-directory','additional-directories','archive-session','close-session','session-project','session-files','session-diff'])$(id).hidden=slotted;
+  $('pair-session').disabled=slotted||!!active?.pair||!!active?.archived;
+  $('pair-session').title=active?.pair?'This session already has a paired session':active?.archived?'Unarchive this session before pairing it':'';
+  const partner=active?.pair?.partnerId?sessions.find(s=>s.id===active.pair.partnerId):null;
+  $('pair-partner').hidden=!partner;
+  if(partner){
+    $('pair-partner').textContent=`⇄ ${partner.title}`;
+    $('pair-partner').title=`Switch to paired ${active.pair.role==='parent'?'child':'parent'} session: ${partner.title}`;
+  }
   $('session-project').previousElementSibling.hidden=slotted;
   if(slotted)$('delete-provider-history').hidden=true;
   renderSessionConfig();sessionModelProvider.update();
@@ -1967,7 +2026,7 @@ $('project-tasks-enabled').onchange=updateProjectTicketFields;
 $('project-dialog').addEventListener('cancel',event=>{if(savingProject)event.preventDefault();});
 function syncCreateRoutingForProject(projectId){
   const prev=$('provider').value,effective=effectiveSessionRouting(projectId);
-  renderProviderPicker(forkSource?.provider||prev,projectId);
+  renderProviderPicker(forkSource?.provider||pairSource?.provider||prev,projectId);
   if(effective.mode==='always')$('provider').value='auto';
   else if(effective.mode==='default'&&!forkSource&&(prev==='auto'||!$('provider').querySelector(`option[value="${prev}"]`)))$('provider').value='auto';
   else if($('provider').querySelector(`option[value="${prev}"]`))$('provider').value=prev;
@@ -2066,22 +2125,23 @@ $('model-picker').onchange=async event=>{
   try{await api(`/api/sessions/${active.id}/model`,{method:'POST',body:JSON.stringify({model:event.target.value})});}
   catch(error){toast(error);event.target.value=modelConfig.currentValue;}
 };
-$('create-dialog').addEventListener('close',()=>{slotIntent=false;});
+$('create-dialog').addEventListener('close',()=>{slotIntent=false;pairSource=null;worktrees.setPairLocked(false);$('create-place').disabled=false;$('create-project-new').disabled=false;$('create-agent-access').disabled=false;});
 $('create-form').onsubmit=async event=>{
   event.preventDefault();if(creating||worktrees.blocked())return;creating=true;providerNote();$('create-error').textContent='';
-  const fork=forkSource,githubPr=githubCreate,slot=slotIntent;
+  const fork=forkSource,pair=pairSource,githubPr=githubCreate,slot=slotIntent;
   try{
     if(slot&&$('provider').value==='auto')throw new Error('Choose a harness for the orchestrator.');
     const source=$('directory').value.trim(),initialText=!fork?$('create-initial-prompt').value:'';
-    const sendPrompt=!!(initialText.trim()&&$('create-send-initial-prompt').checked);
-    const payload={resumePolicy:{enabled:$('create-resume-policy').checked},provider:$('provider').value,modelProvider:modelProviders.selection(),...worktrees.submission(),title:$('session-title').value,projectId:$('create-project').value||null,hostId:$('create-host').value,model:$('create-model').value,...(initialText.trim()?(sendPrompt?{prompt:initialText}:{description:initialText}):{}),...(!fork&&$('create-role').value?{role:$('create-role').value}:{}),...($('create-agent-access').value?{agentAccess:{communicate:$('create-agent-access').value!=='off',...Object.fromEntries(['startSessions','promptSessions','cancelSessions','runAutomations'].map(key=>[key,$('create-agent-access').value==='coordinator']))}}:{})};
+    const sendPrompt=!!(initialText.trim()&&(pair||$('create-send-initial-prompt').checked));
+    const payload={resumePolicy:{enabled:$('create-resume-policy').checked},provider:$('provider').value,modelProvider:modelProviders.selection(),...worktrees.submission(),title:$('session-title').value,projectId:$('create-project').value||null,hostId:$('create-host').value,model:$('create-model').value,...(initialText.trim()?(sendPrompt?{prompt:initialText}:{description:initialText}):{}),...(!fork&&$('create-role').value?{role:$('create-role').value}:{}),...(!pair&&$('create-agent-access').value?{agentAccess:{communicate:$('create-agent-access').value!=='off',...Object.fromEntries(['startSessions','promptSessions','cancelSessions','runAutomations'].map(key=>[key,$('create-agent-access').value==='coordinator']))}}:{})};
     if(fork)Object.assign(payload,{boundarySeq:$('fork-boundary').value?Number($('fork-boundary').value):null,context:$('fork-context').value,summary:$('fork-context').value==='summary'?$('fork-summary').value:null});
-    const signature=JSON.stringify({source:fork?.id||null,payload});
+    if(pair)Object.assign(payload,{reason:$('pair-reason').value.trim()||null});
+    const signature=JSON.stringify({source:fork?.id||null,pair:pair?.id||null,payload});
     if(!pendingCreate||pendingCreate.signature!==signature)pendingCreate={signature,requestId:uuid()};
     sessionStorage.setItem('agentworks-pending-create',JSON.stringify(pendingCreate));
-    const path=slot?(fork?'/api/orchestrator/fork':'/api/orchestrator'):fork?`/api/sessions/${fork.id}/fork`:'/api/sessions';
+    const path=slot?(fork?'/api/orchestrator/fork':'/api/orchestrator'):fork?`/api/sessions/${fork.id}/fork`:pair?`/api/sessions/${pair.id}/pair`:'/api/sessions';
     // The slot only takes the harness, model and title; it owns the directory and access.
-    const body=slot?{provider:payload.provider,model:payload.model||null,modelProvider:payload.modelProvider||null,title:payload.title||null,...(fork?{boundarySeq:payload.boundarySeq,context:payload.context,summary:payload.summary}:{})}:payload;
+    const body=slot?{provider:payload.provider,model:payload.model||null,modelProvider:payload.modelProvider||null,title:payload.title||null,...(fork?{boundarySeq:payload.boundarySeq,context:payload.context,summary:payload.summary}:{})}:pair?{provider:payload.provider,model:payload.model||null,modelProvider:payload.modelProvider||null,title:payload.title||null,cwd:payload.cwd,role:payload.role||null,reason:payload.reason,prompt:payload.prompt||null,resumePolicy:payload.resumePolicy}:payload;
     const response=await api(path,{method:'POST',body:JSON.stringify({...body,requestId:pendingCreate.requestId})});
     const created=slot&&fork?response.session:response;
     if(slot){if(fork){sessions=sessions.filter(s=>s.id!==fork.id);if(response.warning)toast(response.warning);}orchestratorId=created.id;}
@@ -2090,8 +2150,14 @@ $('create-form').onsubmit=async event=>{
     if(!slot){const remembered=readStorage(localStorage,'agentworks-project-locations',{});remembered[created.hostId&&created.hostId!=='local'?created.hostId+':'+(created.projectId||'ungrouped'):created.projectId||'ungrouped']=source;try{localStorage.setItem('agentworks-project-locations',JSON.stringify(remembered));}catch{}}
     const used=readStorage(localStorage,'agentworks-provider-used',{});used[created.provider]=Date.now();try{localStorage.setItem('agentworks-provider-used',JSON.stringify(used));}catch{}
     if(githubPr){try{await api(`/api/sessions/${created.id}/github`,{method:'POST',body:JSON.stringify({links:[{host:githubPr.host,owner:githubPr.owner,repo:githubPr.repo,kind:'pullRequest',number:githubPr.number}]})});}catch(error){toast('Session created; could not attach PR: '+error.message);}}
+    if(pair){
+      const parentRow=sessions.find(s=>s.id===pair.id);
+      if(parentRow)parentRow.pair={partnerId:created.id,role:'parent'};
+      if(active?.id===pair.id)active.pair={partnerId:created.id,role:'parent'};
+    }
     sessions.unshift(created);$('create-dialog').close();selectSession(created);
     if(fork)toast(`Forked from “${fork.title}”. Its recorded history and lineage are preserved; the selected context handoff is applied.`,'success');
+    else if(pair)toast(`Paired “${created.title}” with “${pair.title}” in the same directory.`,'success');
     else if(created.routing)toast(`Routed to ${labels[created.provider]||created.provider}${created.routing.model?` · ${created.routing.model}`:''}${created.routing.fallback?' (fallback)':''}`,'success');
   }catch(e){$('create-error').textContent=e.message;}finally{creating=false;providerNote();}
 };
@@ -2582,7 +2648,7 @@ setupInboxDelivery({api,getActive:()=>active,toast,uuid});
 
 const github=setupGithub({api,getActive:()=>active});
 setupGitContext({api,getActive:()=>active,getHosts:()=>hosts,openRepoConfig:options=>repoConfig.open(options)});
-const worktreeOwnership=setupWorktreeOwnership({api,toast});
+const worktreeOwnership=setupWorktreeOwnership({api,toast,getPartner:s=>s?.pair?.partnerId?sessions.find(x=>x.id===s.pair.partnerId)||null:null});
 setupControllers({api,toast,getProject:()=>editingProject});
 
 // A chosen harness command only reaches the composer; nothing here submits a turn.
@@ -2614,6 +2680,7 @@ setupPalettes({
     sessionFiles:()=>sidePanel.open('files'),
     lifecycle:()=>{if(active){$('lifecycle-menu').open=true;[...$('lifecycle-menu').querySelectorAll('.lifecycle-actions :is(button,select)')].find(c=>c.offsetParent)?.focus();}},
     forkSession:()=>{if(active)openFork();},
+    pairSession:()=>{if(active)openPair();},
     rename:()=>{if(active)openRename(active);},
     sessionSettings:()=>{if(active)$('session-settings').click();},
     archive:()=>{if(active)archiveSession(active);},
@@ -2754,6 +2821,8 @@ async function removeRetainedWorktree(session){
 }
 $('archive-session').onclick=()=>archiveSession(active);
 $('fork-session').onclick=()=>openFork();
+$('pair-session').onclick=()=>openPair();
+$('pair-partner').onclick=()=>{const partner=active?.pair?.partnerId?sessions.find(s=>s.id===active.pair.partnerId):null;if(partner)selectSession(partner);};
 setupContextMenu({onError:message=>toast(message),resolve(target){
   const selection=window.getSelection(),selectedText=selection?.toString();
   if(selectedText&&target.closest('#messages article.message')){
@@ -2775,6 +2844,7 @@ setupContextMenu({onError:message=>toast(message),resolve(target){
     const session=sessions.find(s=>s.id===row.dataset.sessionId);if(!session)return null;
     return {origin:row,focus:row.querySelector('.session-select')||row,label:`Actions for ${session.title}`,actions:[
       {label:'Fork session…',run:()=>openFork(session)},
+      {label:'Pair session…',disabled:!!session.pair||!!session.archived,run:()=>openPair(session)},
       {label:'Rename session…',run:()=>openRename(session)},
       {label:'Session settings…',run:()=>timeoutControls.open(session)},
       ...((session.provider==='goose'&&session.modelProvider)||session.provider==='harness'?[{label:'Change model provider…',disabled:!['idle','error'].includes(sessionActionStatus(session))||!!session.archived||!!session.providerHistoryDeletion,run:()=>sessionModelProvider.open(session)}]:[]),
@@ -2787,7 +2857,7 @@ setupContextMenu({onError:message=>toast(message),resolve(target){
       ...(session.archived&&session.worktree?.owned&&!session.worktree.removed?[{label:'Remove worktree…',danger:true,run:()=>removeRetainedWorktree(session)}]:[]),
       ...(session.providerCapabilities?.delete?[{label:'Delete everywhere…',danger:true,run:()=>deleteSession(session,true)}]:[]),
       {label:'Delete history…',danger:true,run:()=>deleteSession(session)},
-    ].filter(action=>session.id!==orchestratorId||!['Fork session…','Change model provider…','Change directory…','Additional directories…','Archive session','Unarchive session','Remove worktree…','Delete everywhere…','Delete history…'].includes(action.label))};
+    ].filter(action=>session.id!==orchestratorId||!['Fork session…','Pair session…','Change model provider…','Change directory…','Additional directories…','Archive session','Unarchive session','Remove worktree…','Delete everywhere…','Delete history…'].includes(action.label))};
   }
   const heading=target.closest('.tree-heading[data-project-id]');
   if(heading){

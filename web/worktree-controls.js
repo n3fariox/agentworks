@@ -2,15 +2,15 @@
 export function setupWorktreeControls({$,api,onChange}) {
   const defaults={defaultMode:'directory',requireWorktree:false};
   const names={directory:'Use project directory',newWorktree:'Create new worktree',existingWorktree:'Use existing worktree'};
-  let hostId='local',prefill=null;
+  let hostId='local',prefill=null,pairLocked=false;
   let policy={...defaults},policyGeneration=0,listGeneration=0,ready=true,loading=false,policyLoad=Promise.resolve();
   function render(){
     const mode=$('workspace-mode').value;
     document.querySelector('label[for=directory]').textContent=mode==='directory'?'Working directory':'Source directory';
     $('workspace-new-fields').hidden=mode!=='newWorktree';
     $('workspace-existing-fields').hidden=mode!=='existingWorktree';
-    $('workspace-mode').querySelector('[value="directory"]').disabled=policy.requireWorktree;
-    $('workspace-mode').disabled=!ready;
+    $('workspace-mode').querySelector('[value="directory"]').disabled=policy.requireWorktree&&!pairLocked;
+    $('workspace-mode').disabled=!ready||pairLocked;
     onChange();
   }
   function clearList(){
@@ -30,8 +30,8 @@ export function setupWorktreeControls({$,api,onChange}) {
       const result=id?await api(`/api/projects/${encodeURIComponent(id)}/workspace-policy`):defaults;
       if(gen!==policyGeneration)return;
       policy=result;ready=true;
-      $('workspace-mode').value=preferred&&names[preferred]&&!(policy.requireWorktree&&preferred==='directory')?preferred:policy.defaultMode;
-      $('workspace-policy-note').textContent=`Project default: ${names[policy.defaultMode]}${policy.requireWorktree?' · Isolated worktree required':''}`;render();
+      $('workspace-mode').value=pairLocked?'directory':preferred&&names[preferred]&&!(policy.requireWorktree&&preferred==='directory')?preferred:policy.defaultMode;
+      $('workspace-policy-note').textContent=pairLocked?'Pair sessions share the parent session’s directory.':`Project default: ${names[policy.defaultMode]}${policy.requireWorktree?' · Isolated worktree required':''}`;render();
     }catch(error){if(gen===policyGeneration){$('workspace-policy-note').textContent=`Cannot load workspace policy: ${error.message}`;render();}}
   }
   function projectChanged(preferred=null){policyLoad=loadPolicy(preferred);return policyLoad;}
@@ -55,6 +55,7 @@ export function setupWorktreeControls({$,api,onChange}) {
   };
   return {
     projectChanged,
+    setPairLocked(value){pairLocked=!!value;render();},
     setPrefill(value){prefill=value;},
     setHost(value){
       hostId=value||'local';

@@ -178,6 +178,8 @@ export function actionItems(state={},handlers={}){
     if(!orchestrator&&handlers.sessionFiles)add('session-files','Session files','Current session','Browse this session’s directory beside the chat',handlers.sessionFiles);
     if(handlers.lifecycle)add('session-actions','Session actions','Current session','Rename, archive, suspend or delete history',handlers.lifecycle);
     if(!orchestrator&&handlers.forkSession)add('session-fork','Fork session','Current session','Carry this conversation into a new session, agent or worktree',handlers.forkSession);
+    if(!orchestrator&&handlers.pairSession)add('session-pair','Pair session','Current session','Attach a different model/harness in this same directory',handlers.pairSession,
+      active.pair?{disabled:true,reason:'This session is already paired'}:active.archived?{disabled:true,reason:'Unarchive the session first'}:{});
     // The Session actions and Session options menus, entry for entry.
     if(handlers.rename)add('session-rename','Rename session','Current session','Change the name shown for this session',handlers.rename);
     if(handlers.sessionSettings)add('session-settings','Session settings','Current session','Timeouts for this session’s turns',handlers.sessionSettings);

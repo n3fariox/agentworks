@@ -281,6 +281,12 @@ body[data-code-wrap=scroll] .tool-card pre,body[data-code-wrap=scroll] .approval
 .context-menu button:disabled{opacity:.45;cursor:not-allowed}
 .context-menu button:disabled:hover{background:transparent;outline:none}
 .session-item,.tree-heading[data-project-id]{-webkit-touch-callout:none;user-select:none}
+.session-item.is-pair-parent{margin-bottom:0;border-bottom-left-radius:3px;border-bottom-right-radius:3px}
+.session-item.is-pair-child{margin-top:0;margin-left:14px;width:calc(100% - 14px);border-left:2px solid #493f5d;border-top-left-radius:2px;border-bottom-left-radius:4px;padding-left:8px}
+.session-item.is-pair-child.selected{border-left-color:var(--accent)}
+.pair-badge{display:inline-block;font-size:9px;letter-spacing:.4px;padding:1px 5px;border-radius:4px;background:#2b2735;color:#c8b8ef;border:1px solid #3f384e;margin-right:4px}
+.pair-partner-pill{font-size:11px;color:#c8b8ef;padding:2px 7px;border:1px solid #3c3648;border-radius:5px;background:#1e1c24;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pair-partner-pill:hover{background:#292532;color:#e7dfff}
 
 /* Settings use the available width, with persistent actions and one scroll area. */
 :is(#settings-dialog,#host-settings-dialog,#project-dialog,#agents-dialog){width:1080px;max-width:calc(100vw - 32px);max-height:90dvh;padding:0;overflow:hidden}

@@ -1,5 +1,5 @@
 // C-04b: archive/unarchive with owned-worktree cleanup. Removing changes always needs an explicit choice.
-export function setupWorktreeOwnership({api,toast}){
+export function setupWorktreeOwnership({api,toast,getPartner=()=>null}){
   const $=id=>document.getElementById(id);
   const dialog=$('worktree-archive-dialog');
   let pending=null;
@@ -49,8 +49,10 @@ export function setupWorktreeOwnership({api,toast}){
       return updated;
     }
     let body={archived:true};
-    if(session.worktree?.owned&&!session.worktree.removed){
-      const status=await api(`${path}/worktree`);
+    const partner=getPartner(session);
+    const owner=[session,partner].find(s=>s?.worktree?.owned&&!s.worktree.removed);
+    if(owner){
+      const status=await api(`/api/sessions/${encodeURIComponent(owner.id)}/worktree`);
       if((status.cleanup.allowed&&status.cleanup.requiresConfirmation)||status.cleanup.overridable){
         const choice=await choose(status);
         if(!choice)return null;

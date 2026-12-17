@@ -191,8 +191,34 @@ impl Actor {
     }
 }
 /// Grants are reread on every call, so revocation applies to existing connections.
+pub fn pair_info(s: &Session) -> Option<agentworks_session::model::Pair> {
+    s.data.lock().unwrap().pair.clone()
+}
+pub fn is_pair_child(s: &Session) -> bool {
+    pair_info(s).is_some_and(|p| p.role == agentworks_session::model::PairRole::Child)
+}
+pub fn is_paired(a: &Actor) -> bool {
+    a.session.as_ref().is_some_and(|s| pair_info(s).is_some())
+}
+pub fn is_pair_between(a: &Session, b: &Session) -> bool {
+    pair_info(a).is_some_and(|p| p.partner_id == b.id)
+        && pair_info(b).is_some_and(|p| p.partner_id == a.id)
+}
+fn pair_forbidden() -> (StatusCode, String) {
+    fail(
+        StatusCode::FORBIDDEN,
+        "Pair child sessions can only communicate with their parent session",
+    )
+}
+
 pub fn actor_access(app: &App, a: &Actor) -> Result<Access> {
-    if a.session.is_some() {
+    if let Some(s) = &a.session {
+        if is_pair_child(s) {
+            return Ok(Access {
+                communicate: true,
+                ..Default::default()
+            });
+        }
         let mut access = app
             .store
             .lock()
@@ -272,6 +298,12 @@ pub fn message_ref(v: &Value) -> Option<i64> {
 /// either side is the orchestrator. Inbox delivery rechecks this at dispatch.
 pub fn peer(app: &App, recipient: &Session, sender: &str) -> Result<Arc<Session>> {
     let target = session(app, session_ref(sender))?;
+    if is_pair_child(recipient) || is_pair_child(&target) {
+        if is_pair_between(recipient, &target) {
+            return Ok(target);
+        }
+        return Err(pair_forbidden());
+    }
     let scope = project(recipient);
     if (scope.is_some() && scope == project(&target))
         || orchestrates(app, recipient)
@@ -359,14 +391,37 @@ pub fn session_cwd_ok(app: &App, s: &Session) -> bool {
 }
 /// Coordinator scope: a same-project session, or any session at all for the orchestrator.
 pub fn peer_for(app: &App, a: &Actor, id: &str) -> Result<Arc<Session>> {
+    let target = session(app, session_ref(id))?;
+    if let Some(self_session) = &a.session {
+        if is_pair_between(self_session, &target) {
+            return Ok(target);
+        }
+        if is_pair_child(self_session) {
+            return Err(pair_forbidden());
+        }
+    }
+    if is_pair_child(&target) {
+        return Err(pair_forbidden());
+    }
     if actor_orchestrates(app, a) {
-        return session(app, session_ref(id));
+        return Ok(target);
     }
     peer_of(app, &a.project, id)
 }
 /// Messaging scope: coordinator scope, plus the orchestrator for any project session.
 pub fn contact(app: &App, a: &Actor, id: &str) -> Result<Arc<Session>> {
     let target = session(app, session_ref(id))?;
+    if let Some(self_session) = &a.session {
+        if is_pair_between(self_session, &target) {
+            return Ok(target);
+        }
+        if is_pair_child(self_session) {
+            return Err(pair_forbidden());
+        }
+    }
+    if is_pair_child(&target) {
+        return Err(pair_forbidden());
+    }
     if a.session.is_some() && a.project.is_some() && orchestrates(app, &target) {
         return Ok(target);
     }
@@ -460,7 +515,8 @@ pub fn peers(app: &App, s: &Arc<Session>) -> Result<Value> {
 }
 pub fn peers_as(app: &App, a: &Actor) -> Result<Value> {
     let grants = actor_access(app, a)?;
-    if !grants.enabled() {
+    let paired = is_paired(a);
+    if !grants.enabled() && !paired {
         return Err(fail(
             StatusCode::FORBIDDEN,
             "Agentworks discovery is not granted",
@@ -470,6 +526,21 @@ pub fn peers_as(app: &App, a: &Actor) -> Result<Value> {
     let scope = a.project.clone();
     let everywhere = actor_orchestrates(app, a);
     let candidates: Vec<_> = app.sessions.lock().unwrap().values().cloned().collect();
+    if let Some(self_session) = &a.session
+        && is_pair_child(self_session)
+    {
+        let mut values = Vec::new();
+        if let Some(parent) = candidates
+            .into_iter()
+            .find(|p| is_pair_between(self_session, p))
+        {
+            let d = parent.data.lock().unwrap();
+            values.push(json!({"id":parent.id,"uri":session_uri(&parent.id),"title":d.lifecycle.title.as_deref().unwrap_or(&parent.title),"archived":d.lifecycle.archived,"provider":parent.provider,"status":d.status,"hostId":parent.host_id}));
+        }
+        return Ok(
+            json!({"self":a.id,"selfUri":actor_uri(&a.id),"projectId":scope,"orchestrates":false,"orchestrator":Value::Null,"sessions":values,"controllers":[]}),
+        );
+    }
     let mut values = Vec::new();
     let mut controllers = Vec::new();
     if let Some(project) = scope.as_deref().filter(|_| grants.communicate) {
@@ -492,14 +563,25 @@ pub fn peers_as(app: &App, a: &Actor) -> Result<Value> {
         .map(|p| (p.id.clone(), p.slug.clone()))
         .collect();
     let mut orchestrator = Value::Null;
-    if scope.is_some() || everywhere {
+    if scope.is_some() || everywhere || paired {
         for p in candidates {
             if p.id == a.id {
                 continue;
             }
+            let pair_partner = a
+                .session
+                .as_ref()
+                .is_some_and(|s| is_pair_between(s, &p));
+            if is_pair_child(&p) && !pair_partner {
+                continue;
+            }
             let target = project(&p);
             let visible = everywhere || (scope.is_some() && target == scope);
-            if visible && (coordinator || access(app, &p)?.communicate) {
+            if pair_partner
+                || (grants.enabled()
+                    && visible
+                    && (coordinator || access(app, &p)?.communicate))
+            {
                 let d = p.data.lock().unwrap();
                 let slug = target.as_ref().and_then(|id| slugs.get(id));
                 let mut row = json!({"id":p.id,"uri":session_uri(&p.id),"title":d.lifecycle.title.as_deref().unwrap_or(&p.title),"archived":d.lifecycle.archived,"provider":p.provider,"status":d.status,"hostId":p.host_id});
@@ -508,7 +590,8 @@ pub fn peers_as(app: &App, a: &Actor) -> Result<Value> {
                     row["projectSlug"] = json!(slug);
                 }
                 values.push(row);
-            } else if a.session.is_some()
+            } else if grants.enabled()
+                && a.session.is_some()
                 && scope.is_some()
                 && grants.communicate
                 && orchestrates(app, &p)
@@ -527,7 +610,10 @@ pub fn send(app: &App, s: &Arc<Session>, mut req: SendMessage) -> Result<Value> 
     send_as(app, &Actor::of(s), req)
 }
 pub fn send_as(app: &App, s: &Actor, req: SendMessage) -> Result<Value> {
-    require_actor(app, s, "communicate")?;
+    let is_child_sender = s.session.as_ref().is_some_and(|sess| is_pair_child(sess));
+    if !is_child_sender && !is_paired(s) {
+        require_actor(app, s, "communicate")?;
+    }
     if req.text.trim().is_empty()
         || req.text.len() > 16384
         || req.request_id.is_empty()
@@ -539,9 +625,13 @@ pub fn send_as(app: &App, s: &Actor, req: SendMessage) -> Result<Value> {
         ));
     }
     // Recipient is a same-project session, a live messaging controller, or across
-    // projects when either side is the orchestrator.
+    // projects when either side is the orchestrator. Pair children only message their parent.
     let (target_id, target_title, target) =
         if let Some(id) = crate::controllers::reference(&req.recipient) {
+            if is_child_sender {
+                return Err(pair_forbidden());
+            }
+            require_actor(app, s, "communicate")?;
             let c = app
                 .store
                 .lock()
@@ -560,7 +650,14 @@ pub fn send_as(app: &App, s: &Actor, req: SendMessage) -> Result<Value> {
             (crate::controllers::actor_id(&c.id), c.name, None)
         } else {
             let target = contact(app, s, &req.recipient)?;
-            require(app, &target, "communicate")?;
+            let pair_link = s
+                .session
+                .as_ref()
+                .is_some_and(|sess| is_pair_between(sess, &target));
+            if !pair_link {
+                require_actor(app, s, "communicate")?;
+                require(app, &target, "communicate")?;
+            }
             // Archived sessions keep their old mail but are not active recipients.
             if target.data.lock().unwrap().lifecycle.archived {
                 return Err(fail(StatusCode::CONFLICT, "Recipient session is archived"));
@@ -718,6 +815,21 @@ pub async fn set_access(
     let _gate = app.communication_lock.lock().await;
     let s = session(&app, &id)?;
     let req = imply_coordinator_archive(req);
+    if is_pair_child(&s)
+        && (req.start_sessions
+            || req.prompt_sessions
+            || req.cancel_sessions
+            || req.run_automations
+            || req.manage_automations
+            || req.share_secrets
+            || req.restart_service
+            || req.archive_sessions)
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Pair child sessions can only communicate with their parent session",
+        ));
+    }
     if !req.communicate {
         crate::inbox_delivery::drop_from_sender(&app, &s, "Sender communication grant revoked")?;
     }
