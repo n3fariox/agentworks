@@ -83,6 +83,7 @@ for(const mobile of [false,true]){
     await expect(page.locator('#session-title')).toHaveValue('Auth refactor (pair)');
     await expect(page.locator('#provider')).toHaveValue('codex-rust');
     await expect(page.locator('#directory')).toHaveValue('/repo/wt-auth');
+    await expect(page.locator('#directory')).toBeDisabled();
     await expect(page.locator('#workspace-mode')).toHaveValue('directory');
     await expect(page.locator('#workspace-mode')).toBeDisabled();
     await expect(page.locator('#create-agent-access')).toBeDisabled();

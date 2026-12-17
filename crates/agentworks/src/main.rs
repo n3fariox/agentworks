@@ -3565,6 +3565,19 @@ async fn pair_session(
         }
         let parent = session(&app, &id)?;
         communication::not_slotted(&app, &parent, "Pairing")?;
+        let parent_cwd = parent.cwd().to_string_lossy().into_owned();
+        if req
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .is_some_and(|c| c != parent_cwd.as_str())
+        {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Pair sessions must use the parent session's working directory",
+            ));
+        }
         let (parent_title, project_id) = {
             let data = parent.data.lock().unwrap();
             if data.lifecycle.archived {
@@ -3630,13 +3643,7 @@ async fn pair_session(
                 role: req.role,
                 inherited_role: None,
                 provider,
-                cwd: req
-                    .cwd
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| parent.cwd().to_string_lossy().into_owned()),
+                cwd: parent_cwd,
                 title: Some(effective_title),
                 model: req.model,
                 model_provider,
@@ -4345,8 +4352,7 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
                     "This session already has a paired session",
                 ));
             }
-            let prev_parent = parent_data.clone();
-            let mut next_parent = prev_parent.clone();
+            let mut next_parent = parent_data.clone();
             next_parent.pair = Some(PairMeta {
                 partner_id: s.id.clone(),
                 role: PairRole::Parent,
@@ -4379,18 +4385,21 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
                 role: PairRole::Child,
             });
             drop(parent_data);
-            pair_commit = Some((parent, prev_parent, next_parent, pair_seed.reason));
+            pair_commit = Some((parent, next_parent, pair_seed.reason));
         }
         worktrees::arm_creation(app, creation_key)?;
         app.store
             .lock()
             .unwrap()
-            .insert_granting(
+            .insert_granting_paired(
                 &s.metadata(),
                 &s.data.lock().unwrap(),
                 initial_access.as_ref(),
                 creation_key,
                 &secrets::initial_grants(&initial_secrets),
+                pair_commit
+                    .as_ref()
+                    .map(|(parent, next_parent, _)| (parent.id.as_str(), next_parent)),
             )
             .map_err(|_| {
                 fail(
@@ -4398,26 +4407,21 @@ async fn create_session_inner(app: &App, mut req: Create, creation_key: Option<&
                     "Could not save this session to disk",
                 )
             })?;
-        if let Some((parent, _prev_parent, next_parent, reason)) = pair_commit {
-            if let Err(err) = app.store.lock().unwrap().save_state(&parent.id, &next_parent) {
-                tracing::warn!("Could not persist pair link on parent {}: {err}", parent.id);
-                s.data.lock().unwrap().pair = None;
-            } else {
-                *parent.data.lock().unwrap() = next_parent;
-                let meta = parent.meta();
-                parent.emit("session_updated", json!({"pair": meta["pair"]}));
-                parent.emit(
-                    "pair_attached",
-                    json!({
-                        "partnerId": s.id,
-                        "partnerTitle": s.title,
-                        "provider": s.provider,
-                        "model": s.initial_model,
-                        "cwd": s.cwd(),
-                        "reason": reason,
-                    }),
-                );
-            }
+        if let Some((parent, next_parent, reason)) = pair_commit {
+            *parent.data.lock().unwrap() = next_parent;
+            let meta = parent.meta();
+            parent.emit("session_updated", json!({"pair": meta["pair"]}));
+            parent.emit(
+                "pair_attached",
+                json!({
+                    "partnerId": s.id,
+                    "partnerTitle": s.title,
+                    "provider": s.provider,
+                    "model": s.initial_model,
+                    "cwd": s.cwd(),
+                    "reason": reason,
+                }),
+            );
         }
         sessions.insert(s.id.clone(), s.clone());
     }
@@ -6011,5 +6015,76 @@ mod tests {
             delete_session_locked(&f.app, &child).await.unwrap();
         }
         assert!(parent.data.lock().unwrap().pair.is_none());
+    }
+
+    #[tokio::test]
+    async fn pair_session_rejects_mismatched_cwd_and_rolls_back_on_parent_save_failure() {
+        let f = PairTestFixture::new();
+        let other_dir = f.root.join("other-dir");
+        std::fs::create_dir(&other_dir).unwrap();
+        let parent = f.session("parent", None, None);
+
+        // Mismatched cwd must be rejected rather than creating a pair in another directory.
+        let err = pair_session(
+            State(f.app.clone()),
+            Path("parent".into()),
+            Json(serde_json::from_value(json!({
+                "provider":"demo","cwd":other_dir,"requestId":"r-bad-cwd"
+            })).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(parent.data.lock().unwrap().pair.is_none());
+        assert_eq!(f.app.sessions.lock().unwrap().len(), 1);
+
+        // Simulate a persistence failure when updating the parent row in SQLite.
+        f.app
+            .store
+            .lock()
+            .unwrap()
+            .test_connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_parent_pair_update BEFORE UPDATE ON sessions \
+                 WHEN NEW.id = 'parent' BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+            )
+            .unwrap();
+        let err = pair_session(
+            State(f.app.clone()),
+            Path("parent".into()),
+            Json(serde_json::from_value(json!({
+                "provider":"demo","reason":"Should roll back","requestId":"r-fail-parent"
+            })).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::INSUFFICIENT_STORAGE);
+
+        // Neither memory nor SQLite retains any child session or partial pair link.
+        assert_eq!(f.app.sessions.lock().unwrap().len(), 1);
+        assert!(parent.data.lock().unwrap().pair.is_none());
+        assert!(parent.data.lock().unwrap().carried_context.is_none());
+        let row_count: i64 = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .test_connection()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_count, 1);
+        let stored_state: String = f
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .test_connection()
+            .query_row("SELECT state FROM sessions WHERE id='parent'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let parsed_parent: SessionData = serde_json::from_str(&stored_state).unwrap();
+        assert!(parsed_parent.pair.is_none());
+        assert!(parsed_parent.carried_context.is_none());
     }
 }

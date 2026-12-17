@@ -246,6 +246,19 @@ impl Store {
         creation_key: Option<&str>,
         secrets: &[(&str, crate::secrets::SecretGrant<'_>)],
     ) -> Result<()> {
+        self.insert_granting_paired(metadata, state, access, creation_key, secrets, None)
+    }
+    /// As `insert_granting`, and optionally persists a paired parent's updated state
+    /// inside the same SQLite transaction so neither side is written without the other.
+    pub fn insert_granting_paired(
+        &mut self,
+        metadata: &Metadata,
+        state: &SessionData,
+        access: Option<&Access>,
+        creation_key: Option<&str>,
+        secrets: &[(&str, crate::secrets::SecretGrant<'_>)],
+        pair_parent: Option<(&str, &SessionData)>,
+    ) -> Result<()> {
         let tx = self.connection.transaction()?;
         tx.execute(
             "INSERT INTO sessions(id,metadata,state) VALUES (?1,?2,?3)",
@@ -282,6 +295,14 @@ impl Store {
             tx.execute("INSERT INTO automation_runs(id,automation_id,request_id,session_id,name,provider,created,status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![origin.run_id,origin.automation_id,origin.request_id,metadata.id,origin.name,metadata.provider,i64::try_from(metadata.created)?,run_status(state)])?;
         }
         crate::secrets::grant(&tx, &metadata.id, secrets, metadata.created as i64)?;
+        if let Some((parent_id, parent_state)) = pair_parent
+            && tx.execute(
+                "UPDATE sessions SET state=?2 WHERE id=?1",
+                params![parent_id, serde_json::to_string(parent_state)?],
+            )? != 1
+        {
+            return Err("Parent session no longer exists".into());
+        }
         if let Some(key) = creation_key {
             tx.execute(
                 "UPDATE session_creations SET session_id=?2,error=NULL WHERE request_key=?1",
@@ -289,6 +310,9 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        if let Some((parent_id, _)) = pair_parent {
+            self.written.remove(parent_id);
+        }
         Ok(())
     }
     pub fn reserve_creation(&mut self, key: &str, payload: &str) -> Result<Option<String>> {

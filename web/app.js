@@ -316,6 +316,7 @@ function openCreate(context={}) {
   const hostId=context.hostId||defaultDirectory?.hostId||'local';
   $('create-project').value=projectId||'';
   $('create-place').disabled=!!pairSource;$('create-project-new').disabled=!!pairSource;
+  $('create-directory').disabled=!!pairSource;$('directory').disabled=!!pairSource;$('directory-browse').disabled=!!pairSource;
   renderProviderPicker(context.provider,projectId);
   updateProjectControls();
   $('create-resume-policy').checked=false;
@@ -2125,7 +2126,7 @@ $('model-picker').onchange=async event=>{
   try{await api(`/api/sessions/${active.id}/model`,{method:'POST',body:JSON.stringify({model:event.target.value})});}
   catch(error){toast(error);event.target.value=modelConfig.currentValue;}
 };
-$('create-dialog').addEventListener('close',()=>{slotIntent=false;pairSource=null;worktrees.setPairLocked(false);$('create-place').disabled=false;$('create-project-new').disabled=false;$('create-agent-access').disabled=false;});
+$('create-dialog').addEventListener('close',()=>{slotIntent=false;pairSource=null;worktrees.setPairLocked(false);$('create-place').disabled=false;$('create-project-new').disabled=false;$('create-directory').disabled=false;$('directory').disabled=false;$('directory-browse').disabled=false;$('create-agent-access').disabled=false;});
 $('create-form').onsubmit=async event=>{
   event.preventDefault();if(creating||worktrees.blocked())return;creating=true;providerNote();$('create-error').textContent='';
   const fork=forkSource,pair=pairSource,githubPr=githubCreate,slot=slotIntent;
