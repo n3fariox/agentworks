@@ -235,6 +235,43 @@ export function createWorkspace(hooks){
       }
     }catch(error){file.error=error.message;}finally{file.loading=false;if((side?state.sideFile:state.file)===file)renderPreview(file,side);}
   }
+  function sessionLocation(session){return {id:session.locationId,hostId:session.hostId||'local',path:session.cwd,sessionId:session.id};}
+  function openSideFile(session,path,line=null){
+    openFile(sessionLocation(session),path,true,line);hooks.openPanel('files');
+  }
+  let logFileGeneration=0;
+  async function openLogFile(session,path,line=null,trigger=document.activeElement){
+    const generation=++logFileGeneration,file={location:sessionLocation(session),path};
+    const openInFiles=()=>openSideFile(session,path,line);
+    const downloadUrl=fileUrl(file,true),url=fileUrl(file);
+    if(!line&&isModelPath(path)){
+      if(hooks.getConfig()?.features?.modelViewer){
+        const dialog=el('dialog','log-model-viewer');dialog.setAttribute('aria-label','3D model viewer');
+        const toolbar=el('div','image-toolbar'),name=el('span','log-model-name',path.split('/').at(-1));
+        const download=el('a','text-button','Download');download.href=downloadUrl;download.download=name.textContent;
+        const files=el('button','text-button','Open in Files'),close=el('button','text-button','×');
+        files.type=close.type='button';close.setAttribute('aria-label','Close model viewer');
+        const frame=el('iframe','model-viewer');frame.title='3D model: '+name.textContent;frame.setAttribute('referrerpolicy','no-referrer');
+        frame.src=appUrl('model-viewer-frame.html')+'#'+encodeURIComponent(JSON.stringify({url,path}));
+        const messages=$('messages'),chatTop=messages.scrollTop;
+        close.onclick=()=>dialog.close();files.onclick=()=>{dialog.close();openInFiles();};
+        dialog.addEventListener('close',()=>{dialog.remove();trigger?.focus({preventScroll:true});messages.scrollTo({top:chatTop,behavior:'instant'});},{once:true});
+        toolbar.append(name,download,files,close);dialog.append(toolbar,frame);document.body.append(dialog);dialog.showModal();close.focus();
+      }else downloadFile();
+      return;
+    }
+    if(line){openInFiles();return;}
+    try{
+      // Inspect headers without transferring a potentially large download twice.
+      const response=await fetch(url,{method:'HEAD'});
+      if(generation!==logFileGeneration||session.id!==hooks.getActive()?.id)return;
+      const type=response.headers.get('content-type')||'';
+      if(!response.ok||type.startsWith('text/')){openInFiles();return;}
+      if(type.startsWith('image/'))hooks.imageViewer.open({url,alt:path,trigger,downloadUrl,openFile:openInFiles});
+      else downloadFile();
+    }catch(error){hooks.toast(error.message);}
+    function downloadFile(){const link=el('a');link.href=downloadUrl;link.download=path.split('/').at(-1);document.body.append(link);link.click();link.remove();}
+  }
   function askAbout(file){
     const active=hooks.getActive(),text=`Please read the ${file.location.hostId&&file.location.hostId!=='local'?'':'local '}file ${file.path} and help me understand it.`;
     if(active?.cwd===file.location.path&&(active.hostId||'local')===(file.location.hostId||'local')){hooks.selectSession(active);hooks.appendDraft(text);state.sideFile=file;if(!narrow())hooks.openPanel('files');}
@@ -596,8 +633,7 @@ agent.register_schedule(
       showView(entry.view,{history:false,load:false});
     },
     sessionSelected,showView,sideFiles,openAutomation,githubContext:githubBrowser.context,
-    // Chat file links open in the side panel's Files tab.
-    openSideFile(session,path,line=null){openFile({id:session.locationId,hostId:session.hostId||'local',path:session.cwd,sessionId:session.id},path,true,line);hooks.openPanel('files');},
+    openSideFile,openLogFile,
     context(){return {projectId:state.projectId,cwd:directory()};},
     restoreView(){if(initial.view&&initial.view!=='sessions'){state.projectId=initial.projectId||null;state.locationKey=initial.locationKey||'';state.path=initial.path||'';contextControls();showView(initial.view,{history:false,load:initial.view!=='files'||!initial.filePath});if(initial.view==='files'&&initial.filePath){loadFiles({history:false});const detailGen=++fileDetailGeneration,expected=directory();ensureLocation({history:false}).then(location=>{if(detailGen===fileDetailGeneration&&state.view==='files'&&directory()===expected&&!state.file)openFile(location,initial.filePath,false,null,{history:false});}).catch(()=>{});}}},
     rootsChanged(){contextControls();if(state.view==='files')loadFiles({history:false});},

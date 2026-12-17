@@ -62,7 +62,7 @@ export function setupChatReferences({getSession,getSessions,openSession,openTask
         const suffix=/:(\d+)(?::\d+)?$/.exec(reference);
         const line=suffix&&Number(suffix[1])>0?Number(suffix[1]):null;
         const path=line?reference.slice(0,suffix.index):reference;
-        link.href='#';link.onclick=event=>{event.preventDefault();if(session?.id===getSession()?.id)openFile(session,path,line);};
+        link.href='#';link.onclick=event=>{event.preventDefault();if(session?.id===getSession()?.id)openFile(session,path,line,link);};
       }else if(/^file:/i.test(href||''))link.removeAttribute('href');
       else{link.target='_blank';link.rel='noopener noreferrer';}
     }

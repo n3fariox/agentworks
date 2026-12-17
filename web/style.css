@@ -806,3 +806,6 @@ body[data-code-theme=github-light] .source-line::before{color:#6e7781}
 .notice-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 :is(.notice-actions,.input-queue) .settings-action{padding:7px 12px;font-size:12px;line-height:1.2}
 @media(pointer:coarse){:is(.notice-actions,.input-queue) .settings-action{min-height:44px;min-width:44px}}
+
+.log-model-viewer{width:96vw;max-width:96vw;height:92dvh;max-height:92dvh;padding:0;overflow:hidden}
+.log-model-viewer[open]{display:flex;flex-direction:column}.log-model-viewer iframe{flex:1;min-height:0;width:100%;border:0}.log-model-name{margin-right:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.image-toolbar{flex-wrap:wrap}.image-toolbar a{white-space:nowrap}

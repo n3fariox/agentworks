@@ -1630,7 +1630,7 @@ const attachments=setupAttachments({appUrl,el,toast,uuid,getSession:()=>active,c
 const decorateMarkdown=setupChatReferences({getSession:()=>active,getSessions:()=>sessions,openSession:async id=>{
   try{const target=sessions.find(s=>s.id===id)||(await api('/api/sessions/'+encodeURIComponent(id))).session;selectSession(target);}
   catch(e){globalThis.browserDiagnostics?.report(e);toast('Cannot open session: '+e.message);}
-},openTask:(projectId,number)=>projectTasks.open(projectId,number),openFile:(session,path,line)=>workspace?.openSideFile(session,path,line),fileUrl,imageViewer});
+},openTask:(projectId,number)=>projectTasks.open(projectId,number),openFile:(session,path,line,trigger)=>workspace?.openLogFile(session,path,line,trigger),fileUrl,imageViewer});
 // chat.user formatting is known per session after its first reply: off skips
 // further requests for this page load, and on asks once per user message.
 const userFormatting=new Map();

@@ -1,9 +1,9 @@
 import {test,expect} from '@playwright/test';
 import {spawn} from 'node:child_process';
-import {mkdtemp,mkdir,writeFile,rm,symlink} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,symlink} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 const base='http://127.0.0.1:4503';
-test.use({baseURL:base});
+test.use({baseURL:base,launchOptions:{args:['--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets']}});
 let fixture,server,log='',exited=false,session;
 async function api(path,body,method='POST'){
  const response=await fetch(base+path,{method,headers:{'Content-Type':'application/json',Origin:base},body:body?JSON.stringify(body):undefined});
@@ -35,7 +35,18 @@ test.beforeAll(async()=>{
     if(i===99)throw new Error('Isolated server readiness timed out: '+log);
   }
 });
-test.beforeEach(async()=>{session=await api('/api/sessions',{provider:'demo',cwd:fixture,title:'Display preferences test'});});
+test.beforeEach(async({page})=>{
+ // Exercise this checkout's frontend against the reusable test server binary.
+ await page.route(base+'/**',async route=>{
+  const path=new URL(route.request().url()).pathname;
+  if(path.startsWith('/api/')||path.includes('..'))return route.continue();
+  const name=path==='/'?'index.html':path.slice(1);
+  try{
+   const body=await readFile(resolve('web',name));
+   await route.fulfill({body,contentType:name.endsWith('.css')?'text/css':name.endsWith('.js')?'text/javascript':name.endsWith('.html')?'text/html':'application/octet-stream'});
+  }catch{await route.continue();}
+ });
+ session=await api('/api/sessions',{provider:'demo',cwd:fixture,title:'Display preferences test'});});
 test.afterEach(async()=>{if(session)await api(`/api/sessions/${session.id}`,undefined,'DELETE');});
 test.afterAll(async()=>{
   if(server&&!exited){const stopped=new Promise(r=>server.once('exit',r));server.kill('SIGTERM');await stopped;}
@@ -140,7 +151,7 @@ test('linked and embedded large SVG diagrams render and zoom smoothly from fit',
  const chat=page.locator('.message.assistant');
  await chat.getByRole('link',{name:'Diagram',exact:true}).click();
  const preview=page.locator('#workspace-preview');
- await preview.getByRole('button',{name:'Enlarge image',exact:true}).click();
+ await expect(page.locator('#side-panel')).toBeHidden();
  const viewer=page.getByRole('dialog',{name:'Image viewer'}),image=viewer.locator('img');
  await expect(image).toHaveJSProperty('naturalWidth',100000);
  const initialWidth=await image.evaluate(n=>parseFloat(n.style.width));
@@ -151,7 +162,7 @@ test('linked and embedded large SVG diagrams render and zoom smoothly from fit',
  await expect(viewer.locator('output')).toHaveText('6400%');
  await viewer.getByRole('button',{name:'Fit image'}).click();
  expect(await image.evaluate(n=>parseFloat(n.style.width))).toBeCloseTo(initialWidth);
- await page.keyboard.press('Escape');await page.locator('#side-close').click();
+ await page.keyboard.press('Escape');await expect(chat.getByRole('link',{name:'Diagram',exact:true})).toBeFocused();
  await chat.getByRole('button',{name:'Enlarge image: Inline diagram',exact:true}).click();
  await expect(viewer).toBeVisible();await page.keyboard.press('Escape');
  await chat.getByRole('link',{name:'Notes',exact:true}).click();
@@ -225,4 +236,60 @@ test('session file access permits allowed sibling paths and rejects roots remove
    expect((await page.request.get(`/api/sessions/${other.id}/file?path=${path}`)).status()).toBe(403);
   }finally{await api('/api/settings',settings,'PUT');}
  }finally{await api(`/api/sessions/${other.id}`,undefined,'DELETE');}
+});
+
+for(const mobile of [false,true])test(`log links open images directly and download binary files (${mobile?'phone':'desktop'})`,async({page})=>{
+ await page.setViewportSize(mobile?{width:390,height:844}:{width:1100,height:800});
+ await writeFile(join(fixture,'linked.svg'),'<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400"><rect width="600" height="400" fill="red"/></svg>');
+ await writeFile(join(fixture,'archive.bin'),Buffer.from([0,1,2,3]));
+ await send(page,'[Image](linked.svg) [Archive](archive.bin)');
+ const chat=page.locator('.message.assistant'),link=chat.getByRole('link',{name:'Image',exact:true});
+ await link.click();
+ const viewer=page.getByRole('dialog',{name:'Image viewer'});
+ await expect(viewer).toBeVisible();await expect(viewer.locator('img')).toHaveJSProperty('naturalWidth',600);
+ await expect(page.locator('#side-panel')).toBeHidden();
+ const scroll=await page.locator('#messages').evaluate(n=>n.scrollTop);
+ const downloaded=page.waitForEvent('download');await viewer.getByRole('link',{name:'Download',exact:true}).click();
+ expect((await downloaded).suggestedFilename()).toBe('linked.svg');
+ await page.keyboard.press('Escape');await expect(link).toBeFocused();
+ expect(await page.locator('#messages').evaluate(n=>n.scrollTop)).toBeCloseTo(scroll,0);
+ await link.click();await viewer.getByRole('button',{name:'Open in Files',exact:true}).click();
+ await expect(viewer).not.toBeVisible();await expect(page.locator('#workspace-preview .file-image')).toBeVisible();
+ await page.locator('#side-close').click();
+ const binary=page.waitForEvent('download');await chat.getByRole('link',{name:'Archive',exact:true}).click();
+ expect((await binary).suggestedFilename()).toBe('archive.bin');await expect(page.locator('#side-panel')).toBeHidden();
+});
+
+for(const mobile of [false,true])test(`log model links use a dialog with Files and download actions (${mobile?'phone':'desktop'})`,async({page})=>{
+ await page.setViewportSize(mobile?{width:390,height:844}:{width:1100,height:800});
+ await writeFile(join(fixture,'part.obj'),'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n');
+ await page.route('**/api/status',async route=>{
+  const response=await route.fetch(),status=await response.json();status.features.modelViewer=true;
+  await route.fulfill({response,json:status});
+ });
+ // Viewer rendering itself is covered by model-viewer.spec.mjs with the optional build.
+ await page.route('**/model-viewer-frame.html',route=>route.fulfill({contentType:'text/html',body:'Model viewer fixture'}));
+ await send(page,'[Model](part.obj)');
+ const link=page.locator('.message.assistant').getByRole('link',{name:'Model',exact:true});await link.click();
+ const dialog=page.getByRole('dialog',{name:'3D model viewer'});
+ await expect(dialog).toBeVisible();await expect(page.locator('#side-panel')).toBeHidden();
+ const payload=JSON.parse(decodeURIComponent((await dialog.locator('iframe').getAttribute('src')).split('#')[1]));
+ expect(payload.path).toBe('part.obj');expect(payload.url).toContain(`/api/sessions/${session.id}/file?`);
+ const downloaded=page.waitForEvent('download');await dialog.getByRole('link',{name:'Download',exact:true}).click();
+ expect((await downloaded).suggestedFilename()).toBe('part.obj');
+ await dialog.getByRole('button',{name:'Close model viewer'}).click();await expect(link).toBeFocused();await expect(dialog).toHaveCount(0);
+ await link.click();await dialog.getByRole('button',{name:'Open in Files',exact:true}).click();
+ await expect(dialog).toHaveCount(0);await expect(page.locator('#workspace-preview iframe.model-viewer')).toBeVisible();
+});
+
+test('log model links download when the optional viewer is disabled',async({page})=>{
+ await writeFile(join(fixture,'download.obj'),'v 0 0 0\n');
+ await page.route('**/api/status',async route=>{
+  const response=await route.fetch(),status=await response.json();status.features.modelViewer=false;
+  await route.fulfill({response,json:status});
+ });
+ await send(page,'[Model](download.obj)');
+ const downloaded=page.waitForEvent('download');await page.locator('.message.assistant').getByRole('link',{name:'Model',exact:true}).click();
+ expect((await downloaded).suggestedFilename()).toBe('download.obj');
+ await expect(page.getByRole('dialog',{name:'3D model viewer'})).toHaveCount(0);await expect(page.locator('#side-panel')).toBeHidden();
 });
