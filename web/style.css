@@ -184,7 +184,7 @@ body[data-code-wrap=scroll] .tool-card pre,body[data-code-wrap=scroll] .approval
 .queue-paused{color:var(--warning,#e0b050)}
 .input-queue ol{margin:0;padding-left:1.25rem;max-height:30vh;overflow:auto}
 .queue-item{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;padding:.2rem 0}
-.queue-item .text-button{min-height:44px;min-width:44px}
+.queue-item .settings-action{min-height:34px}
 .queue-text{flex:1 1 12rem;white-space:pre-wrap;overflow-wrap:anywhere;max-height:4.5em;overflow:hidden}
 .queue-item textarea{flex:1 1 100%}
 .queue-state{font-size:.75rem;padding:0 .4rem;border-radius:4px;border:1px solid currentColor}
@@ -799,3 +799,10 @@ body[data-code-theme=github-light] .source-line::before{color:#6e7781}
 
 .markdown-reply-item{border-radius:4px;outline-offset:3px}
 .markdown-reply-item:hover:not(:has(.markdown-reply-item:hover)),.markdown-reply-item:focus-visible{outline:1px solid var(--border);background:#ffffff04}
+
+/* Visible action rows inside composer notices and queued-input cards. */
+.composer-wrap .notice-card>div+div{margin-top:12px;padding-top:12px;border-top:1px solid var(--border)}
+.composer-wrap .notice-card p{margin:0;line-height:1.5;color:#d5d9e2}
+.notice-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+:is(.notice-actions,.input-queue) .settings-action{padding:7px 12px;font-size:12px;line-height:1.2}
+@media(pointer:coarse){:is(.notice-actions,.input-queue) .settings-action{min-height:44px;min-width:44px}}

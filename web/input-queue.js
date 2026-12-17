@@ -70,12 +70,12 @@ export function setupInputQueue({$,api,uuid,getActive,getStatus,toolActive}){
     const title=document.createElement('span');title.textContent=`Queued inputs (${pending.length})`;head.append(title);
     if(queue.paused){
       const note=document.createElement('span');note.className='queue-paused';note.setAttribute('role','status');note.textContent=queue.paused;
-      const resume=document.createElement('button');resume.type='button';resume.className='text-button';resume.dataset.queueResume='';
+      const resume=document.createElement('button');resume.type='button';resume.className='settings-action';resume.dataset.queueResume='';
       resume.textContent=getStatus()==='idle'&&pending.some(item=>['queued','paused'].includes(item.state))?'Resume & send next':'Resume queue';
       resume.onclick=()=>call('/resume',{method:'POST'}).catch(e=>note.textContent=e.message);
       head.append(note,resume);
     }else if(getStatus()==='idle'&&items.some(i=>i.state==='queued')){
-      const send=document.createElement('button');send.type='button';send.className='text-button';send.dataset.queueResume='';send.textContent='Send next now';
+      const send=document.createElement('button');send.type='button';send.className='settings-action';send.dataset.queueResume='';send.textContent='Send next now';
       send.onclick=()=>call('/resume',{method:'POST'}).catch(()=>{});head.append(send);
     }
     const ol=document.createElement('ol');
@@ -86,8 +86,8 @@ export function setupInputQueue({$,api,uuid,getActive,getStatus,toolActive}){
       const editable=['queued','paused','error'].includes(item.state);
       if(editing===item.id&&editable){
         const area=document.createElement('textarea');area.value=item.text;area.maxLength=32768;area.setAttribute('aria-label','Edit queued input');area.rows=2;
-        const save=document.createElement('button');save.type='button';save.className='text-button';save.textContent='Save';
-        const cancel=document.createElement('button');cancel.type='button';cancel.className='text-button';cancel.textContent='Cancel';
+        const save=document.createElement('button');save.type='button';save.className='settings-action';save.textContent='Save';
+        const cancel=document.createElement('button');cancel.type='button';cancel.className='settings-action';cancel.textContent='Cancel';
         const err=document.createElement('span');err.className='error-text';err.setAttribute('role','alert');
         save.onclick=()=>call(`/${encodeURIComponent(item.id)}`,{method:'PATCH',body:JSON.stringify({text:area.value,revision:item.revision})}).then(()=>{editing=null;render();}).catch(e=>err.textContent=e.message);
         cancel.onclick=()=>{editing=null;render();};
@@ -97,9 +97,9 @@ export function setupInputQueue({$,api,uuid,getActive,getStatus,toolActive}){
       const text=document.createElement('span');text.className='queue-text';text.textContent=item.text;li.append(text);
       if(item.note){const note=document.createElement('span');note.className='queue-note';note.textContent=item.note;li.append(note);}
       if(editable){
-        const edit=document.createElement('button');edit.type='button';edit.className='text-button';edit.textContent=item.state==='error'?'Edit to re-queue':'Edit';
+        const edit=document.createElement('button');edit.type='button';edit.className='settings-action';edit.textContent=item.state==='error'?'Edit to re-queue':'Edit';
         edit.setAttribute('aria-label',`Edit queued input ${item.id}`);edit.onclick=()=>{editing=item.id;render();};
-        const remove=document.createElement('button');remove.type='button';remove.className='text-button';remove.textContent='Remove';
+        const remove=document.createElement('button');remove.type='button';remove.className='settings-action danger';remove.textContent='Remove';
         remove.setAttribute('aria-label',`Remove queued input ${item.id}`);remove.onclick=()=>call(`/${encodeURIComponent(item.id)}`,{method:'DELETE'}).catch(()=>{});
         li.append(edit,remove);
       }
@@ -125,27 +125,45 @@ export function setupInputQueue({$,api,uuid,getActive,getStatus,toolActive}){
 
 // Recovery copies a stopped prompt; it never removes recorded/provider history.
 // Exact editor text is kept separately from expanded mentions/wire payloads.
+const PROGRESS_UPDATES=new Set(['agent_message','agent_message_chunk','agent_thought','agent_thought_chunk','tool_call','tool_call_update','tool_call_content_chunk','plan','plan_update','compaction_update','compaction_summary_chunk']);
 export function setupPromptRecovery({area,storage,getSession,onChange}){
   const read=key=>{try{return JSON.parse(storage.getItem(key))||{};}catch{return {};}};
   const submissions=read('agentworks-submitted-drafts'),handled=read('agentworks-recovered-stops'),pending=read('agentworks-stop-recovery');
   const save=()=>{storage.setItem('agentworks-submitted-drafts',JSON.stringify(submissions));storage.setItem('agentworks-recovered-stops',JSON.stringify(handled));storage.setItem('agentworks-stop-recovery',JSON.stringify(pending));};
   const turns=new Map();
+  let hadDraft=!!area.value;
   const panel=document.createElement('div');panel.className='notice-card';panel.setAttribute('role','status');area.closest('form').before(panel);
+  function recoveryNote(item){
+    if(item.outcome==='error')return 'Cancellation ended with an error. Inspect the retained history before retrying.';
+    if(item.outcome==='cancelled'){
+      if(item.text===null)return 'Cancelled. Stopped before output arrived. History is retained; edit the prompt below and send to start a new turn.';
+      if(item.started)return 'Cancelled. The agent already started this turn, so your prompt and history are retained. Type a follow-up below, or load the previous prompt.';
+      return 'Cancelled. History and tool effects are retained. Your previous prompt is available to edit.';
+    }
+    if(item.finished)return item.text===null?'The turn completed while Stop was being handled. Its prompt is in the composer; History was retained and sending starts a new turn.':'The turn completed while Stop was being handled. History was retained; type a follow-up below or load the previous prompt.';
+    if(item.text===null)return 'Stop requested before output arrived. Cancellation may finish after more output arrives. History is retained; edit the prompt below and send to start a new turn.';
+    if(item.started)return 'Stop requested. The agent already started this turn; cancellation may finish after more output arrives. History and tool effects are retained — type a follow-up below, or load the previous prompt.';
+    return 'Stop requested. Cancellation may finish after more output arrives. History and tool effects are retained; your previous prompt is available to edit.';
+  }
   function render(){
+    hadDraft=!!area.value;
     panel.replaceChildren();const items=pending[getSession()]||[];panel.hidden=!items.length;
     for(const item of items){
-      const row=document.createElement('div'),note=document.createElement('p');
-      note.textContent=item.outcome==='cancelled'?'Cancelled. History and tool effects are retained. Edit the prompt and send deliberately to start a new turn.':item.outcome==='error'?'Cancellation ended with an error. Inspect the retained history before retrying.':item.finished?'The turn completed while Stop was being handled. Its prompt is available to edit. History was retained; sending starts a new turn.':'Stop requested. The prompt is available to edit. Cancellation may finish after more output arrives. History and tool effects are retained; sending starts a new turn.';row.append(note);
+      const row=document.createElement('div'),note=document.createElement('p'),actions=document.createElement('div');
+      actions.className='notice-actions';
+      note.textContent=recoveryNote(item);row.append(note,actions);
       // Attachments are consumed by the stopped turn and never resent automatically.
       if(item.attachments)note.textContent+=` ${item.attachments} attachment${item.attachments>1?'s were':' was'} sent with it; attach again to resend.`;
       if(item.text!==null){
-        const button=document.createElement('button');button.type='button';button.className='text-button';button.textContent='Edit recovered prompt (keep current draft)';
-        button.onclick=()=>{const previous=area.value;area.value=item.text;item.text=previous||null;save();onChange();area.focus();render();};row.append(button);
+        const button=document.createElement('button');button.type='button';button.className='settings-action';
+        button.textContent=area.value?'Edit recovered prompt (keep current draft)':'Load previous prompt';
+        button.onclick=()=>{const previous=area.value;area.value=item.text;item.text=previous||null;item.swappedDraft=!!previous;save();onChange();area.focus();render();};actions.append(button);
       }
-      const dismiss=document.createElement('button');dismiss.type='button';dismiss.className='text-button';dismiss.textContent='Dismiss';
-      dismiss.onclick=()=>{if(item.text!==null&&!confirm('Dismiss the recovered draft? Your current draft stays in the composer.'))return;pending[getSession()]=items.filter(i=>i!==item);save();render();};row.append(dismiss);panel.append(row);
+      const dismiss=document.createElement('button');dismiss.type='button';dismiss.className='settings-action';dismiss.textContent='Dismiss';
+      dismiss.onclick=()=>{if(item.text!==null&&item.swappedDraft&&!confirm('Dismiss the held draft? Your current draft stays in the composer.'))return;pending[getSession()]=items.filter(i=>i!==item);save();render();};actions.append(dismiss);panel.append(row);
     }
   }
+  area.addEventListener('input',()=>{const hasDraft=!!area.value;if(hasDraft===hadDraft)return;hadDraft=hasDraft;if((pending[getSession()]||[]).length)render();});
   return {
     render,
     submitted(sid,submission,draft){submissions[sid+':'+submission.requestId]={draft};save();},
@@ -154,11 +172,15 @@ export function setupPromptRecovery({area,storage,getSession,onChange}){
       if(event.kind==='user'){
         const previous=turns.get(sid);
         if(previous&&event.seq>previous.seq)delete submissions[sid+':'+previous.requestId];
-        turns.set(sid,{seq:event.seq,requestId:event.data.requestId});
+        turns.set(sid,{seq:event.seq,requestId:event.data.requestId,started:false});
         pending[sid]=(pending[sid]||[]).filter(item=>!(event.seq>item.userSeq&&item.text===null));save();render();
+      }
+      if(event.kind==='approval'||event.kind==='tool_progress'||(event.kind==='acp'&&PROGRESS_UPDATES.has(event.data?.sessionUpdate))){
+        const turn=turns.get(sid);if(turn)turn.started=true;
       }
       if(['turn_end','error','interrupted'].includes(event.kind)){
         const turn=turns.get(sid);if(turn){
+          turn.started=true;
           turn.outcome=event.kind==='turn_end'?event.data.stopReason:'error';
           for(const item of pending[sid]||[])if(item.userSeq===turn.seq){item.outcome=turn.outcome;item.finished=true;}
           save();render();
@@ -170,10 +192,12 @@ export function setupPromptRecovery({area,storage,getSession,onChange}){
       handled[key]=true;
       const sent=submissions[sid+':'+d.requestId],text=sent?sent.draft:d.text;
       if(typeof text!=='string'){save();return;}
-      const outcome=turns.get(sid)?.seq===d.userSeq?turns.get(sid)?.outcome:null;
-      const item={text,userSeq:d.userSeq,outcome,finished:!!d.alreadyFinished||!!outcome,attachments:d.attachments||0};
+      const turn=turns.get(sid);
+      const outcome=turn?.seq===d.userSeq?turn.outcome:null;
+      const started=!!d.alreadyFinished||(turn?.seq===d.userSeq&&(turn.started||!!turn.outcome));
+      const item={text,userSeq:d.userSeq,outcome,started,finished:!!d.alreadyFinished||!!outcome,attachments:d.attachments||0,swappedDraft:false};
       (pending[sid]??=[]).push(item);
-      if(sid===getSession()&&(!area.value||area.value===text)){area.value=text;item.text=null;onChange();}
+      if(!started&&sid===getSession()&&(!area.value||area.value===text)){area.value=text;item.text=null;onChange();}
       save();render();
     },
   };

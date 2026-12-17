@@ -1,6 +1,11 @@
 # Stop recovery and composer height
 
-Stop copies the submitted prompt back to the editor without sending it. It retains
+When Stop is triggered before the agent produces output, tool calls, thoughts,
+plans, or approval requests, Stop copies the submitted prompt back to the editor
+without sending it. Once the turn has already produced output/progress or
+finished, Stop leaves the composer clear so you can type a follow-up right away,
+and keeps the previous prompt available via a **Load previous prompt** button in
+the recovery notice card directly above the composer. It retains
 all user, partial assistant, tool and terminal events. The current demo, Claude,
 Codex and OpenCode adapters use ACP `session/cancel`; no adapter in this app exposes
 history rollback. Retrying is a new turn in the existing provider session, whose

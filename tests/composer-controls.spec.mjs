@@ -13,7 +13,7 @@ test.beforeAll(async()=>{
   });await new Promise(ok=>server.listen(4523,'127.0.0.1',ok));
 });
 test.afterAll(async()=>{await new Promise(ok=>server.close(ok));});
-async function fixture(page,{delaySend=false,finishFirst=false,commands=[],provider='demo'}={}){
+async function fixture(page,{delaySend=false,finishFirst=false,partialOutput=true,commands=[],provider='demo'}={}){
   const sessions=['one','two'].map(id=>({id,title:id,provider,cwd:'/fixture',status:'idle',hostId:'local'}));
   const history=new Map(sessions.map(s=>[s.id,[]])),sockets=new Map(),writes=[];let release,seq=0;
   const send=(kind,data,id='one')=>{const event={kind,data,seq:++seq};history.get(id).push(event);if(kind==='status')sessions.find(s=>s.id===id).status=data.status;sockets.get(id)?.send(JSON.stringify(event));return event;};
@@ -27,7 +27,8 @@ async function fixture(page,{delaySend=false,finishFirst=false,commands=[],provi
     if(path==='/api/sessions')return json(sessions);
     if(path==='/api/automations')return json([]);
     if(path.endsWith('/prompt')){
-      const body=req.postDataJSON();writes.push({path,body});send('user',body);send('status',{status:'running'});send('acp',{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Partial answer'}});
+      const body=req.postDataJSON();writes.push({path,body});send('user',body);send('status',{status:'running'});
+      if(partialOutput)send('acp',{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Partial answer'}});
       if(delaySend)await new Promise(ok=>release=ok);return json({accepted:true});
     }
     if(path.endsWith('/cancel')){
@@ -36,7 +37,7 @@ async function fixture(page,{delaySend=false,finishFirst=false,commands=[],provi
       send('stop_requested',{userSeq:user.seq,...user.data,alreadyFinished:finishFirst,historyRewound:false});return json({ok:true});
     }
     const s=sessions.find(s=>path===`/api/sessions/${s.id}`);if(s)return json(snapshot(s));
-    if(path==='/api/markdown/batch')return json({results:route.request().postDataJSON().items.map(()=>({html:'<p>Partial answer</p>'}))});return json({});
+    if(path==='/api/markdown/batch')return json({results:route.request().postDataJSON().items.map(i=>({html:`<p>${String(i.text||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}</p>`}))});return json({});
   });
   await page.goto(base);await expect(page.locator('#session-state')).toHaveText('Ready');
   return {send,writes,release:()=>release?.()};
@@ -57,20 +58,51 @@ test('session URL reload preserves the selected session and its draft',async({pa
   await reloadComposer(page);await expect(page.locator('#session-heading-title')).toHaveText('two');
   await expect(prompt(page)).toHaveValue('session two draft');await expect(editor(page)).toHaveText('session two draft');
 });
-test('Stop restores exact whitespace, retains partial history and waits for deliberate retry',async({page})=>{
-  const f=await fixture(page),text='  Original prompt\n\nwith trailing spaces  \n';
+test('Stop before output restores exact whitespace and waits for deliberate retry',async({page})=>{
+  const f=await fixture(page,{partialOutput:false}),text='  Original prompt\n\nwith trailing spaces  \n';
   await editor(page).fill(text);await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
   await page.locator('#stop').click();await expect(prompt(page)).toHaveValue(text);await expect(recovery(page)).toContainText('Stop requested');
-  await expect(page.locator('#send')).toBeDisabled();await expect(page.locator('#messages')).toContainText('Partial answer');
+  await expect(page.locator('#send')).toBeDisabled();
   f.send('acp',{sessionUpdate:'agent_message_chunk',content:{type:'text',text:' late'}});
   f.send('turn_end',{stopReason:'cancelled'});f.send('status',{status:'idle'});
+  await expect(page.locator('#messages')).toContainText('late');
   await expect(recovery(page)).toContainText('Cancelled.');await expect(prompt(page)).toHaveValue(text);expect(f.writes.filter(w=>w.path.endsWith('/prompt'))).toHaveLength(1);
   await editor(page).fill('Edited retry');await page.locator('#send').click();expect(f.writes[2].body.requestId).not.toBe(f.writes[0].body.requestId);
 });
+test('Stop after output keeps composer empty and loads previous prompt on demand',async({page})=>{
+  const f=await fixture(page,{partialOutput:true}),text='  Original prompt\n\nwith trailing spaces  \n';
+  await editor(page).fill(text);await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
+  await expect(page.locator('#messages')).toContainText('Partial answer');
+  await page.locator('#stop').click();
+  await expect(prompt(page)).toHaveValue('');
+  await expect(recovery(page)).toContainText('Stop requested');
+  await expect(recovery(page).getByRole('button',{name:'Load previous prompt'})).toBeVisible();
+  f.send('turn_end',{stopReason:'cancelled'});f.send('status',{status:'idle'});
+  await expect(recovery(page)).toContainText('Cancelled.');
+  await expect(prompt(page)).toHaveValue('');
+  await recovery(page).getByRole('button',{name:'Load previous prompt'}).click();
+  await expect(prompt(page)).toHaveValue(text);
+  await expect(recovery(page).getByRole('button',{name:'Dismiss'})).toBeVisible();
+});
+test('Stop after tool call keeps composer empty and dismisses without confirm',async({page})=>{
+  const f=await fixture(page,{partialOutput:false});
+  await editor(page).fill('run checks');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
+  f.send('acp',{sessionUpdate:'tool_call',toolCallId:'t1',title:'Shell',status:'in_progress'});
+  await expect(page.locator('#messages')).toContainText('Shell');
+  let dialogSeen=false;page.on('dialog',d=>{dialogSeen=true;d.dismiss();});
+  await page.locator('#stop').click();
+  await expect(prompt(page)).toHaveValue('');
+  await expect(recovery(page).getByRole('button',{name:'Load previous prompt'})).toBeVisible();
+  await recovery(page).getByRole('button',{name:'Dismiss'}).click();
+  await expect(recovery(page)).toHaveCount(0);
+  expect(dialogSeen).toBe(false);
+});
 test('completion winning Stop is explicit; replay does not replace edited draft',async({page})=>{
   const f=await fixture(page,{finishFirst:true});await editor(page).fill('original');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
-  await page.locator('#stop').click();await expect(prompt(page)).toHaveValue('original');await expect(recovery(page)).toContainText('completed while Stop');
+  await page.locator('#stop').click();await expect(prompt(page)).toHaveValue('');await expect(recovery(page)).toContainText('completed while Stop');
+  await expect(recovery(page).getByRole('button',{name:'Load previous prompt'})).toBeVisible();
   await editor(page).fill('edited draft');await expect(prompt(page)).toHaveValue('edited draft');
+  await expect(recovery(page).getByRole('button',{name:/Edit recovered prompt/})).toBeVisible();
   await expect(page).toHaveURL(`${base}/?session=one`);await reloadComposer(page);
   await expect(page.locator('#messages')).toContainText('Partial answer');await expect(recovery(page)).toContainText('completed while Stop');
   await expect(prompt(page)).toHaveValue('edited draft');await expect(editor(page)).toHaveText('edited draft');
@@ -83,7 +115,7 @@ test('a newer draft is preserved and recovery swaps it without discarding it',as
   await recovery(page).getByRole('button',{name:/Edit recovered prompt/}).click();await expect(prompt(page)).toHaveValue('newer draft');expect(f.writes).toHaveLength(2);
 });
 test('late POST acknowledgement cannot clear the restored prompt or reuse its identity',async({page})=>{
-  const f=await fixture(page,{delaySend:true});await editor(page).fill('original');await page.locator('#send').click();await expect(page.locator('#stop')).toBeVisible();
+  const f=await fixture(page,{delaySend:true,partialOutput:false});await editor(page).fill('original');await page.locator('#send').click();await expect(page.locator('#stop')).toBeVisible();
   await page.locator('#stop').click();await expect(recovery(page)).toContainText('Stop requested');f.release();
   await expect(page.locator('#send')).toBeDisabled();await expect(prompt(page)).toHaveValue('original');
   f.send('turn_end',{stopReason:'cancelled'});f.send('status',{status:'idle'});await expect(page.locator('#send')).toBeEnabled();await page.locator('#send').click();
@@ -133,10 +165,12 @@ test('a stale cancellation marker in replay cannot recover a prompt from an olde
 test('cancellation failure leaves the prompt and history available for inspection',async({page})=>{
   const f=await fixture(page);await editor(page).fill('original');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');await page.locator('#stop').click();
   f.send('error',{message:'Provider did not stop within grace period'});f.send('status',{status:'error'});
-  await expect(prompt(page)).toHaveValue('original');await expect(page.locator('#messages')).toContainText('Partial answer');await expect(recovery(page)).toContainText('ended with an error');
+  await expect(prompt(page)).toHaveValue('');await expect(page.locator('#messages')).toContainText('Partial answer');await expect(recovery(page)).toContainText('ended with an error');
+  await recovery(page).getByRole('button',{name:'Load previous prompt'}).click();
+  await expect(prompt(page)).toHaveValue('original');
 });
 test('repeated cancellations preserve previously recovered drafts',async({page})=>{
-  const f=await fixture(page);await editor(page).fill('first prompt');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
+  const f=await fixture(page,{partialOutput:false});await editor(page).fill('first prompt');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');
   await editor(page).fill('separate draft');await page.locator('#stop').click();f.send('turn_end',{stopReason:'cancelled'});f.send('status',{status:'idle'});await expect(page.locator('#send')).toBeEnabled();
   await editor(page).fill('second prompt');await page.locator('#send').click();await expect(prompt(page)).toHaveValue('');await page.locator('#stop').click();await expect(prompt(page)).toHaveValue('second prompt');
   await recovery(page).getByRole('button',{name:/Edit recovered prompt/}).click();await expect(prompt(page)).toHaveValue('first prompt');
