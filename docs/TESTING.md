@@ -200,6 +200,15 @@ Cross-linking and archive inspection do not exercise Windows runtime behavior;
 run enrollment and terminal smoke checks on a Windows host separately. Service
 installation uses platform folder names and `.exe` names, independent of ABI.
 
+`scripts/windows-launch-test.sh [ssh options...] user@windows-host` checks the
+Windows launcher, `scripts/remote-runtime/launch.cmd`, on a real Windows host.
+It runs the launcher against stub `mise.exe` and `agentworks.exe` binaries
+covering: mise on PATH, no mise, a PATH mise that will not start with fallback
+to WinGet's per-user and machine package folders, and worker exit codes. It works
+in a scratch folder under the remote `AppData\Local\Temp`, removes it afterwards
+and installs nothing. `LAUNCH_CMD=<file>` tests another launcher. Unit tests in
+`enrollment/windows.rs` check only the script's structure.
+
 ## Central MCP gateway
 
 `npm run test:mcp-upstreams` starts isolated services and deterministic upstream

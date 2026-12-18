@@ -96,6 +96,15 @@ pub(super) fn architecture() -> String {
     powershell("$env:PROCESSOR_ARCHITECTURE")
 }
 
+/// The bundled `launch.cmd`. Its behaviour on Windows is tested by
+/// `scripts/windows-launch-test.sh`.
+fn launcher() -> String {
+    // cmd.exe needs CRLF line endings, whatever the checkout's line endings are.
+    include_str!("../../../../scripts/remote-runtime/launch.cmd")
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+}
+
 async fn bundle(dir: &Path, worker: &Path, out: &Output) -> Result<PathBuf> {
     let staging = dir.join("runtime");
     tokio::fs::create_dir_all(&staging)
@@ -104,11 +113,7 @@ async fn bundle(dir: &Path, worker: &Path, out: &Output) -> Result<PathBuf> {
     tokio::fs::copy(worker, staging.join("agentworks.exe"))
         .await
         .map_err(|e| e.to_string())?;
-    // cmd.exe needs CRLF line endings, whatever the checkout's line endings are.
-    let launch = include_str!("../../../../scripts/remote-runtime/launch.cmd")
-        .replace("\r\n", "\n")
-        .replace('\n', "\r\n");
-    tokio::fs::write(staging.join("launch.cmd"), launch)
+    tokio::fs::write(staging.join("launch.cmd"), launcher())
         .await
         .map_err(|e| e.to_string())?;
     let archive = dir.join("bundle.tar.gz");
@@ -228,6 +233,62 @@ mod tests {
         assert_eq!(release_id(&command(id)), Some(id));
         assert_eq!(release_id(&command("..\\x")), None);
         assert_eq!(release_id("agentworks"), None);
+    }
+
+    #[test]
+    fn launcher_is_well_formed_batch() {
+        let script = launcher();
+        assert!(!script.replace("\r\n", "").contains('\n'));
+        let lines: Vec<&str> = script.lines().map(str::trim).collect();
+        let labels: Vec<String> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix(':'))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        // cmd.exe jumps to the first matching label after the current line, so
+        // a name used twice silently sends goto or call to the wrong place.
+        for (i, label) in labels.iter().enumerate() {
+            assert!(!labels[i + 1..].contains(label), "label :{label} twice");
+        }
+        let targets = lines.iter().flat_map(|l| {
+            let l = l.to_ascii_lowercase();
+            [" goto ", " call :"]
+                .into_iter()
+                .filter_map(|k| {
+                    let l = format!(" {l}");
+                    let at = l.find(k)?;
+                    Some(l[at + k.len()..].split_whitespace().next()?.to_owned())
+                })
+                .collect::<Vec<_>>()
+        });
+        for target in targets {
+            assert!(labels.contains(&target), "no label :{target}");
+        }
+    }
+
+    #[test]
+    fn launcher_falls_back_when_mise_does_not_run() {
+        let script = launcher();
+        // Every mise is tried with --version before it is trusted.
+        assert!(script.contains("call \"%~1\" --version >nul 2>nul"));
+        for packages in [
+            "%LOCALAPPDATA%\\Microsoft\\WinGet\\Packages",
+            "%ProgramFiles%\\WinGet\\Packages",
+        ] {
+            assert!(script.contains(&format!("call :winget \"{packages}\"")));
+        }
+        assert!(script.contains("\"%~1\\jdx.mise_*\""));
+        assert!(script.contains("mise skipped"));
+        // Both ways of starting the worker report its exit code.
+        let starts: Vec<usize> = script
+            .match_indices("\"%AGENTWORKS_WORKER%\" %*")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(starts.len(), 2);
+        for start in starts {
+            let next = script[start..].lines().nth(1).unwrap().trim();
+            assert_eq!(next, "exit /b %errorlevel%");
+        }
     }
 
     #[test]
