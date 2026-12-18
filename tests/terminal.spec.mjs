@@ -224,6 +224,204 @@ test('archived local and remote history remains viewable after service restart',
   }
 });
 
+test('mobile touch keys complete tabs, send arrows/Ctrl while keeping focus, and track keyboard viewport',async({browser})=>{
+  await writeFile(join(fixture,'touch-complete-target.txt'),'ok\n');
+  const context=await browser.newContext({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+  const page=await context.newPage();
+  const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.addInitScript(()=>{
+    const viewport=window.visualViewport;if(!viewport)return;
+    let keyboard=null;
+    for(const key of ['height','offsetTop','scale']){
+      const native=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(viewport),key).get.bind(viewport);
+      Object.defineProperty(viewport,key,{get:()=>keyboard?.[key]??native()});
+    }
+    window.setKeyboardViewport=value=>{keyboard=value;viewport.dispatchEvent(new Event('resize'));viewport.dispatchEvent(new Event('scroll'));};
+  });
+  await page.goto(base);
+  await page.evaluate(id=>localStorage.setItem('agentworks-session',id),local.id);
+  await page.reload();
+  await page.getByRole('tab',{name:'Terminal',exact:true}).click();
+  await expect(page.locator('#terminal-status')).toHaveText('Shell running');
+  const keyBar=page.locator('#session-terminal .terminal-keys');
+  await expect(keyBar).toBeVisible();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+  const textarea=page.locator('#terminal-surface .xterm-helper-textarea');
+  const rows=page.locator('#terminal-surface .xterm-rows');
+  await textarea.focus();
+
+  // Tab completion via touch key keeps focus on xterm's textarea.
+  await page.keyboard.insertText('ls touch-complete-');
+  await keyBar.getByRole('button',{name:'Tab',exact:true}).click();
+  await expect(rows).toContainText('touch-complete-target.txt');
+  expect(await textarea.evaluate(el=>el===document.activeElement)).toBe(true);
+  await page.keyboard.press('Enter');
+  await expect(rows).toContainText('touch-complete-target.txt');
+
+  // Touch swipe mode defaults to Arrows on mobile with a dedicated right-edge scrollbar.
+  const swipeToggle=page.locator('#session-terminal .terminal-swipe-toggle');
+  const scrollbar=page.locator('#terminal-surface .terminal-scrollbar');
+  await expect(swipeToggle).toHaveText('Swipe: Arrows');
+  await expect(scrollbar).toBeVisible();
+  const swipeSurface=async(dx,dy)=>page.evaluate(({dx,dy})=>{
+    const el=document.querySelector('#terminal-surface');
+    const r=el.getBoundingClientRect();
+    const x0=r.left+r.width*0.4,y0=r.top+r.height*0.5;
+    const mk=(x,y)=>new Touch({identifier:1,target:el,clientX:x,clientY:y,pageX:x,pageY:y});
+    el.dispatchEvent(new TouchEvent('touchstart',{touches:[mk(x0,y0)],changedTouches:[mk(x0,y0)],bubbles:true,cancelable:true}));
+    for(const step of [0.35,0.7,1]){
+      const t=mk(x0+dx*step,y0+dy*step);
+      el.dispatchEvent(new TouchEvent('touchmove',{touches:[t],changedTouches:[t],bubbles:true,cancelable:true}));
+    }
+    const end=mk(x0+dx,y0+dy);
+    el.dispatchEvent(new TouchEvent('touchend',{touches:[],changedTouches:[end],bubbles:true,cancelable:true}));
+  },{dx,dy});
+
+  // Directional vertical swipe: up sends Up-arrow to recall command history; left moves cursor left.
+  await page.keyboard.insertText('echo mobile-first');await page.keyboard.press('Enter');
+  await expect(rows).toContainText('mobile-first');
+  await page.keyboard.insertText('echo mobile-second');await page.keyboard.press('Enter');
+  await expect(rows).toContainText('mobile-second');
+  await swipeSurface(0,-60);
+  expect(await textarea.evaluate(el=>el===document.activeElement)).toBe(true);
+  await page.keyboard.press('Enter');
+  await expect.poll(async()=>(await rows.innerText()).match(/mobile-first/g)?.length||0).toBeGreaterThanOrEqual(2);
+
+  await page.keyboard.insertText('echo ac');
+  await swipeSurface(-30,0);
+  await page.keyboard.insertText('b');
+  await page.keyboard.press('Enter');
+  await expect(rows).toContainText('abc');
+
+  // Right-edge scrollbar scrubs terminal scrollback cleanly.
+  await page.keyboard.insertText("for i in $(seq 1 100); do printf 'gutter-%03d\\n' $i; done");
+  await page.keyboard.press('Enter');
+  await expect(rows).toContainText('gutter-100');
+  const sbBox=await scrollbar.boundingBox();
+  await page.mouse.move(sbBox.x+sbBox.width/2,sbBox.y+sbBox.height-10);
+  await page.mouse.down();
+  await page.mouse.move(sbBox.x+sbBox.width/2,sbBox.y+6,{steps:6});
+  await page.mouse.up();
+  await expect(rows).toContainText('gutter-001');
+  // Scroll back to bottom before typing further commands.
+  await page.mouse.click(sbBox.x+sbBox.width/2,sbBox.y+sbBox.height-4);
+
+  // Sticky Ctrl applies to the next IME character and disarms.
+  const ctrl=keyBar.getByRole('button',{name:'Ctrl',exact:true});
+  await page.keyboard.insertText('pending-cancel');
+  await ctrl.click();
+  await expect(ctrl).toHaveAttribute('aria-pressed','true');
+  await page.keyboard.insertText('c');
+  await expect(ctrl).toHaveAttribute('aria-pressed','false');
+  await expect(rows).toContainText('^C');
+
+  // Visual viewport shrink keeps the key bar visible above the soft keyboard.
+  await page.evaluate(()=>window.setKeyboardViewport({height:460,offsetTop:0,scale:1}));
+  await expect(page.locator('html')).toHaveAttribute('data-terminal-viewport','session-terminal');
+  await expect.poll(async()=>page.evaluate(()=>{
+    const r=document.querySelector('#session-terminal .terminal-keys').getBoundingClientRect();
+    return r.bottom;
+  })).toBeLessThanOrEqual(460);
+  await page.evaluate(()=>window.setKeyboardViewport({height:844,offsetTop:0,scale:1}));
+  await expect.poll(async()=>page.evaluate(()=>document.querySelector('.layout').getBoundingClientRect().bottom)).toBe(844);
+  await page.evaluate(()=>window.setKeyboardViewport({height:422,offsetTop:30,scale:2}));
+  await expect(page.locator('html')).not.toHaveAttribute('data-terminal-viewport');
+  await page.evaluate(()=>window.setKeyboardViewport({height:460,offsetTop:0,scale:1}));
+  await expect(page.locator('html')).toHaveAttribute('data-terminal-viewport','session-terminal');
+  await page.getByRole('tab',{name:'Chat',exact:true}).focus();
+  await expect(page.locator('html')).not.toHaveAttribute('data-terminal-viewport');
+  await page.evaluate(()=>window.setKeyboardViewport({height:844,offsetTop:0,scale:1}));
+  await expect.poll(async()=>page.evaluate(()=>document.querySelector('.layout').getBoundingClientRect().bottom)).toBe(844);
+
+  // Switching to Select mode keeps the right scrollbar, restores pinned arrow keys, and lets touch drag select + Copy.
+  await swipeToggle.click();
+  await expect(swipeToggle).toHaveText('Swipe: Select');
+  await expect(scrollbar).toBeVisible();
+  await textarea.focus();
+  await page.keyboard.insertText('echo drag-select-target');await page.keyboard.press('Enter');
+  await expect(rows).toContainText('drag-select-target');
+  await swipeSurface(140,-40);
+  const startHandle=page.locator('#session-terminal .terminal-handle-start');
+  const endHandle=page.locator('#session-terminal .terminal-handle-end');
+  await expect(startHandle).toBeVisible();
+  await expect(endHandle).toBeVisible();
+  const endBefore=await endHandle.boundingBox();
+  await page.mouse.move(endBefore.x+endBefore.width/2,endBefore.y+endBefore.height/2);
+  await page.mouse.down();
+  await page.mouse.move(endBefore.x+endBefore.width/2+40,endBefore.y+endBefore.height/2,{steps:4});
+  await page.mouse.up();
+  const endAfter=await endHandle.boundingBox();
+  expect(endAfter.x).toBeGreaterThan(endBefore.x);
+  const copyBtn=page.locator('#session-terminal .terminal-copy');
+  await expect(copyBtn).toBeVisible();
+  await copyBtn.click();
+  await expect(copyBtn).toHaveText('Copied');
+  await expect(startHandle).toBeHidden();
+  await expect(endHandle).toBeHidden();
+
+  // Dragging a selection to the top edge auto-scrolls into earlier scrollback.
+  await page.evaluate(()=>{
+    const el=document.querySelector('#terminal-surface');
+    const r=el.getBoundingClientRect();
+    const x=r.left+r.width*0.4,yStart=r.bottom-30,yTop=r.top-10;
+    const mk=(cx,cy)=>new Touch({identifier:2,target:el,clientX:cx,clientY:cy,pageX:cx,pageY:cy});
+    el.dispatchEvent(new TouchEvent('touchstart',{touches:[mk(x,yStart)],changedTouches:[mk(x,yStart)],bubbles:true,cancelable:true}));
+    el.dispatchEvent(new TouchEvent('touchmove',{touches:[mk(x,yTop)],changedTouches:[mk(x,yTop)],bubbles:true,cancelable:true}));
+  });
+  await expect(rows).toContainText('gutter-060');
+  await page.evaluate(()=>{
+    const el=document.querySelector('#terminal-surface');
+    const r=el.getBoundingClientRect();
+    const t=new Touch({identifier:2,target:el,clientX:r.left+r.width*0.4,clientY:r.top-10,pageX:r.left+r.width*0.4,pageY:r.top-10});
+    el.dispatchEvent(new TouchEvent('touchend',{touches:[],changedTouches:[t],bubbles:true,cancelable:true}));
+  });
+  await expect(copyBtn).toBeVisible();
+  // While text is selected, dragging the canvas scrolls down without replacing the selection.
+  for(let i=0;i<3;i++)await swipeSurface(0,-260);
+  await expect(rows).toContainText('drag-select-target');
+  await expect(copyBtn).toBeVisible();
+  await copyBtn.click();
+  const curSb=await scrollbar.boundingBox();
+  await page.mouse.click(curSb.x+curSb.width/2,curSb.y+curSb.height-4);
+
+  await keyBar.getByRole('button',{name:'↑',exact:true}).click();
+  await expect(rows).toContainText('drag-select-target');
+  await page.keyboard.press('Control+c');
+
+  // Most-used non-pinned keys rise after the pinned arrow cluster on reopen/reload.
+  const order=()=>page.evaluate(()=>[...document.querySelectorAll('#session-terminal .terminal-keys button')].map(b=>b.textContent));
+  expect((await order()).slice(0,4)).toEqual(['←','↓','↑','→']);
+  const pipe=keyBar.getByRole('button',{name:'|',exact:true});
+  const tilde=keyBar.getByRole('button',{name:'~',exact:true});
+  await pipe.click();await pipe.click();await pipe.click();
+  await tilde.click();await tilde.click();
+  // Buttons never jump mid-typing; scrolling keeps arrows pinned at the left edge.
+  const beforeScrollLeft=await page.evaluate(()=>document.querySelector('#session-terminal .terminal-keys-pinned').getBoundingClientRect().left);
+  await page.evaluate(()=>{document.querySelector('#session-terminal .terminal-keys').scrollLeft=200;});
+  const afterScrollLeft=await page.evaluate(()=>document.querySelector('#session-terminal .terminal-keys-pinned').getBoundingClientRect().left);
+  expect(afterScrollLeft).toBe(beforeScrollLeft);
+
+  // Toggle button hides and persists the bar.
+  const toggle=page.locator('#session-terminal .terminal-keys-toggle');
+  await toggle.click();
+  await expect(keyBar).toBeHidden();
+  await page.reload();
+  await page.getByRole('tab',{name:'Terminal',exact:true}).click();
+  await expect(page.locator('#terminal-status')).toHaveText('Shell running');
+  await expect(swipeToggle).toHaveText('Swipe: Select');
+  await expect(keyBar).toBeHidden();
+  await toggle.click();
+  await expect(keyBar).toBeVisible();
+  expect((await order()).slice(0,6)).toEqual(['←','↓','↑','→','|','~']);
+  await swipeToggle.click();
+  await expect(swipeToggle).toHaveText('Swipe: Arrows');
+  expect((await order()).slice(0,2)).toEqual(['|','~']);
+  await textarea.focus();
+  await page.keyboard.press('Control+c');
+  expect(errors).toEqual([]);
+  await context.close();
+});
+
 test('terminal WebSocket rejects cross-origin clients',async()=>{
   await api(`/api/sessions/${local.id}/terminal`,{});
   const status=await new Promise((resolve,reject)=>{const ws=new WebSocket(base.replace('http','ws')+`/api/sessions/${local.id}/terminal/events`,{origin:'https://untrusted.example'});ws.on('unexpected-response',(_,res)=>{resolve(res.statusCode);res.resume();ws.terminate();});ws.on('error',()=>{});ws.on('open',()=>{ws.close();reject(Error('Cross-origin socket accepted'));});});
