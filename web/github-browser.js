@@ -1,9 +1,13 @@
 import {localState as localStorage} from './hosting.js';
 // Share one PR request between the dashboard and navigation reminders while the app tab is visible.
-export function setupGithubBrowser({api,root,openSession,selectSession,openSettings}){
+export function setupGithubBrowser({api,root,openSession,selectSession,openSettings,getActions=()=>[],runAction}){
   const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
   let active=false,busy=false,timer=null,data=null;
+  let selected=null;
   const rows=new Map(),collapsed=new Set();
+  const selectRow=event=>{const row=event.target.closest('.github-browser-row');if(row)selected=row.dataset.prKey;};
+  root.addEventListener('focusin',selectRow);root.addEventListener('pointerdown',selectRow);
+  document.addEventListener('scripts-changed',()=>{if(active)queueMicrotask(render);});
   try{for(const key of JSON.parse(localStorage.getItem('agentworks-github-collapsed')||'[]'))collapsed.add(key);}catch{}
   function group(key,title){const details=el('details',undefined,'github-browser-group');details.open=!collapsed.has(key);details.append(el('summary',title));details.ontoggle=()=>{if(!details.isConnected)return;if(details.open)collapsed.delete(key);else collapsed.add(key);try{localStorage.setItem('agentworks-github-collapsed',JSON.stringify([...collapsed]));}catch{}};return details;}
   function destination(value){try{const u=new URL(value);return u.protocol==='https:'&&!u.username&&!u.password?u.href:null;}catch{return null;}}
@@ -161,7 +165,10 @@ export function setupGithubBrowser({api,root,openSession,selectSession,openSetti
         const pr=item.pr,prKey=JSON.stringify([host.host,item.repository.owner,item.repository.name,pr.number]),row=el('tr',undefined,'github-browser-row');row.dataset.prKey=prKey;row.dataset.number=pr.number;row.tabIndex=0;row.hidden=groupRepos&&collapsed.has(key);row.classList.toggle('has-pending-review',draftState(item)==='pending');rows.set(prKey,item);
         const title=el('td'),link=el('a',item.badge.label,`session-badge ${item.badge.tone}`),href=destination(pr.url);link.title=item.badge.tooltip;if(href){link.href=href;link.target='_blank';link.rel='noopener noreferrer';}const alert=draftAlert(item);if(alert)title.append(alert);title.append(link,el('span',pr.title,'github-pr-title'),el('small',pr.headBranch||'','field-note'));
         row.append(title,el('td',`${item.repository.owner}/${item.repository.name}`),el('td',pr.author||'Unknown'),el('td',included(item)),el('td',review(item)),el('td',ci(item)),dateCell(item,'updated'),dateCell(item,'created'));
-        const action=el('td'),open=el('button','Open in session…','text-button');open.onclick=()=>pivot(item);action.append(open);row.append(action);body.append(row);
+        const action=el('td'),open=el('button','Open in session…','text-button');open.onclick=()=>pivot(item);action.append(open);
+        const presets=getActions();
+        if(presets.length){const select=el('select');select.setAttribute('aria-label',`Workflow for PR #${pr.number}`);select.append(new Option('Workflow…',''));presets.forEach((a,i)=>select.append(new Option(a.label,String(i))));select.onchange=()=>{if(select.value!==''){runAction(presets[Number(select.value)],item);select.value='';}};action.append(select);}
+        row.append(action);body.append(row);
       }
       table.append(body);
     }
@@ -214,7 +221,8 @@ export function setupGithubBrowser({api,root,openSession,selectSession,openSetti
   document.addEventListener('github-polling-changed',()=>{clearTimeout(timer);load();});
   load();
   return {
+    selectedPr:()=>active?rows.get(selected)||null:null,
     setActive(value){if(active===value)return;active=value;if(value)render();else if(chooser.open)closePivot();},
-    context(target){const row=target.closest('.github-browser-row'),item=row&&rows.get(row.dataset.prKey);if(!item)return null;return {origin:row,focus:row.querySelector('button'),label:`Actions for PR #${item.pr.number}`,actions:[{label:'Open in session…',run:()=>pivot(item)},{label:'New session…',run:()=>openSession(item)},...(destination(item.pr.url)?[{label:'Open PR in new tab',run:()=>window.open(destination(item.pr.url),'_blank','noopener,noreferrer')}]:[])]};},
+    context(target){const row=target.closest('.github-browser-row'),item=row&&rows.get(row.dataset.prKey);if(!item)return null;return {origin:row,focus:row.querySelector('button'),label:`Actions for PR #${item.pr.number}`,actions:[{label:'Open in session…',run:()=>pivot(item)},{label:'New session…',run:()=>openSession(item)},...getActions().map(a=>({label:a.label,run:()=>runAction(a,item)})),...(destination(item.pr.url)?[{label:'Open PR in new tab',run:()=>window.open(destination(item.pr.url),'_blank','noopener,noreferrer')}]:[])]};},
   };
 }

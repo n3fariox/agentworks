@@ -1663,6 +1663,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             axum::routing::put(roles::update).delete(roles::delete),
         )
         .route("/api/scripts", get(scripting::get_scripts))
+        .route("/api/scripts/{name}/actions/{action}/run", post(scripting::actions::run))
         .route(
             "/api/scripts/{name}",
             axum::routing::put(scripting::put_script).delete(scripting::delete_script),

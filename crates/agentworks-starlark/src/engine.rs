@@ -11,6 +11,7 @@
 //! The host additionally requires the compiled entry point's type to match the
 //! versioned host API exactly, so unannotated or mistyped entries are rejected.
 
+pub mod action_form;
 mod registration;
 pub use registration::{HookInfo, RegisteredScript};
 
@@ -138,6 +139,8 @@ const CHAT_PRELUDE: &str = "@agentworks//chat.star";
 pub enum Capability {
     /// Interprets tool output. Pattern helpers only; no actions.
     Parser,
+    /// Human-invoked function with scoped application operations.
+    Action,
     /// Proposes workflow actions as data. No pattern helpers, no I/O.
     Workflow,
     /// Formats peer message data as Markdown. No actions or I/O.
@@ -154,6 +157,7 @@ pub enum Capability {
 impl Capability {
     fn prelude(self) -> (&'static str, &'static str) {
         match self {
+            Capability::Action => ("@agentworks//action.star", include_str!("../host/action.star")),
             Capability::Parser => (PROGRESS_PRELUDE, include_str!("../host/progress.star")),
             Capability::MessageFormatter => (MESSAGE_PRELUDE, include_str!("../host/message.star")),
             Capability::Workflow => (WORKFLOW_PRELUDE, include_str!("../host/workflow.star")),
@@ -164,6 +168,7 @@ impl Capability {
     }
     fn entry(self) -> &'static str {
         match self {
+            Capability::Action => "run",
             Capability::Parser => "on_line",
             Capability::Workflow => "on_event",
             Capability::MessageFormatter => "format_message",
@@ -175,6 +180,7 @@ impl Capability {
     /// Host API v1 entry signature, as rendered by the starlark typechecker.
     pub fn signature(self) -> &'static str {
         match self {
+            Capability::Action => "def(ctx: ActionContext) -> None",
             Capability::Parser => "def(ctx: LineContext, line: str) -> None | Progress",
             Capability::Workflow => "def(ctx: WorkflowContext, event: Event) -> list[Action]",
             Capability::MessageFormatter => "def(ctx: MessageContext, message: PeerMessage) -> str",
@@ -186,6 +192,7 @@ impl Capability {
     /// Prelude record type for the hook's `ctx` argument.
     fn context_type(self) -> &'static str {
         match self {
+            Capability::Action => "ActionContext",
             Capability::Parser => "LineContext",
             Capability::Workflow => "WorkflowContext",
             Capability::MessageFormatter => "MessageContext",
@@ -238,7 +245,7 @@ impl Limits {
     pub fn for_capability(capability: Capability) -> Self {
         match capability {
             Capability::Parser => Self::parser(),
-            Capability::Workflow => Self::workflow(),
+            Capability::Workflow | Capability::Action => Self::workflow(),
             Capability::MessageFormatter | Capability::ToolHeader | Capability::ChatFormatter | Capability::Github => {
                 Self::parser()
             }
@@ -447,6 +454,47 @@ fn cached_regex(pattern: &str) -> anyhow::Result<Arc<regex::Regex>> {
     Ok(regex)
 }
 
+type ActionFn = Box<dyn FnMut(&str, Json) -> Result<Json, String> + Send>;
+struct ActiveAction {
+    call: ActionFn,
+    clock: Option<Arc<Mutex<EvalClock>>>,
+    remaining: usize,
+}
+thread_local! { static ACTIVE_ACTION: RefCell<Option<ActiveAction>> = const { RefCell::new(None) }; }
+struct ActionScope(Option<ActiveAction>);
+impl Drop for ActionScope {
+    fn drop(&mut self) {
+        ACTIVE_ACTION.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+#[starlark_module]
+fn action_helpers(builder: &mut GlobalsBuilder) {
+    fn __action_call<'v>(
+        op: &str,
+        payload: starlark::values::Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<starlark::values::Value<'v>> {
+        let payload = payload.to_json_value()?;
+        anyhow::ensure!(payload.to_string().len() <= 65536, "Action operation exceeds 64 KB");
+        let result = ACTIVE_ACTION.with(|slot| {
+            let mut active = slot.borrow_mut();
+            let active = active
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("Action operations are only available in a human-invoked action"))?;
+            anyhow::ensure!(active.remaining > 0, "At most 16 operations per action");
+            active.remaining -= 1;
+            let clock = active
+                .clock
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Missing action evaluation clock"))?;
+            clock.lock().unwrap().pause();
+            let _resume = PauseClock(clock);
+            (active.call)(op, payload).map_err(anyhow::Error::msg)
+        })?;
+        Ok(eval.heap().alloc(result))
+    }
+}
+
 #[starlark_module]
 fn workflow_helpers(builder: &mut GlobalsBuilder) {
     fn __host_exec<'v>(
@@ -519,6 +567,7 @@ fn globals(capability: Capability) -> Globals {
         LibraryExtension::Print,
     ];
     match capability {
+        Capability::Action => GlobalsBuilder::extended_by(&workflow_base).with(action_helpers).build(),
         Capability::Parser => GlobalsBuilder::extended_by(&base)
             .with(parser_helpers)
             .with_namespace("agent", registration::registration_helpers)
@@ -633,6 +682,8 @@ pub struct Compiled {
     /// Exact event names routed before evaluation; None means all GitHub events.
     pub github_events: Option<Vec<String>>,
     pub automation_trigger: Option<Json>,
+    /// Function registration and form schema for a human-invoked action.
+    pub action: Option<Json>,
     pub compile_time: Duration,
 }
 
@@ -674,6 +725,8 @@ pub struct Engine {
     chat_globals: Globals,
     chat_prelude: Prelude,
     github_prelude: Prelude,
+    action_globals: Globals,
+    action_prelude: Prelude,
     cache: Mutex<HashMap<String, Arc<Compiled>>>,
     hook_globals: Globals,
     hook_cache: Mutex<HashMap<(String, String), Arc<RegisteredScript>>>,
@@ -681,6 +734,8 @@ pub struct Engine {
 
 impl Engine {
     pub fn new() -> Result<Self, String> {
+        let action_globals = globals(Capability::Action);
+        let action_prelude = prelude(Capability::Action, &action_globals)?;
         let parser_globals = globals(Capability::Parser);
         let workflow_globals = globals(Capability::Workflow);
         let message_globals = globals(Capability::MessageFormatter);
@@ -694,6 +749,8 @@ impl Engine {
         let workflow_prelude = prelude(Capability::Workflow, &workflow_globals)?;
         Ok(Engine {
             badge_sink: Mutex::new(None),
+            action_globals,
+            action_prelude,
             parser_globals,
             workflow_globals,
             message_globals,
@@ -739,6 +796,7 @@ impl Engine {
 
     fn parts(&self, capability: Capability) -> (&Globals, &Prelude) {
         match capability {
+            Capability::Action => (&self.action_globals, &self.action_prelude),
             Capability::Parser => (&self.parser_globals, &self.parser_prelude),
             Capability::Workflow => (&self.workflow_globals, &self.workflow_prelude),
             Capability::MessageFormatter => (&self.message_globals, &self.message_prelude),
@@ -880,7 +938,8 @@ impl Engine {
                     })?;
                 (display, Some(Arc::new(regex)))
             }
-            Capability::Workflow
+            Capability::Action
+            | Capability::Workflow
             | Capability::MessageFormatter
             | Capability::ToolHeader
             | Capability::ChatFormatter
@@ -899,6 +958,7 @@ impl Engine {
             message_type: None,
             github_events: None,
             automation_trigger: None,
+            action: None,
             compile_time: started.elapsed(),
         });
         self.cache
@@ -914,6 +974,24 @@ impl Engine {
     /// Never panics; all failures become attributable diagnostics.
     pub fn call(&self, script: &Compiled, first: &Json, second: &Json) -> Result<(Json, CallStats), Diagnostic> {
         self.call_with_logs(script, first, second).0
+    }
+
+    /// Execute an explicitly invoked action with host operations scoped to this call.
+    pub fn call_action<F>(&self, script: &Compiled, context: &Json, call: F) -> Result<(Json, CallStats), Diagnostic>
+    where
+        F: FnMut(&str, Json) -> Result<Json, String> + Send + 'static,
+    {
+        if script.capability != Capability::Action {
+            return Err(script.diagnostic(DiagnosticKind::Capability, "Expected an action handler"));
+        }
+        let _scope = ActionScope(ACTIVE_ACTION.with(|slot| {
+            slot.replace(Some(ActiveAction {
+                call: Box::new(call),
+                clock: None,
+                remaining: 16,
+            }))
+        }));
+        self.call(script, context, &Json::Null)
     }
 
     /// Like `call`, and also returns any captured `print(...)` lines (even on error).
@@ -971,6 +1049,11 @@ impl Engine {
             );
         }
         let clock = Arc::new(Mutex::new(EvalClock::new(limits.max_wall)));
+        ACTIVE_ACTION.with(|slot| {
+            if let Some(active) = slot.borrow_mut().as_mut() {
+                active.clock = Some(clock.clone());
+            }
+        });
         let _exec_scope = ExecScope(ACTIVE_EXEC.with(|slot| {
             slot.replace(exec_fn.map(|func| ActiveExec {
                 func,
@@ -1061,7 +1144,12 @@ impl Engine {
                     .map_err(classify)?,
                 None => heap.alloc(second.clone()),
             };
-            let result = eval.eval_function(entry, &[ctx, input], &[]).map_err(classify)?;
+            let args = if script.capability == Capability::Action {
+                vec![ctx]
+            } else {
+                vec![ctx, input]
+            };
+            let result = eval.eval_function(entry, &args, &[]).map_err(classify)?;
             let result = result.to_json_value().map_err(|e| {
                 script.diagnostic(
                     DiagnosticKind::InvalidResult,
@@ -1129,6 +1217,7 @@ impl Engine {
 
 fn cap_name(c: Capability) -> &'static str {
     match c {
+        Capability::Action => "action",
         Capability::Parser => "parser",
         Capability::Workflow => "workflow",
         Capability::MessageFormatter => "message_formatter",
@@ -1159,7 +1248,7 @@ fn prelude(capability: Capability, globals: &Globals) -> Result<Prelude, String>
     })?;
     let context = module.get(capability.context_type()).map_err(|e| e.to_string())?;
     let event = match capability {
-        Capability::Parser | Capability::ChatFormatter | Capability::Github => None,
+        Capability::Action | Capability::Parser | Capability::ChatFormatter | Capability::Github => None,
         Capability::MessageFormatter => Some(module.get("message_from_json").map_err(|e| e.to_string())?),
         Capability::ToolHeader => Some(module.get("tool_from_json").map_err(|e| e.to_string())?),
         Capability::Workflow => Some(module.get("event_from_json").map_err(|e| e.to_string())?),

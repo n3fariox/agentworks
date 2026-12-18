@@ -1,4 +1,5 @@
 //! HTTP and application adapters for the scripting subsystem.
+pub mod actions;
 use agentworks_database::Store;
 use agentworks_scripting::{Hub, valid_name};
 use agentworks_scripting::{

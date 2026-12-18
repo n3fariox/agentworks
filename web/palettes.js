@@ -158,6 +158,89 @@ function readiness(hasSession,connected,status){
   return {disabled:false,reason:''};
 }
 
+// Actions are installation-time Starlark declarations, in the server's priority order.
+export function customActions(scripts=[]){
+  return scripts.filter(s=>s.enabled&&!s.error).flatMap(s=>(s.hooks||[])
+    .filter(h=>h.hook==='action'&&h.action)
+    .map(h=>({...h.action,id:s.name+':'+h.action.name,script:s.name,hash:s.hash})));
+}
+export function actionFormDefaults(action,{projectId=null}={}){
+  return Object.fromEntries(Object.entries(action.settings||{}).map(([name,field])=>[name,
+    field.default??(field.type==='boolean'?false:field.type==='project'?projectId||'':field.type==='select'?field.options[0]:'')]));
+}
+
+// Form fields parameterize a server-side function; no session behavior lives here.
+export function setupActionForm({api,el,storage,getProjects,getProviders,getContext,onComplete,onInspect,uuid}){
+  const dialog=el('dialog');dialog.id='action-dialog';dialog.setAttribute('aria-labelledby','action-form-title');document.body.append(dialog);
+  let busy=false;
+  dialog.addEventListener('cancel',event=>{if(busy)event.preventDefault();});
+  function open(action,row){
+    if(action.context==='pr'&&!row)throw new Error('Select a PR in the GitHub view first.');
+    const context=getContext(),defaults=actionFormDefaults(action,context),controls=new Map();
+    const form=el('form'),heading=el('h2','',action.label);heading.id='action-form-title';
+    const note=el('p','dialog-description',action.context==='pr'?`PR #${row.pr.number}: ${row.pr.title}`:'Enter the values for this action.');
+    const error=el('p','error-text'),results=el('ul','action-results');error.setAttribute('role','alert');
+    const footer=el('div','dialog-footer'),cancel=el('button','text-button','Cancel'),run=el('button','primary','Run action');cancel.type='button';run.type='submit';
+    cancel.onclick=()=>{if(!busy)dialog.close();};footer.append(cancel,run);form.append(heading,note);
+    for(const [name,field] of Object.entries(action.settings||{})){
+      const label=el('label','',field.label),id='action-field-'+name;label.htmlFor=id;
+      let input;
+      if(['project','provider','select'].includes(field.type)){
+        input=el('select');
+        const options=field.type==='project'?getProjects().filter(p=>!p.archived).map(p=>[p.id,p.name]):field.type==='provider'?getProviders().filter(p=>!p.hidden).map(p=>[p.id,p.name]):field.options.map(v=>[v,v]);
+        if(field.type!=='select')input.append(new Option(field.required?'Choose…':'None',''));
+        for(const [value,text] of options)input.append(new Option(text,value));
+        if(defaults[name]&&!options.some(([value])=>value===defaults[name])){const missing=new Option('Unavailable saved choice',defaults[name]);missing.disabled=true;input.append(missing);}
+        input.value=defaults[name];
+      }else{
+        input=el(field.type==='textarea'?'textarea':'input');
+        if(field.type==='boolean'){input.type='checkbox';input.checked=defaults[name];}
+        else{input.value=defaults[name];input.maxLength=16384;if(field.type==='textarea')input.rows=5;}
+      }
+      input.id=id;input.name=name;input.required=!!field.required;controls.set(name,{input,field});
+      if(field.type==='boolean'){label.prepend(input);form.append(label);}else form.append(label,input);
+    }
+    form.append(error,results,footer);dialog.replaceChildren(form);
+    const pr=row?{...row.pr,host:row.repository.host,owner:row.repository.owner,repo:row.repository.name}:null;
+    form.onsubmit=async event=>{
+      event.preventDefault();if(busy)return;
+      const settings=Object.fromEntries([...controls].map(([name,{input,field}])=>[name,field.type==='boolean'?input.checked:input.value]));
+      const input={hash:action.hash,settings,projectId:context.projectId||null,sessionId:context.sessionId||null,pr};
+      const signature=JSON.stringify({script:action.script,name:action.name,...input});
+      let pending;try{pending=JSON.parse(storage.getItem('agentworks-pending-action')||'null');}catch{}
+      if(pending?.signature!==signature)pending={signature,requestId:uuid()};
+      storage.setItem('agentworks-pending-action',JSON.stringify(pending));
+      busy=true;run.disabled=true;cancel.disabled=true;for(const {input} of controls.values())input.disabled=true;error.textContent='';results.replaceChildren();run.textContent='Running…';
+      try{
+        const result=await api('/api/scripts/'+encodeURIComponent(action.script)+'/actions/'+encodeURIComponent(action.name)+'/run',{method:'POST',body:JSON.stringify({...input,requestId:pending.requestId})});
+        if(result.status==='succeeded'){storage.removeItem('agentworks-pending-action');dialog.close();await onComplete(result);}
+        else{
+          for(const op of result.operations||[]){
+            const item=el('li','',({'create_session':'Created session','attach_pr':'Attached PR','queue_input':'Queued input'})[op.kind]||op.kind);
+            if(op.sessionId){const inspect=el('button','text-button',op.result?.title||'Open session');inspect.type='button';inspect.onclick=()=>{dialog.close();onInspect?.(op.sessionId);};item.append(document.createTextNode(' · '),inspect);}
+            results.append(item);
+          }
+          const count=result.operations?.length||0;
+          error.textContent=(result.error||'Action failed')+(count?` ${count} operations completed before it stopped. Inspect those results before running again.`:'');
+          // An explicit next click is a new invocation; network failures keep the
+          // old request ID so a lost response can be recovered without replay.
+          if(result.status==='failed')storage.removeItem('agentworks-pending-action');
+          run.textContent=result.status==='interrupted'?'Invocation unfinished':'Run again';
+          if(result.status==='interrupted')run.dataset.interrupted='true';
+          await onComplete(result);
+        }
+      }catch(e){error.textContent=e.message;run.textContent='Retry request';}
+      finally{busy=false;for(const {input} of controls.values())input.disabled=false;run.disabled=!!run.dataset.interrupted;cancel.disabled=false;if(run.textContent==='Running…')run.textContent='Run action';}
+    };
+    dialog.showModal();(controls.values().next().value?.input||run).focus();
+  }
+  return {open};
+}
+export function matchesActionHotkey(event,hotkey){
+  return !!hotkey&&!event.defaultPrevented&&!event.repeat&&!event.isComposing&&!event.altKey&&event.shiftKey&&
+    (event.ctrlKey!==event.metaKey)&&hotkey==='Mod+Shift+'+event.key.toUpperCase();
+}
+
 // Existing UI actions and advertised harness commands, each with its current disabled/readiness state.
 export function actionItems(state={},handlers={}){
   const {active=null,orchestrator=false,status='starting',connected=false,commands=[],views={}}=state;
@@ -182,6 +265,7 @@ export function actionItems(state={},handlers={}){
       active.pair?{disabled:true,reason:'This session is already paired'}:active.archived?{disabled:true,reason:'Unarchive the session first'}:{});
     // The Session actions and Session options menus, entry for entry.
     if(handlers.rename)add('session-rename','Rename session','Current session','Change the name shown for this session',handlers.rename);
+    if(!orchestrator&&handlers.sessionGithubSettings)add('session-github-settings','Session GitHub settings','Current session','Repository account, attached pull requests and issues',handlers.sessionGithubSettings);
     if(handlers.sessionSettings)add('session-settings','Session settings','Current session','Timeouts for this session’s turns',handlers.sessionSettings);
     if(!orchestrator&&handlers.archive)add('session-archive',active.archived?'Unarchive session':'Archive session','Current session',active.archived?'Restore the session; resume it to start the harness':'Stop the harness and terminal; history and scrollback remain',handlers.archive,
       !active.archived&&['running','waiting','cancelling'].includes(status)?{disabled:true,reason:'Wait for this turn to finish'}:{});
@@ -211,6 +295,11 @@ export function actionItems(state={},handlers={}){
     if(!orchestrator)add('session-delete','Delete session','Current session','Stops the agent; files and branches remain',()=>handlers.deleteSession?.());
     if(!orchestrator&&handlers.deleteEverywhere&&active.providerCapabilities?.delete)
       add('session-delete-everywhere','Delete everywhere','Current session','Also delete the harness’s own saved history',handlers.deleteEverywhere);
+  }
+  for(const action of state.customActions||[]){
+    const needsPr=action.context==='pr'&&!state.selectedPr;
+    add('custom:'+action.id,action.label,'Workflows',[action.hotkey,action.script].filter(Boolean).join(' · '),()=>handlers.customAction?.(action,state.selectedPr),
+      needsPr?{disabled:true,reason:'Select a PR in the GitHub view first'}:{});
   }
   for(const command of commands||[]){
     const text=commandText(command);

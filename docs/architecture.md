@@ -47,6 +47,13 @@ positions, bounds tool summaries, sanitizes HTML, and removes tool bodies from
 browser snapshots without modifying stored events. Its dependency graph contains
 no Starlark interpreter, SQLite, Tokio or Axum.
 
+Custom actions register typed functions and form schemas with `agent.register_action`
+in installed hook files. A human invocation passes submitted values and selected
+context to the function. Scoped host operations call the existing session, PR-link
+and input-queue APIs. Schema version 19 adds an invocation ledger that records
+partial and completed results and prevents duplicate execution. See
+[custom actions](custom-actions.md).
+
 `agentworks-scripting` owns installed hooks and their execution lifecycle. Its
 registry supplies shipped sources and annotates stored records with interpreter
 registrations and diagnostics. Database owns source persistence, enablement,

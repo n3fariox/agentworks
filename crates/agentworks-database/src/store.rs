@@ -19,7 +19,7 @@ use std::{
 // v16 adds the transcript compaction cursor.
 // v17 adds encrypted session secrets.
 // v18 adds isolated per-run automation log entries.
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 const MAX_RUN_LOG_ENTRIES: i64 = 500;
 const MAX_RUN_LOG_BYTES: i64 = 64 * 1024;
@@ -214,7 +214,7 @@ impl Store {
           COMMIT;")?;
         // C-01 controllers, U-05 parser scripts, roles, A-01 schedules and secrets are additive schema migrations.
         connection.execute_batch(&format!(
-            "BEGIN; {} {} {} {} {} {} {} {} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;",
+            "BEGIN; {} {} {} {} {} {} {} {} {} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;",
             crate::schema::INBOX_DELIVERY,
             crate::schema::CONTROLLERS,
             crate::schema::SCRIPTS,
@@ -222,7 +222,8 @@ impl Store {
             crate::schema::AUTOMATIONS,
             crate::schema::GITHUB_TRACKING,
             crate::schema::EVENT_COMPACTION,
-            crate::schema::SECRETS
+            crate::schema::SECRETS,
+            crate::schema::ACTION_RUNS
         ))?;
         Ok(())
     }

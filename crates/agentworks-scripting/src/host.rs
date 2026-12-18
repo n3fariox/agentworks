@@ -660,7 +660,7 @@ fn compile_hooks(
                         Capability::ToolHeader => hooks.headers.push(handler.clone()),
                         Capability::ChatFormatter => hooks.chat.push(handler.clone()),
                         Capability::Github => hooks.github.push(handler.clone()),
-                        Capability::Workflow => {} // Routed only by explicitly bound automations.
+                        Capability::Action | Capability::Workflow => {} // Routed only by explicitly bound automations.
                     }
                 }
             }

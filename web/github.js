@@ -78,7 +78,8 @@ export function setupGithub({api,getActive}) {
     try{await api(endpoint(),{method:'POST',body:JSON.stringify({links})});browser.invalidate(id);if(getActive()?.id===id)await load();}
     catch(error){if(getActive()?.id===id)$('github-status').textContent=error.message;}
   }
-  button.onclick=()=>{dialog.showModal();if(view)render();else load();};
+  function open(){if(!getActive())return;if(!dialog.open)dialog.showModal();if(view)render();else load();}
+  button.onclick=open;
   $('dismiss-github').onclick=()=>dialog.close();
   $('github-refresh').onclick=()=>load(true);
   $('github-account-save').onclick=async()=>{
@@ -232,5 +233,5 @@ export function setupGithub({api,getActive}) {
     generation++;view=data;busy=false;button.disabled=false;button.textContent=statusText(data);button.dataset.status=data.status;button.hidden=data.status==='no_origin';button.title=data.message||'GitHub repository, pull requests, issues and checks';
     if(dialog.open)render();
   }
-  return {sessionChanged,refreshBadges:browser.sync,updateBadges:browser.update,updateContext};
+  return {open,sessionChanged,refreshBadges:browser.sync,updateBadges:browser.update,updateContext};
 }

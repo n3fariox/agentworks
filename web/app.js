@@ -16,7 +16,7 @@ import {setupImageViewer} from './image-viewer.js';
 import {setupChatReferences,renderUserReferences} from './chat-references.js';
 import {createWorkspace} from './workspace.js';
 import {setupCommunication} from './communication.js';
-import {setupPalettes,rememberVisit} from './palettes.js';
+import {setupPalettes,rememberVisit,customActions,setupActionForm,matchesActionHotkey} from './palettes.js';
 import {enhanceMermaid} from './mermaid.js';
 import {setupMarkdownComposer} from './markdown-composer.bundle.js';
 import {setupDisplayPreferences,languageForPath} from './display-preferences.js';
@@ -174,6 +174,7 @@ let drawTimer=null, retryTimer=null, reconnectDelay=500, creating=false;
 let eventSeq=null;
 const nodes=new Map();
 let pendingCreate=readStorage(sessionStorage,'agentworks-pending-create',null);
+let workflowActions=[];
 // L-08: set only while the new-session dialog is pre-filled from an existing session.
 let forkSource=null,pairSource=null,forkGeneration=0,modelPicked=false,roleLibrary=[],slotIntent=false,pendingRole=null;
 const modelCatalog=setupModelCatalog(api);
@@ -2594,10 +2595,9 @@ workspace=createWorkspace({api,toast,labels,uuid,imageViewer,modelCatalog,
     workspace.showView('sessions',{history:false});
     showBrowser();
     navigateHistory('push',{agentworks:'browser'});
-  },openGithubSession(row){
-    const pr=row.pr,repo=row.repository,request={...repo,repo:repo.name,number:pr.number,headSha:pr.headSha};delete request.name;
-    const branch=`pr-${pr.number}-${(pr.headBranch||'work').replace(/[^a-zA-Z0-9_/-]/g,'-').slice(0,150)}-${uuid().slice(0,6)}`;
-    openCreate({title:`PR #${pr.number}: ${pr.title}`.slice(0,80),workspaceMode:'newWorktree',githubPr:request,worktreePrefill:{branch,baseRef:pr.headSha,pullRequest:request}});
+  },getWorkflowActions:()=>workflowActions.filter(a=>a.context==='pr'),
+  runWorkflowAction:runWorkflowAction,
+  openGithubSession(row){openCreate(prCreateContext(row));
   },getConfig:()=>config,getActive:()=>active,selectSession,openCreate,refreshSessions,enhanceBlocks:display.enhance,openSettings,
   overview(){ $('conversation').hidden=true;$('welcome').hidden=false;localStorage.removeItem('agentworks-session');setTitle('Overview');navigateHistory('push'); },
   openPanel:tab=>sidePanel?.open(tab),
@@ -2616,6 +2616,7 @@ async function init(){
   renderProviderPicker();
   applyRoots();
   await refreshSessions();
+  try{workflowActions=customActions((await api('/api/scripts')).scripts);}catch(error){toast('Could not load workflow actions: '+error.message);}
   const params=new URLSearchParams(location.search);
   const hasUrlView=['sessions','files','automations','github','host-terminal'].includes(params.get('view'));
   if(params.get('view')==='host-terminal'&&params.get('host')){
@@ -2662,19 +2663,51 @@ function insertCommand(text) {
 }
 // Apple keyboards use ⌘ for the same shortcut.
 if(/Mac|iPhone|iPad/.test(navigator.platform)){$('palette-shortcut').textContent='⌘K';$('palette-open').title='Command palette (⌘K)';}
+function prCreateContext(row){
+  const pr=row.pr,repo=row.repository,request={...repo,repo:repo.name,number:pr.number,headSha:pr.headSha};delete request.name;
+  const branch=`pr-${pr.number}-${(pr.headBranch||'work').replace(/[^a-zA-Z0-9_/-]/g,'-').slice(0,150)}-${uuid().slice(0,6)}`;
+  return {title:`PR #${pr.number}: ${pr.title}`.slice(0,80),workspaceMode:'newWorktree',githubPr:request,worktreePrefill:{branch,baseRef:pr.headSha,pullRequest:request}};
+}
+const actionForm=setupActionForm({api,el,storage:sessionStorage,uuid,
+  getProjects:()=>projects,getProviders:()=>config?.providers||[],
+  onInspect:id=>selectSession(sessions.find(s=>s.id===id)||{id}),
+  getContext:()=>({projectId:workspace?.context().projectId??active?.projectId??null,sessionId:active?.id||null}),
+  async onComplete(result){
+    await refreshSessions();
+    if(result.status==='succeeded'){
+      const created=result.operations?.filter(op=>op.kind==='create_session').at(-1)?.result;
+      if(created)selectSession(created);
+      toast('Action completed.','success');
+    }
+  },
+});
+function runWorkflowAction(action,row){
+  try{actionForm.open(action,row);}catch(error){toast(error);}
+}
+document.addEventListener('scripts-changed',event=>{workflowActions=customActions(event.detail);});
+document.addEventListener('keydown',event=>{
+  if(document.querySelector('dialog[open]')||event.target.closest?.('input,textarea,select,[contenteditable],.xterm'))return;
+  const matches=workflowActions.filter(a=>matchesActionHotkey(event,a.hotkey));
+  if(!matches.length)return;
+  event.preventDefault();
+  if(matches.length>1){toast('Several workflow actions use this hotkey. Choose one in the command palette or change its Starlark definition.');return;}
+  runWorkflowAction(matches[0],workspace?.selectedPr());
+});
 function usageCommand(){return availableCommands.find(c=>c.name===(active?.provider?.startsWith('claude')?'usage':'status'));}
 setupPalettes({
   $,labels,selectSession,
   fallbackFocus:()=>active?$('prompt'):null,
-  state:()=>({active,recent:readStorage(localStorage,'agentworks-recent-sessions',[]),orchestrator:!!active&&active.id===orchestratorId,status,connected,sessions,projects,hosts,commands:availableCommands,
+  state:()=>({active,recent:readStorage(localStorage,'agentworks-recent-sessions',[]),orchestrator:!!active&&active.id===orchestratorId,status,connected,sessions,projects,hosts,commands:availableCommands,customActions:workflowActions,selectedPr:workspace?.selectedPr(),
     usageAvailable:!!active&&(active.provider==='antigravity'||['claude','claude-rust','codex','codex-rust'].includes(active.provider)&&!!usageCommand()),
     views:{files:()=>$('nav-files').click(),automations:()=>$('nav-automations').click()}}),
   handlers:{
+    customAction:runWorkflowAction,
     newSession:()=>openCreate(),
     importSession:()=>openImport(),
     newProject:()=>openProjectDialog(),
     settings:openSettings,
     githubSettings:async()=>{await openSettings();$('settings-tab-github').click();},
+    sessionGithubSettings:()=>github.open(),
     agents:()=>{if(active)$('session-agents').click();},
     workspaceInfo:()=>{if(active)$('session-workspace').click();},
     diff:()=>sidePanel.open('diff'),

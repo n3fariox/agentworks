@@ -1401,3 +1401,26 @@ mod tests {
         server.abort();
     }
 }
+
+/// Add one explicit PR link without replacing the session's other links.
+pub(crate) async fn attach_action_pr(app: &App, id: &str, link: Link) -> ApiResult {
+    let _ = session(app, id)?;
+    let context = git(app, id).await?;
+    let repo = context["origin"].as_str().and_then(parse_origin)
+        .ok_or_else(|| fail(StatusCode::CONFLICT, "No supported GitHub origin in this workspace"))?;
+    if link.kind != "pullRequest" || link.number == 0 || link.number > i32::MAX as u64
+        || link.host != repo.host || !link.owner.eq_ignore_ascii_case(&repo.owner)
+        || !link.repo.eq_ignore_ascii_case(&repo.name) {
+        return Err(fail(StatusCode::BAD_REQUEST, "Attach a PR from the session's origin repository"));
+    }
+    let _hub = app.github.state.lock().await;
+    let mut catalog = app.catalog.lock().unwrap();
+    let mut config = catalog.data.github.clone();
+    let links = config.links.entry(id.into()).or_default();
+    if !links.contains(&link) {
+        if links.len() >= 10 { return Err(fail(StatusCode::BAD_REQUEST, "At most 10 GitHub links per session")); }
+        links.push(link);
+    }
+    catalog.github(config).map_err(|_| fail(StatusCode::INSUFFICIENT_STORAGE, "Could not save GitHub link"))?;
+    Ok(Json(json!({"ok":true})))
+}

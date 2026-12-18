@@ -298,3 +298,58 @@ impl crate::Store {
         Ok(())
     }
 }
+
+impl crate::Store {
+    /// Reserve a human action invocation before any inline effects. An existing
+    /// unfinished claim is returned for inspection and is never executed twice.
+    pub fn begin_action_run(
+        &self,
+        id: &str,
+        payload: &str,
+    ) -> crate::Result<Option<serde_json::Value>> {
+        let prior: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT payload,result FROM action_runs WHERE request_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((previous, result)) = prior {
+            if previous != payload {
+                return Err("Action request ID is already bound to different inputs".into());
+            }
+            return Ok(Some(serde_json::from_str(&result)?));
+        }
+        self.connection.execute("INSERT INTO action_runs(request_id,payload,result,created) VALUES(?1,?2,?3,?4)",
+            params![id,payload,r#"{"status":"interrupted","operations":[],"error":"Action is running or was interrupted. Inspect completed operations before invoking it again."}"#,now()])?;
+        Ok(None)
+    }
+    pub fn save_action_run(&self, id: &str, result: &serde_json::Value) -> crate::Result<()> {
+        self.connection.execute(
+            "UPDATE action_runs SET result=?2 WHERE request_id=?1",
+            params![id, result.to_string()],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod action_run_tests {
+    #[test]
+    fn invocations_bind_inputs_and_retain_partial_and_completed_results() {
+        let db = crate::Store::memory().unwrap();
+        assert!(db.begin_action_run("request", "payload").unwrap().is_none());
+        assert_eq!(
+            db.begin_action_run("request", "payload").unwrap().unwrap()["status"],
+            "interrupted"
+        );
+        assert!(db.begin_action_run("request", "changed").is_err());
+        let complete = serde_json::json!({"status":"succeeded","operations":[{"kind":"create_session","result":{"id":"s"}}]});
+        db.save_action_run("request", &complete).unwrap();
+        assert_eq!(
+            db.begin_action_run("request", "payload").unwrap().unwrap(),
+            complete
+        );
+    }
+}

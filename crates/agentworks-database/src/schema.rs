@@ -53,3 +53,7 @@ pub(crate) const SECRETS: &str = "CREATE TABLE IF NOT EXISTS secrets(id TEXT PRI
   CREATE TABLE IF NOT EXISTS session_secrets(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,secret_id TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,delivery TEXT NOT NULL,delegation TEXT NOT NULL,approval TEXT NOT NULL,origin TEXT NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(session_id,secret_id));
   CREATE INDEX IF NOT EXISTS session_secrets_by_secret ON session_secrets(secret_id);
   CREATE TABLE IF NOT EXISTS service_credentials(owner TEXT PRIMARY KEY,nonce BLOB NOT NULL,value BLOB NOT NULL,length INTEGER NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL);";
+
+pub(crate) const ACTION_RUNS: &str = "
+CREATE TABLE IF NOT EXISTS action_runs(request_id TEXT PRIMARY KEY,payload TEXT NOT NULL,result TEXT NOT NULL,created INTEGER NOT NULL);
+";

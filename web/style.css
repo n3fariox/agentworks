@@ -809,3 +809,4 @@ body[data-code-theme=github-light] .source-line::before{color:#6e7781}
 
 .log-model-viewer{width:96vw;max-width:96vw;height:92dvh;max-height:92dvh;padding:0;overflow:hidden}
 .log-model-viewer[open]{display:flex;flex-direction:column}.log-model-viewer iframe{flex:1;min-height:0;width:100%;border:0}.log-model-name{margin-right:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.image-toolbar{flex-wrap:wrap}.image-toolbar a{white-space:nowrap}
+#action-dialog{max-height:calc(100dvh - 28px);overflow-y:auto}#action-dialog .action-results{padding-left:20px;font-size:13px}#action-dialog label:has(input[type="checkbox"]){display:flex;align-items:center;gap:10px}#action-dialog input[type="checkbox"]{width:auto;margin:0}

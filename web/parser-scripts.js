@@ -80,18 +80,48 @@ def on_github(ctx: GithubContext, event: dict[str, typing.Any]) -> None:
 agent.register_github(on_github, events = ["pr.tracked", "pr.snapshot", "pr.status_changed", "pr.untracked", "pr.unavailable"])
 `;
 export const CHAT_USER_TEMPLATE=CHAT_TEMPLATE.replace('message_type = "chat.agent"','message_type = "chat.user"').replace('of an agent message','of your message');
-const TEMPLATES={progress:TEMPLATE,formatter:FORMATTER_TEMPLATE,chat:CHAT_TEMPLATE,'chat-user':CHAT_USER_TEMPLATE,header:HEADER_TEMPLATE,github:GITHUB_TEMPLATE,badges:BADGES_TEMPLATE,both:TEMPLATE+'\n'+FORMATTER_TEMPLATE};
+export const ACTION_TEMPLATE=String.raw`load("@agentworks//action.star", "ActionContext", "pr_worktree")
+
+def review_pr(ctx: ActionContext) -> None:
+    if ctx.pr == None:
+        return
+    session = ctx.create_session({
+        "projectId": ctx.settings["project"],
+        "provider": ctx.settings["provider"],
+        "title": "Review PR #" + str(ctx.pr["number"]),
+        "description": ctx.settings["instructions"],
+        "workspace": pr_worktree(ctx.pr),
+    })
+    ctx.attach_pr(session, ctx.pr)
+    if ctx.settings["start"]:
+        ctx.queue_input(session, ctx.settings["instructions"] + "\n\n" + ctx.pr["url"])
+
+agent.register_action(
+    review_pr,
+    name = "review_pr",
+    label = "Review PR",
+    context = "pr",
+    hotkey = "Mod+Shift+R",
+    settings = {
+        "project": {"type": "project", "label": "Project", "required": True},
+        "provider": {"type": "provider", "label": "Harness", "default": "codex-rust", "required": True},
+        "instructions": {"type": "textarea", "label": "Instructions", "default": "Review for correctness and missing tests.", "required": True},
+        "start": {"type": "boolean", "label": "Start the review", "default": False},
+    },
+)
+`;
+const TEMPLATES={action:ACTION_TEMPLATE,progress:TEMPLATE,formatter:FORMATTER_TEMPLATE,chat:CHAT_TEMPLATE,'chat-user':CHAT_USER_TEMPLATE,header:HEADER_TEMPLATE,github:GITHUB_TEMPLATE,badges:BADGES_TEMPLATE,both:TEMPLATE+'\n'+FORMATTER_TEMPLATE};
 
 export function setupParserScripts({$,api,el}){
   const root=$('parser-script-controls');
   root.innerHTML=`<legend>Starlark hooks</legend>
-    <div class="section-info-row"><span>Hook execution order &amp; lifecycle</span><details class="info-tip"><summary aria-label="Starlark hooks details" title="Starlark hooks details">i</summary><div class="info-tip-body">Automation files are managed in the Automations tab. Hook scripts register tool-progress, tool-header, inbox, chat-line and GitHub PR observation hooks. These hooks can call agent.set_badge / agent.clear_badge to update stored session badges. Enabled handlers run by priority (higher first, default 0), then filename, then registration order; the first matching handler for each hook wins, except chat line formatters and GitHub hooks, which all apply in that order. The list is shown in that order. Each script can register several kinds. Changes apply to future output and inbox deliveries; tool headers are recomputed for open sessions and visible session badges refresh.</div></details></div>
+    <div class="section-info-row"><span>Hook execution order &amp; lifecycle</span><details class="info-tip"><summary aria-label="Starlark hooks details" title="Starlark hooks details">i</summary><div class="info-tip-body">Automation files are managed in the Automations tab. Actions call a Starlark function with a context from the command palette, a hotkey or a PR row. Their settings declare a form whose submitted values reach ctx.settings. Mod means Ctrl or Cmd. Hook scripts register tool-progress, tool-header, inbox, chat-line and GitHub PR observation hooks. These hooks can call agent.set_badge / agent.clear_badge to update stored session badges. Enabled handlers run by priority (higher first, default 0), then filename, then registration order; the first matching handler for each hook wins, except chat line formatters and GitHub hooks, which all apply in that order. The list is shown in that order. Each script can register several kinds. Changes apply to future output and inbox deliveries; tool headers are recomputed for open sessions and visible session badges refresh.</div></details></div>
     <div class="parser-script-list" role="list" data-list></div>
     <button type="button" class="settings-action parser-script-new" data-new>＋ New script</button>
     <div class="field-note" role="status" data-note></div>
     <div class="parser-script-editor" data-editor hidden>
-      <label data-starter-label>Starter<select data-starter><option value="progress">Tool progress</option><option value="formatter">Inbox formatter</option><option value="chat">Chat line formatter · agent</option><option value="chat-user">Chat line formatter · user</option><option value="header">Tool header</option><option value="badges">Session badges</option><option value="github">GitHub PR events</option><option value="both">Progress and inbox formatter</option></select></label>
-      <div class="label-with-info"><label for="parser-script-name">Name</label><details class="info-tip"><summary aria-label="Script name and hook rules" title="Script name and hook rules">i</summary><div class="info-tip-body">Names use lowercase letters, digits, - or _ and end in .star. Register a progress or formatter hook. Inside a hook, use agent.set_badge / agent.clear_badge to update session badges. New scripts are enabled when saved.</div></details></div><input id="parser-script-name" data-name spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="make_progress.star">
+      <label data-starter-label>Starter<select data-starter><option value="action">Workflow action / hotkey</option><option value="progress">Tool progress</option><option value="formatter">Inbox formatter</option><option value="chat">Chat line formatter · agent</option><option value="chat-user">Chat line formatter · user</option><option value="header">Tool header</option><option value="badges">Session badges</option><option value="github">GitHub PR events</option><option value="both">Progress and inbox formatter</option></select></label>
+      <div class="label-with-info"><label for="parser-script-name">Name</label><details class="info-tip"><summary aria-label="Script name and hook rules" title="Script name and hook rules">i</summary><div class="info-tip-body">Names use lowercase letters, digits, - or _ and end in .star. Register an action or hook. Inside a hook, use agent.set_badge / agent.clear_badge to update session badges. New scripts are enabled when saved.</div></details></div><input id="parser-script-name" data-name spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="make_progress.star">
       <div class="field-note" data-editor-note></div>
       <label>Source<textarea data-source spellcheck="false" autocomplete="off" autocapitalize="off" rows="16"></textarea></label>
       <pre class="parser-script-error" role="alert" data-error hidden></pre>
@@ -115,7 +145,7 @@ export function setupParserScripts({$,api,el}){
   root.addEventListener('keydown',event=>{if(event.key==='Escape'&&!popover.hidden){event.preventDefault();event.stopPropagation();closePopover();trigger?.focus();}},true);
 
   function render(next){
-    scripts=next;closePopover();popover.remove();
+    scripts=next;document.dispatchEvent(new CustomEvent('scripts-changed',{detail:next}));closePopover();popover.remove();
     list.replaceChildren(...scripts.map(script=>{
       const row=el('div','parser-script');row.setAttribute('role','listitem');row.dataset.script=script.name;
       const label=el('span','parser-script-name',script.name);label.title=script.name;row.append(label);
@@ -135,7 +165,8 @@ export function setupParserScripts({$,api,el}){
         for(const hook of script.hooks){
           const item=el('li');
           // A formatter without text_pattern runs no regex and sees everything.
-          if(hook.hook==='github_trigger')item.textContent='Automation trigger · '+hook.trigger.name+' · '+hook.trigger.events.join(', ');
+          if(hook.hook==='action')item.textContent='Action · '+hook.action.label+' · '+hook.action.context+(hook.action.hotkey?' · '+hook.action.hotkey:'');
+          else if(hook.hook==='github_trigger')item.textContent='Automation trigger · '+hook.trigger.name+' · '+hook.trigger.events.join(', ');
           else if(hook.hook==='github')item.textContent=hook.events?'GitHub · '+hook.events.join(', '):'GitHub · all observations';
           else if(hook.pattern==null)item.textContent='Formatter · '+hook.message_type+' · '+(hook.message_type.startsWith('chat.')?'every line':'every message');
           else item.append(document.createTextNode(hook.hook==='progress'?'Tool progress · command: ':hook.hook==='tool_header'?'Tool header · title: ':'Formatter · '+hook.message_type+' · text: '),el('code','',hook.pattern));

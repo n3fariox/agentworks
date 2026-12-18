@@ -19,6 +19,8 @@ pub struct HookInfo {
     pub events: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<Json>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<Json>,
 }
 
 pub struct RegisteredScript {
@@ -99,6 +101,56 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
         badge_effect(eval, serde_json::json!({"op":"clear","id":id}))
     }
 
+    /// Register a function and the form used to parameterize each invocation.
+    fn register_action<'v>(
+        #[starlark(require = pos)] function: Value<'v>,
+        #[starlark(require = named)] name: &str,
+        #[starlark(require = named)] label: &str,
+        #[starlark(require = named, default = NoneOr::None)] settings: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = "session")] context: &str,
+        #[starlark(require = named, default = NoneOr::None)] hotkey: NoneOr<&str>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        anyhow::ensure!(
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            "invalid action name"
+        );
+        anyhow::ensure!(
+            !label.trim().is_empty() && label.len() <= 80,
+            "action label must be 1..=80 bytes"
+        );
+        anyhow::ensure!(
+            matches!(context, "session" | "pr"),
+            "action context must be session or pr"
+        );
+        let hotkey = hotkey.into_option();
+        if let Some(key) = hotkey {
+            let parts: Vec<_> = key.split('+').collect();
+            anyhow::ensure!(
+                parts.len() == 3
+                    && parts[0] == "Mod"
+                    && parts[1] == "Shift"
+                    && parts[2].len() == 1
+                    && parts[2].bytes().all(|b| b.is_ascii_uppercase()),
+                "hotkey must be Mod+Shift+<A-Z>"
+            );
+        }
+        let settings = settings
+            .into_option()
+            .map(|v| v.to_json_value())
+            .transpose()?
+            .unwrap_or_else(|| serde_json::json!({}));
+        super::action_form::validate_schema(&settings).map_err(anyhow::Error::msg)?;
+        let descriptor =
+            serde_json::json!({"name":name,"label":label,"context":context,"hotkey":hotkey,"settings":settings})
+                .to_string();
+        register(eval, function, "action", None, &descriptor, "", None)
+    }
+
     fn register_progress<'v>(
         #[starlark(require = pos)] function: Value<'v>,
         #[starlark(require = named)] command_pattern: &str,
@@ -174,10 +226,7 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
                 "invalid GitHub scope"
             );
         }
-        anyhow::ensure!(
-            !time_zone.is_empty() && time_zone.len() <= 256,
-            "invalid time_zone"
-        );
+        anyhow::ensure!(!time_zone.is_empty() && time_zone.len() <= 256, "invalid time_zone");
         anyhow::ensure!(matches!(missed, "skip" | "runOnce"), "missed must be skip or runOnce");
         let descriptor = serde_json::json!({"kind":"schedule","name":name,"host":host,"repo":repo,"account":account,
             "schedule":{"at":at,"timeZone":time_zone,"days":days.items,"missed":missed},
@@ -210,10 +259,12 @@ pub(super) fn registration_helpers(builder: &mut GlobalsBuilder) {
         );
         anyhow::ensure!(
             !events.items.is_empty()
-                && events
-                    .items
-                    .iter()
-                    .all(|s| { matches!(s.as_str(), "pr.assigned_to_me" | "pr.review_requested" | "pr.pushed" | "pr.commented") }),
+                && events.items.iter().all(|s| {
+                    matches!(
+                        s.as_str(),
+                        "pr.assigned_to_me" | "pr.review_requested" | "pr.pushed" | "pr.commented"
+                    )
+                }),
             "events must select one or more of pr.assigned_to_me, pr.review_requested, pr.pushed and pr.commented"
         );
         // Repeating an event selects it once, as it always has.
@@ -282,10 +333,11 @@ impl Engine {
     }
     fn compile_kind(&self, name: &str, source: &str, automation: bool) -> Result<Arc<RegisteredScript>, Diagnostic> {
         let script = self.compile_registrations(name, source)?;
-        if script
-            .handlers
-            .iter()
-            .any(|h| (h.capability == Capability::Workflow) != automation)
+        if (automation && script.hooks.iter().any(|h| h.hook == "action"))
+            || script
+                .handlers
+                .iter()
+                .any(|h| (h.capability == Capability::Workflow) != automation)
         {
             return Err(Diagnostic {
                 script: name.into(),
@@ -363,6 +415,7 @@ impl Engine {
             &self.chat_prelude,
             &self.github_prelude,
             &self.workflow_prelude,
+            &self.action_prelude,
         ];
         for load in ast.loads() {
             if !preludes.iter().any(|p| load.module_id == p.id) {
@@ -440,9 +493,23 @@ impl Engine {
                     format!("unknown message_type {message_type:?}; supported: inbox.peer, chat.agent, chat.user"),
                 ));
             }
+            if kind == "action" {
+                let action: Json =
+                    serde_json::from_str(label).map_err(|e| fail(DiagnosticKind::Install, e.to_string()))?;
+                if hooks
+                    .iter()
+                    .any(|h: &HookInfo| h.action.as_ref().is_some_and(|a| a["name"] == action["name"]))
+                {
+                    return Err(fail(
+                        DiagnosticKind::Install,
+                        "Action names must be unique within a file".into(),
+                    ));
+                }
+            }
             let events: Option<Vec<String>> = ListRef::from_value(row[5])
                 .map(|values| values.iter().map(|v| v.unpack_str().unwrap().to_owned()).collect());
             let capability = match kind {
+                "action" => Capability::Action,
                 "progress" => Capability::Parser,
                 "tool_header" => Capability::ToolHeader,
                 "github" => Capability::Github,
@@ -503,6 +570,11 @@ impl Engine {
                 text_pattern: regex.filter(|_| kind != "progress"),
                 message_type: (kind == "formatter").then(|| message_type.to_owned()),
                 github_events: events.clone(),
+                action: if kind == "action" {
+                    serde_json::from_str(label).ok()
+                } else {
+                    None
+                },
                 automation_trigger: if matches!(kind, "github_trigger" | "schedule_trigger") {
                     Some(
                         serde_json::from_str(label)
@@ -515,6 +587,7 @@ impl Engine {
             }));
             hooks.push(HookInfo {
                 hook: match kind {
+                    "action" => "action",
                     "progress" => "progress",
                     "tool_header" => "tool_header",
                     "github" => "github",
@@ -526,6 +599,11 @@ impl Engine {
                 message_type: (kind == "formatter").then(|| message_type.to_owned()),
                 display_name: (kind == "progress").then(|| label.to_owned()),
                 events,
+                action: if kind == "action" {
+                    serde_json::from_str(label).ok()
+                } else {
+                    None
+                },
                 trigger: if matches!(kind, "github_trigger" | "schedule_trigger") {
                     serde_json::from_str(label).ok()
                 } else {
@@ -534,5 +612,68 @@ impl Engine {
             });
         }
         Ok(RegisteredScript { handlers, hooks })
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+    const SOURCE: &str = r#"load("@agentworks//action.star", "ActionContext")
+def run(ctx: ActionContext) -> None:
+    session = ctx.create_session({"projectId": ctx.settings["project"]})
+    if ctx.pr != None:
+        ctx.attach_pr(session, ctx.pr)
+    ctx.queue_input(session, "Review")
+agent.register_action(run, name = "review", label = "Review", settings = {"project": {"type": "project", "label": "Project", "required": True}})
+"#;
+    #[test]
+    fn functions_receive_context_and_operation_results() {
+        let engine = Engine::new().unwrap();
+        let registered = engine.compile_registered("action.star", SOURCE).unwrap();
+        let handler = &registered.handlers[0];
+        assert_eq!(handler.capability, Capability::Action);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let output = calls.clone();
+        let ctx = serde_json::json!({"state":{},"settings":{"project":"p"},"project_id":"p","session":null,"pr":{"number":7}});
+        engine
+            .call_action(handler, &ctx, move |op, payload| {
+                output.lock().unwrap().push((op.to_owned(), payload));
+                Ok(serde_json::json!({"id":"created"}))
+            })
+            .unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            ["create_session", "attach_pr", "queue_input"]
+        );
+        assert_eq!(calls[1].1["sessionId"], "created");
+        assert!(
+            engine.call(handler, &ctx, &Json::Null).is_err(),
+            "host operations must be scoped to an explicit invocation"
+        );
+        assert!(engine.compile_automation("action.star", SOURCE).is_err());
+    }
+    #[test]
+    fn form_schemas_and_handler_signatures_are_validated() {
+        let engine = Engine::new().unwrap();
+        for source in [
+            SOURCE.replace("ctx: ActionContext", "ctx: str"),
+            SOURCE.replace("\"type\": \"project\"", "\"type\": \"unknown\""),
+            SOURCE.replace("\"required\": True", "\"required\": \"true\""),
+        ] {
+            assert!(engine.compile_registered("invalid.star", &source).is_err());
+        }
+        let form = serde_json::json!({"project":{"type":"project","label":"Project","required":true},"start":{"type":"boolean","label":"Start","default":false}});
+        assert_eq!(
+            super::super::action_form::parameters(&form, &serde_json::json!({"project":"p"})).unwrap()["start"],
+            false
+        );
+        assert!(super::super::action_form::parameters(&form, &serde_json::json!({})).is_err());
+        assert!(
+            super::super::action_form::parameters(&form, &serde_json::json!({"project":"p","start":"false"})).is_err()
+        );
+        assert!(
+            super::super::action_form::parameters(&form, &serde_json::json!({"project":"p","extra":true})).is_err()
+        );
     }
 }

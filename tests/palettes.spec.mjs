@@ -20,7 +20,7 @@ test.beforeAll(async()=>{
   await mkdir('.cache',{recursive:true});
   fixture=await mkdtemp(resolve('.cache/palettes-'));
   for(const dir of [alpha(),zeta(),omega()])await mkdir(dir,{recursive:true});
-  server=spawn(resolve('target/debug/agentworks'),[],{env:{...process.env,
+  server=spawn(resolve(process.env.AGENTWORKS_TEST_BIN||'target/debug/agentworks'),[],{env:{...process.env,
     AGENTWORKS_BIND:'127.0.0.1',AGENTWORKS_PORT:'4431',AGENTWORKS_ROOTS:fixture,
     AGENTWORKS_CATALOG_PATH:join(fixture,'catalog.json'),AGENTWORKS_DB_PATH:join(fixture,'sessions.sqlite3'),
     AGENTWORKS_DEMO_STATE_DIR:join(fixture,'demo'),AGENTWORKS_DEMO_ADDITIONAL_DIRECTORIES:'1'},stdio:['ignore','pipe','pipe']});
@@ -647,10 +647,15 @@ for(const mobile of [false,true])test(`GitHub settings opens directly from the c
   await page.addInitScript(id=>localStorage.setItem('agentworks-session',id),session.id);
   await page.goto(base);await expect(page.locator('#session-state')).toHaveText('Ready');
   await page.keyboard.press('Control+k');await page.locator('#palette-input').fill('github settings');
-  await page.locator('#palette-list [role=option]').filter({hasText:'GitHub settings'}).click();
+  await page.locator('#palette-list .palette-option-label').filter({hasText:/^GitHub settings$/}).click();
   await expect(page.locator('#palette-dialog')).toBeHidden();await expect(page.locator('#settings-dialog')).toBeVisible();
   await expect(page.locator('#settings-tab-github')).toHaveAttribute('aria-selected','true');
   await expect(page.locator('#settings-panel-github')).toBeVisible();
+  await page.locator('#dismiss-settings').click();
+  await page.keyboard.press('Control+k');await page.locator('#palette-input').fill('session github settings');
+  await page.locator('#palette-list .palette-option-label').filter({hasText:/^Session GitHub settings$/}).click();
+  await expect(page.locator('#palette-dialog')).toBeHidden();await expect(page.locator('#github-dialog')).toBeVisible();
+  await expect(page.locator('#settings-dialog')).toBeHidden();
   expect(await page.evaluate(()=>localStorage.getItem('agentworks-session'))).toBe(session.id);
 });
 
