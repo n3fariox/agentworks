@@ -1093,6 +1093,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let input_scheduler = tokio::spawn(input_queue::scheduler(app.clone()));
     tokio::spawn(automations::scheduler(app.clone()));
     tokio::spawn(github_tracking::scheduler(app.clone()));
+    tokio::spawn(scripting::actions::maintenance(app.clone()));
     agentworks_runtime::model_providers::install_key_store(Box::new(model_providers::VaultKeys(
         app.clone(),
     )));

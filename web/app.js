@@ -2676,7 +2676,7 @@ const actionForm=setupActionForm({api,el,storage:sessionStorage,uuid,
     await refreshSessions();
     if(result.status==='succeeded'){
       const created=result.operations?.filter(op=>op.kind==='create_session').at(-1)?.result;
-      if(created)selectSession(created);
+      if(created)selectSession(sessions.find(session=>session.id===created.id)||created);
       toast('Action completed.','success');
     }
   },

@@ -56,4 +56,5 @@ pub(crate) const SECRETS: &str = "CREATE TABLE IF NOT EXISTS secrets(id TEXT PRI
 
 pub(crate) const ACTION_RUNS: &str = "
 CREATE TABLE IF NOT EXISTS action_runs(request_id TEXT PRIMARY KEY,payload TEXT NOT NULL,result TEXT NOT NULL,created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS action_runs_by_created ON action_runs(created);
 ";

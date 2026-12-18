@@ -103,6 +103,26 @@ shows completed operations and session links. **Run again** after a failure is a
 new invocation. **Retry request** after a network error recovers the original
 invocation's result. An interrupted run requires inspection and a fresh invocation.
 
+Retry recovery is available for **seven days** from invocation issuance. IDs use
+`<Unix-milliseconds>:<nonce>`; the browser generates them automatically. Old IDs
+remain expired after their receipts are pruned and cannot start an action again.
+After expiry, the form reports that recovery is unavailable; inspecting previous
+sessions and clicking **Run again** explicitly creates a new invocation. A client
+clock more than five minutes ahead of the server is rejected.
+
+Receipts store a BLAKE3 digest of submitted inputs, operation kinds, session IDs,
+acknowledgement flags, and at most 2 KB of error diagnostics. The invocation form,
+PR snapshot, session metadata, and queued input result bodies are not retained.
+Diagnostics may quote script or server error text. Inline method calls still return
+full results to the running function. Receipt rows are bounded
+to 16 KB, with at most 1,000 rows and an 8 MiB data budget. Unfinished invocations
+reserve their maximum receipt size before effects run; completed ones release
+unused bytes. At capacity, new invocations are rejected before the handler runs,
+while existing receipts remain available for recovery. No retryable receipt is
+evicted to make space. Cleanup runs at startup, before admission, and hourly, so
+expired rows are removed within an hour while the service runs. These limits cover
+receipt data, rather than total SQLite file size or unrelated session storage.
+
 Use `context = "session"` (the default) for actions available throughout the app.
 Omit `hotkey` to use the palette and PR menu. Multiple actions may share a file;
 names must be unique within it. Action functions can coexist with presentation

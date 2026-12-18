@@ -225,6 +225,7 @@ impl Store {
             crate::schema::SECRETS,
             crate::schema::ACTION_RUNS
         ))?;
+        crate::action_receipts::initialize(connection)?;
         Ok(())
     }
     pub fn insert(

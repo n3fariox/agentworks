@@ -1,5 +1,6 @@
 //! Human-invoked Starlark functions. Application effects use existing validators.
 use crate::{ApiResult, App, Create, fail};
+use agentworks_database::action_receipts;
 use agentworks_starlark::engine::{Capability, action_form, content_hash};
 use axum::{
     Json,
@@ -38,6 +39,11 @@ pub async fn run(
         || input.request_id.chars().any(char::is_control)
     {
         return Err(bad("Supply an action request ID up to 100 bytes"));
+    }
+    if action_receipts::request_expired(&input.request_id).map_err(bad)? {
+        return Ok(Json(
+            json!({"status":"expired","operations":[],"error":"This action's seven-day recovery window expired. Inspect previous sessions before starting a new invocation."}),
+        ));
     }
     let engine = app.scripts.engine();
     let source = app
@@ -113,7 +119,8 @@ pub async fn run(
             }
             let result=runtime.block_on(dispatch(&dispatch_app,op,&args,project.as_deref())).map(|Json(value)|value).map_err(|(_,e)|e)?;
             let item=json!({"kind":op,"sessionId":if op=="create_session" { result["id"].clone() } else { args["sessionId"].clone() },"result":result});
-            completed.lock().unwrap().push(item);
+            let summary=action_receipts::compact(&json!({"status":"interrupted","operations":[item]})).map_err(|e|e.to_string())?;
+            completed.lock().unwrap().push(summary["operations"][0].clone());
             let partial=json!({"status":"interrupted","operations":*completed.lock().unwrap(),"error":"Action is running or was interrupted. Inspect completed operations before invoking it again."});
             dispatch_app.store.lock().unwrap().save_action_run(&request,&partial).map_err(|e|e.to_string())?;
             Ok(result)
@@ -125,7 +132,8 @@ pub async fn run(
         Err(e) => Some(e.to_string()),
     };
     let response = json!({"status":if error.is_some(){"failed"}else{"succeeded"},"error":error,"operations":*operations.lock().unwrap()});
-    app.store
+    let response = app
+        .store
         .lock()
         .unwrap()
         .save_action_run(&input.request_id, &response)
@@ -183,5 +191,16 @@ async fn dispatch(app: &App, op: &str, args: &Value, project: Option<&str>) -> A
             crate::input_queue::enqueue_locked(app, id, text, request, false)
         }
         _ => Err(bad("Unsupported action operation")),
+    }
+}
+
+/// Expired receipts are removed even when no more actions are invoked.
+pub async fn maintenance(app: App) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        interval.tick().await;
+        if let Err(error) = app.store.lock().unwrap().prune_action_runs() {
+            eprintln!("Action receipt cleanup failed: {error}");
+        }
     }
 }

@@ -65,6 +65,7 @@ pub(crate) fn content_hash(source: &str) -> String {
 }
 
 pub mod scripts;
+pub mod action_receipts;
 
 mod roles;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

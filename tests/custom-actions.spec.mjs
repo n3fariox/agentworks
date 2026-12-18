@@ -6,11 +6,13 @@ import {serverReady,stopChild} from './support/cleanup.mjs';
 import {ACTION_TEMPLATE} from '../web/parser-scripts.js';
 const base='http://127.0.0.1:4477';
 let fixture,server,project,hash,log='';
+const requestIds=new Map();
+const requestId=name=>{if(!requestIds.has(name))requestIds.set(name,Date.now()+':'+name);return requestIds.get(name);};
 async function api(path,body,method=body?'POST':'GET'){
   const response=await fetch(base+path,{method,headers:{Origin:base,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
   expect(response.ok,await response.clone().text()).toBe(true);return response.json();
 }
-const invoke=(requestId,settings={},extra={})=>api('/api/scripts/workflows.star/actions/draft/run',{requestId,hash,settings,projectId:project.id,...extra});
+const invoke=(name,settings={},extra={})=>api('/api/scripts/workflows.star/actions/draft/run',{requestId:requestId(name),hash,settings,projectId:project.id,...extra});
 test.beforeAll(async()=>{
   await mkdir('.cache',{recursive:true});fixture=await mkdtemp(resolve('.cache/custom-actions-'));
   execFileSync('git',['init','-q',fixture]);
@@ -52,7 +54,17 @@ test('palette and hotkey open an action form whose values reach its function',as
   await expect(page.getByRole('combobox',{name:'Project',exact:true})).toHaveValue(project.id);
   await page.keyboard.press('Escape');await page.locator('#new-session').focus();await page.keyboard.press('Control+Shift+Y');
   await expect(page.locator('#action-dialog')).toBeVisible();await page.locator('#action-field-title').fill('Custom form title');
-  await page.getByRole('button',{name:'Run action',exact:true}).click();await expect(page.locator('#action-dialog')).toBeHidden();
+  const ids=[];
+  await page.route('**/api/scripts/workflows.star/actions/draft/run',route=>{
+    const body=route.request().postDataJSON();ids.push(body.requestId);
+    if(ids.length===1)body.requestId=(Date.now()-8*24*60*60*1000)+':expired-browser';
+    return route.continue({postData:JSON.stringify(body)});
+  });
+  await page.getByRole('button',{name:'Run action',exact:true}).click();
+  await expect(page.locator('#action-dialog')).toContainText('recovery window expired');
+  expect((await api('/api/sessions')).some(s=>s.title==='Custom form title')).toBe(false);
+  await page.getByRole('button',{name:'Run again',exact:true}).click();await expect(page.locator('#action-dialog')).toBeHidden();
+  expect(ids).toHaveLength(2);expect(ids[1]).not.toBe(ids[0]);
   const created=(await api('/api/sessions')).find(s=>s.title==='Custom form title');expect(created.projectId).toBe(project.id);
   expect(errors).toEqual([]);
 });
@@ -74,21 +86,23 @@ test('invocations deduplicate completed and partial effects and validate form va
   const concurrent=await Promise.all([invoke('concurrent',{project:project.id,title:'Concurrent',start:false}),invoke('concurrent',{project:project.id,title:'Concurrent',start:false})]);
   expect(concurrent.every(r=>['succeeded','interrupted'].includes(r.status))).toBe(true);
   expect((await api('/api/sessions')).filter(s=>s.title==='Concurrent')).toHaveLength(1);
+  const expired=await api('/api/scripts/workflows.star/actions/draft/run',{requestId:(Date.now()-8*24*60*60*1000)+':expired',hash,settings:{project:project.id,title:'Must not run',start:false}});
+  expect(expired.status).toBe('expired');expect((await api('/api/sessions')).some(s=>s.title==='Must not run')).toBe(false);
   const settings={project:project.id,title:'Deduplicated',start:true};
-  const first=await invoke('dedupe',settings);expect(first.status).toBe('succeeded');expect(first.operations.map(o=>o.kind)).toEqual(['create_session','queue_input']);
+  const first=await invoke('dedupe',settings);expect(first.status).toBe('succeeded');expect(JSON.stringify(first)).not.toContain('Inspect the changes');expect(first.operations.map(o=>o.kind)).toEqual(['create_session','queue_input']);
   expect(await invoke('dedupe',settings)).toEqual(first);
-  const partialBody={requestId:'partial',hash,settings:{}};
+  const partialBody={requestId:requestId('partial'),hash,settings:{}};
   const partial=await api('/api/scripts/workflows.star/actions/partial/run',partialBody);expect(partial.status).toBe('failed');expect(partial.operations).toHaveLength(1);
   expect(await api('/api/scripts/workflows.star/actions/partial/run',partialBody)).toEqual(partial);
   expect((await api('/api/sessions')).filter(s=>s.title==='Deduplicated')).toHaveLength(1);
   expect((await api('/api/sessions')).filter(s=>s.title==='Partial')).toHaveLength(1);
-  const invalid=await fetch(base+'/api/scripts/workflows.star/actions/draft/run',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({requestId:'invalid',hash,settings:{project:project.id,start:'false'}})});expect(invalid.status).toBe(400);
+  const invalid=await fetch(base+'/api/scripts/workflows.star/actions/draft/run',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({requestId:requestId('invalid'),hash,settings:{project:project.id,start:'false'}})});expect(invalid.status).toBe(400);
 });
 
 test('disabled scripts contribute no actions and cannot be invoked',async({page})=>{
   await api('/api/scripts/workflows.star/enabled',{enabled:false},'PUT');
   try{
-    const disabled=await fetch(base+'/api/scripts/workflows.star/actions/draft/run',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({requestId:'disabled',hash,settings:{}})});expect(disabled.status).toBe(404);
+    const disabled=await fetch(base+'/api/scripts/workflows.star/actions/draft/run',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({requestId:requestId('disabled'),hash,settings:{}})});expect(disabled.status).toBe(404);
     await page.goto(base);await page.locator('#palette-open').click();await page.locator('#palette-input').fill('Draft work');await expect(page.locator('#palette-list')).not.toContainText('Draft work');
     await page.keyboard.press('Escape');await page.locator('#new-session').focus();await page.keyboard.press('Control+Shift+Y');await expect(page.locator('#action-dialog')).toBeHidden();
   }finally{await api('/api/scripts/workflows.star/enabled',{enabled:true},'PUT');}

@@ -208,7 +208,7 @@ export function setupActionForm({api,el,storage,getProjects,getProviders,getCont
       const input={hash:action.hash,settings,projectId:context.projectId||null,sessionId:context.sessionId||null,pr};
       const signature=JSON.stringify({script:action.script,name:action.name,...input});
       let pending;try{pending=JSON.parse(storage.getItem('agentworks-pending-action')||'null');}catch{}
-      if(pending?.signature!==signature)pending={signature,requestId:uuid()};
+      if(pending?.signature!==signature)pending={signature,requestId:Date.now()+':'+uuid()};
       storage.setItem('agentworks-pending-action',JSON.stringify(pending));
       busy=true;run.disabled=true;cancel.disabled=true;for(const {input} of controls.values())input.disabled=true;error.textContent='';results.replaceChildren();run.textContent='Running…';
       try{
@@ -224,7 +224,7 @@ export function setupActionForm({api,el,storage,getProjects,getProviders,getCont
           error.textContent=(result.error||'Action failed')+(count?` ${count} operations completed before it stopped. Inspect those results before running again.`:'');
           // An explicit next click is a new invocation; network failures keep the
           // old request ID so a lost response can be recovered without replay.
-          if(result.status==='failed')storage.removeItem('agentworks-pending-action');
+          if(['failed','expired'].includes(result.status))storage.removeItem('agentworks-pending-action');
           run.textContent=result.status==='interrupted'?'Invocation unfinished':'Run again';
           if(result.status==='interrupted')run.dataset.interrupted='true';
           await onComplete(result);
