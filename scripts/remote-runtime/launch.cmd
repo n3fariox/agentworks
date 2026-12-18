@@ -39,8 +39,16 @@ endlocal
 "%AGENTWORKS_WORKER%" %*
 exit /b %errorlevel%
 
+rem A batch file mise (a .cmd shim) needs `call`, or control never returns here
+rem and the exit code below is not ours to give. `call` expands %% in arguments
+rem again, so a program is run without it.
 :mise
+if /i "%AGENTWORKS_MISE:~-4%"==".cmd" goto mise_batch
+if /i "%AGENTWORKS_MISE:~-4%"==".bat" goto mise_batch
 "%AGENTWORKS_MISE%" -C "%AGENTWORKS_RUNTIME_DIR%" exec -- "%AGENTWORKS_WORKER%" %*
+exit /b %errorlevel%
+:mise_batch
+call "%AGENTWORKS_MISE%" -C "%AGENTWORKS_RUNTIME_DIR%" exec -- "%AGENTWORKS_WORKER%" %*
 exit /b %errorlevel%
 
 rem Follows AGENTWORKS_MISE_REAL through symlinks, without PowerShell: `dir /AL`

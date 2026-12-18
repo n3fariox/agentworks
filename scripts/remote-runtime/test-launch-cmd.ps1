@@ -193,6 +193,27 @@ Run-Case 'worker exit code propagates through mise' {
   param($e); $e.exit = '9'; Place-Mise $e.path ok | Out-Null
 } @{ exit = 9; stdout = @('mise=') } -Exact
 
+# A mise.cmd shim, as some installers put on PATH: it forwards to the real
+# program and ends with its exit code.
+$miseShim = { param($e)
+  New-Item -ItemType Directory -Force $e.path | Out-Null
+  Copy-Item $built (Join-Path $e.path 'real-mise.exe')
+  Set-Content -Path (Join-Path $e.path 'mise.cmd') -Encoding ASCII -Value (
+    "@echo off`r`n" +
+    "if ""%~1""==""--version"" exit /b 0`r`n" +
+    "echo shim=%~f0`r`n" +
+    "call ""%~dp0real-mise.exe"" %*`r`n" +
+    "exit /b`r`n")
+}
+
+Run-Case 'a mise.cmd shim on PATH is called and returns' {
+  param($e); & $miseShim $e
+} @{ exit = 0; stderrEmpty = $true; stdout = @('shim={case}\path\mise.cmd', 'args=agent|--stdio') }
+
+Run-Case 'worker exit code propagates through a mise.cmd shim' {
+  param($e); $e.exit = '5'; & $miseShim $e
+} @{ exit = 5; stdout = @('shim=', 'args=agent|--stdio') } -Exact
+
 Run-Case 'a worker that cannot start fails the launch' {
   param($e); Set-Content -Path $worker -Value 'not a program' -Encoding ASCII
 } @{ exit = 'nonzero'; notStdout = @('args=') }

@@ -204,7 +204,7 @@ installation uses platform folder names and `.exe` names, independent of ABI.
 Windows launcher, `scripts/remote-runtime/launch.cmd`, on a real Windows host.
 It runs the launcher against stub `mise.exe` and `agentworks.exe` binaries
 covering: a plain mise on PATH; a symlinked mise with an absolute or relative
-target, a chain of links, and a dangling link; no mise; an unrunnable mise; the
+target, a chain of links, and a dangling link; a `mise.cmd` shim; no mise; an unrunnable mise; the
 WinGet package-folder last resort; and worker exit codes. The symlink cases need
 an elevated session or Developer Mode and are skipped without one. It works
 in a scratch folder under the remote `AppData\Local\Temp`, removes it afterwards

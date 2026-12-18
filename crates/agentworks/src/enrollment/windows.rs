@@ -300,15 +300,25 @@ mod tests {
         }
         assert!(script.contains("\"%~1\\jdx.mise_*\""));
         assert!(script.contains("mise skipped"));
-        // Both ways of starting the worker report its exit code.
+        // Every way of starting the worker reports its exit code: directly,
+        // through a mise program, and through a mise batch file, which must be
+        // `call`ed or control would not come back for the exit.
         let starts: Vec<usize> = script
             .match_indices("\"%AGENTWORKS_WORKER%\" %*")
             .map(|(i, _)| i)
             .collect();
-        assert_eq!(starts.len(), 2);
-        for start in starts {
+        assert_eq!(starts.len(), 3);
+        for &start in &starts {
             let next = script[start..].lines().nth(1).unwrap().trim();
             assert_eq!(next, "exit /b %errorlevel%");
+        }
+        assert!(script.contains(
+            "call \"%AGENTWORKS_MISE%\" -C \"%AGENTWORKS_RUNTIME_DIR%\" exec -- \"%AGENTWORKS_WORKER%\" %*"
+        ));
+        for ext in [".cmd", ".bat"] {
+            assert!(script.contains(&format!(
+                "if /i \"%AGENTWORKS_MISE:~-4%\"==\"{ext}\" goto mise_batch"
+            )));
         }
     }
 
