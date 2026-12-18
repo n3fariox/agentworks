@@ -267,6 +267,27 @@ mod tests {
     }
 
     #[test]
+    fn launcher_resolves_mise_links_with_cmd_alone() {
+        let script = launcher();
+        assert!(
+            script
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("rem "))
+                .all(|l| !l.to_ascii_lowercase().contains("powershell"))
+        );
+        // PATH's first mise is followed through `dir /AL`'s `name [target]` lines.
+        assert!(script.contains("('where mise 2^>nul')"));
+        assert!(script.contains("dir /AL \"%AGENTWORKS_LINK_DIR%\""));
+        assert!(script.contains("findstr /I /L /C:\" %AGENTWORKS_LINK_NAME% [\""));
+        assert!(script.contains("call :probe \"%AGENTWORKS_MISE_REAL%\""));
+        // Relative targets are taken from the link's folder; hops are bounded.
+        assert!(
+            script.contains("set \"AGENTWORKS_TARGET=%AGENTWORKS_LINK_DIR%%AGENTWORKS_TARGET%\"")
+        );
+        assert!(script.contains("if %AGENTWORKS_HOPS% geq 8 exit /b 0"));
+    }
+
+    #[test]
     fn launcher_falls_back_when_mise_does_not_run() {
         let script = launcher();
         // Every mise is tried with --version before it is trusted.

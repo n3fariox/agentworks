@@ -6,18 +6,26 @@ for %%I in ("%~dp0.") do set "AGENTWORKS_RUNTIME_DIR=%%~fI"
 set "AGENTWORKS_WORKER=%AGENTWORKS_RUNTIME_DIR%\agentworks.exe"
 rem mise is optional: when present, agent CLIs it manages are on the worker's PATH.
 rem The mise that PATH names may not start: WinGet's Links\mise.exe is a symlink
-rem that fails under an OpenSSH logon. So every candidate must answer --version
-rem first, then WinGet's own package folders are tried, then no mise at all.
+rem that fails under an OpenSSH logon although its target runs. So the link is
+rem resolved, and whatever is used must answer --version first.
 set "AGENTWORKS_MISE="
+set "AGENTWORKS_MISE_PATH="
 set "AGENTWORKS_MISE_SKIPPED=no mise on PATH or in WinGet's package folders"
-where mise >nul 2>nul
-if errorlevel 1 goto fallback
-call :probe mise
+for /f "delims=" %%M in ('where mise 2^>nul') do if not defined AGENTWORKS_MISE_PATH set "AGENTWORKS_MISE_PATH=%%M"
+if not defined AGENTWORKS_MISE_PATH goto fallback
+set "AGENTWORKS_MISE_REAL=%AGENTWORKS_MISE_PATH%"
+call :resolve
+call :probe "%AGENTWORKS_MISE_REAL%"
 if defined AGENTWORKS_MISE goto mise
-for /f "delims=" %%M in ('where mise 2^>nul') do (
-  set "AGENTWORKS_MISE_SKIPPED=%%M does not run and WinGet's package folders have no mise that does"
-  goto fallback
-)
+if "%AGENTWORKS_MISE_REAL%"=="%AGENTWORKS_MISE_PATH%" goto unrunnable
+call :probe "%AGENTWORKS_MISE_PATH%"
+if defined AGENTWORKS_MISE goto mise
+set "AGENTWORKS_MISE_SKIPPED=%AGENTWORKS_MISE_PATH% (a link to %AGENTWORKS_MISE_REAL%) does not run and WinGet's package folders have no mise that does"
+goto fallback
+:unrunnable
+set "AGENTWORKS_MISE_SKIPPED=%AGENTWORKS_MISE_PATH% does not run and WinGet's package folders have no mise that does"
+
+rem Last resort: a WinGet install whose Links entry is missing or not on PATH.
 :fallback
 call :winget "%LOCALAPPDATA%\Microsoft\WinGet\Packages"
 if defined AGENTWORKS_MISE goto mise
@@ -34,6 +42,29 @@ exit /b %errorlevel%
 :mise
 "%AGENTWORKS_MISE%" -C "%AGENTWORKS_RUNTIME_DIR%" exec -- "%AGENTWORKS_WORKER%" %*
 exit /b %errorlevel%
+
+rem Follows AGENTWORKS_MISE_REAL through symlinks, without PowerShell: `dir /AL`
+rem lists a link as `<SYMLINK>  name [target]`. A relative target is relative
+rem to the link's folder. At most 8 hops, so a loop of links ends.
+:resolve
+set /a AGENTWORKS_HOPS=0
+:resolve_next
+if %AGENTWORKS_HOPS% geq 8 exit /b 0
+for %%L in ("%AGENTWORKS_MISE_REAL%") do (
+  set "AGENTWORKS_LINK_DIR=%%~dpL"
+  set "AGENTWORKS_LINK_NAME=%%~nxL"
+)
+set "AGENTWORKS_TARGET="
+for /f "tokens=1,* delims=[" %%A in ('dir /AL "%AGENTWORKS_LINK_DIR%" 2^>nul ^| findstr /I /L /C:" %AGENTWORKS_LINK_NAME% ["') do if not defined AGENTWORKS_TARGET set "AGENTWORKS_TARGET=%%B"
+if not defined AGENTWORKS_TARGET exit /b 0
+set "AGENTWORKS_TARGET=%AGENTWORKS_TARGET:~0,-1%"
+if "%AGENTWORKS_TARGET:~1,1%"==":" goto resolved
+if "%AGENTWORKS_TARGET:~0,1%"=="\" goto resolved
+set "AGENTWORKS_TARGET=%AGENTWORKS_LINK_DIR%%AGENTWORKS_TARGET%"
+:resolved
+for %%T in ("%AGENTWORKS_TARGET%") do set "AGENTWORKS_MISE_REAL=%%~fT"
+set /a AGENTWORKS_HOPS+=1
+goto resolve_next
 
 rem Uses the first WinGet install of mise under %1 that runs. The package folder
 rem name carries WinGet's source id, so it is matched rather than spelled out.

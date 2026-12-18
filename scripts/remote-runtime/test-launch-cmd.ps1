@@ -22,7 +22,8 @@ public static class Stub {
       if (args.Length == 1 && args[0] == "--version") { Console.WriteLine("stub mise"); return 0; }
       // mise -C <dir> exec -- <program> <args...>
       if (args.Length < 5 || args[0] != "-C" || args[2] != "exec" || args[3] != "--") { Console.Error.WriteLine("stub mise: unexpected " + string.Join(" ", args)); return 90; }
-      Console.WriteLine("mise=" + self);
+      // The path launch.cmd ran, which for a link differs from the file run.
+      Console.WriteLine("mise=" + Environment.GetCommandLineArgs()[0].Trim('"'));
       Console.WriteLine("mise-dir=" + args[1]);
       var start = new ProcessStartInfo(args[4], string.Join(" ", args.Skip(5).Select(Quote))) { UseShellExecute = false };
       var child = Process.Start(start);
@@ -57,10 +58,30 @@ function Place-Mise([string]$dir, [string]$kind) {
   $file
 }
 
+# Symlinks need an elevated session or Developer Mode; without them the link
+# cases are skipped, not failed.
+$probeLink = Join-Path $Scratch 'link-probe.exe'
+cmd /d /c "mklink ""$probeLink"" ""$built"" >nul 2>nul"
+$canLink = Test-Path $probeLink
+$skipped = 0
+# mklink stores a relative target as written, as WinGet-style links may.
+function Link-Mise([string]$dir, [string]$target) {
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $link = Join-Path $dir 'mise.exe'
+  cmd /d /c "mklink ""$link"" ""$target"" >nul"
+  if ($LASTEXITCODE) { throw "mklink $link failed" }
+  $link
+}
+
 function Run-Case {
-  param([string]$Name, [scriptblock]$Setup, [hashtable]$Expect, [string]$Arguments = 'agent --stdio', [switch]$Exact)
+  param([string]$Name, [scriptblock]$Setup, [hashtable]$Expect, [string]$Arguments = 'agent --stdio', [switch]$Exact, [switch]$Links)
+  if ($Links -and -not $canLink) { $script:skipped++; "skip $Name (this session cannot create symlinks)"; return }
   $case = Join-Path $Scratch ('case-' + $script:caseIndex); $script:caseIndex++
-  $c = @{ path = Join-Path $case 'path'; local = Join-Path $case 'local'; programs = Join-Path $case 'programs'; exit = '' }
+  # Expected text may name files in this case's folder as {case}.
+  $x = @{}
+  foreach ($k in $Expect.Keys) { $x[$k] = if ($Expect[$k] -is [array]) { @($Expect[$k] | ForEach-Object { $_.Replace('{case}', $case) }) } else { $Expect[$k] } }
+  $Expect = $x
+  $c = @{ case = $case; path = Join-Path $case 'path'; local = Join-Path $case 'local'; programs = Join-Path $case 'programs'; exit = '' }
   New-Item -ItemType Directory -Force $c.path, $c.local, $c.programs | Out-Null
   Copy-Item $built $worker -Force
   & $Setup $c
@@ -107,34 +128,62 @@ $wingetLocal = { param($e, $kind, $source = 'Microsoft.Winget.Source_8wekyb3d8bb
 $wingetMachine = { param($e, $kind)
   Place-Mise (Join-Path $e.programs 'WinGet\Packages\jdx.mise_Microsoft.Winget.Source_8wekyb3d8bbwe\mise\bin') $kind }
 
-Run-Case 'PATH mise that runs is used as before' {
+Run-Case 'plain PATH mise that runs is used by its full path' {
   param($e); Place-Mise $e.path ok | Out-Null; & $wingetLocal $e ok | Out-Null
 } @{ exit = 0; stderrEmpty = $true
-     stdout = @("mise=$(Join-Path $Scratch 'case-0\path\mise.exe')", "mise-dir=$runtime", 'args=agent|--stdio', "runtime-dir=$runtime") }
+     stdout = @('mise={case}\path\mise.exe', "mise-dir=$runtime", 'args=agent|--stdio', "runtime-dir=$runtime") }
+
+Run-Case 'symlinked PATH mise runs its absolute target' {
+  param($e); $real = Place-Mise (Join-Path $e.case 'real dir') ok; Link-Mise $e.path $real | Out-Null
+} @{ exit = 0; stderrEmpty = $true; stdout = @('mise={case}\real dir\mise.exe', 'args=agent|--stdio') } -Links
+
+Run-Case 'symlinked PATH mise runs its relative target' {
+  param($e); Place-Mise (Join-Path $e.case 'pkg\bin') ok | Out-Null; Link-Mise $e.path '..\pkg\bin\mise.exe' | Out-Null
+} @{ exit = 0; stderrEmpty = $true; stdout = @('mise={case}\pkg\bin\mise.exe') } -Links
+
+Run-Case 'a chain of links is followed to the program' {
+  param($e); $real = Place-Mise (Join-Path $e.case 'real') ok
+  $mid = Link-Mise (Join-Path $e.case 'mid') $real; Link-Mise $e.path $mid | Out-Null
+} @{ exit = 0; stderrEmpty = $true; stdout = @('mise={case}\real\mise.exe') } -Links
+
+Run-Case 'the right link is read among other links' {
+  param($e); $real = Place-Mise (Join-Path $e.case 'real') ok; $other = Place-Mise (Join-Path $e.case 'other') broken
+  cmd /d /c "mklink ""$(Join-Path $e.path 'not-mise.exe')"" ""$other"" >nul"
+  Link-Mise $e.path $real | Out-Null
+} @{ exit = 0; stderrEmpty = $true; stdout = @('mise={case}\real\mise.exe') } -Links
+
+Run-Case 'a link to an unrunnable mise runs the worker directly and says why' {
+  param($e); $real = Place-Mise (Join-Path $e.case 'real') broken; Link-Mise $e.path $real | Out-Null
+} @{ exit = 0; notStdout = @('mise='); stdout = @('args=agent|--stdio')
+     stderr = @("agentworks: mise skipped: {case}\path\mise.exe (a link to {case}\real\mise.exe) does not run and WinGet's package folders have no mise that does. Starting the worker without it.") } -Links
+
+Run-Case 'a dangling link runs the worker directly' {
+  param($e); Link-Mise $e.path (Join-Path $e.case 'gone\mise.exe') | Out-Null
+} @{ exit = 0; notStdout = @('mise='); stdout = @('args=agent|--stdio'); stderr = @('(a link to {case}\gone\mise.exe) does not run') } -Links
 
 Run-Case 'no mise anywhere runs the worker directly' {
   param($e)
 } @{ exit = 0; notStdout = @('mise='); stdout = @('args=agent|--stdio', "worker=$worker")
      stderr = @('agentworks: mise skipped: no mise on PATH or in WinGet''s package folders. Starting the worker without it.') }
 
-Run-Case 'broken PATH mise falls back to the per-user WinGet copy' {
+Run-Case 'unrunnable plain mise runs the worker directly and says why' {
+  param($e); Place-Mise $e.path broken | Out-Null
+} @{ exit = 0; notStdout = @('mise='); stdout = @('args=agent|--stdio')
+     stderr = @("agentworks: mise skipped: {case}\path\mise.exe does not run and WinGet's package folders have no mise that does. Starting the worker without it.") }
+
+Run-Case 'last resort: unrunnable PATH mise, per-user WinGet copy' {
   param($e); Place-Mise $e.path broken | Out-Null; & $wingetLocal $e ok 'Other.Source_x1' | Out-Null; & $wingetMachine $e ok | Out-Null
 } @{ exit = 0; stderrEmpty = $true
-     stdout = @("mise=$(Join-Path $Scratch 'case-2\local\Microsoft\WinGet\Packages\jdx.mise_Other.Source_x1\mise\bin\mise.exe')", 'args=agent|--stdio') }
+     stdout = @('mise={case}\local\Microsoft\WinGet\Packages\jdx.mise_Other.Source_x1\mise\bin\mise.exe', 'args=agent|--stdio') }
 
-Run-Case 'broken PATH mise falls back to the machine WinGet copy' {
+Run-Case 'last resort: machine WinGet copy' {
   param($e); Place-Mise $e.path broken | Out-Null; & $wingetLocal $e broken | Out-Null; & $wingetMachine $e ok | Out-Null
 } @{ exit = 0; stderrEmpty = $true
-     stdout = @("mise=$(Join-Path $Scratch 'case-3\programs\WinGet\Packages\jdx.mise_Microsoft.Winget.Source_8wekyb3d8bbwe\mise\bin\mise.exe')") }
+     stdout = @('mise={case}\programs\WinGet\Packages\jdx.mise_Microsoft.Winget.Source_8wekyb3d8bbwe\mise\bin\mise.exe') }
 
-Run-Case 'WinGet copy is found without mise on PATH' {
+Run-Case 'last resort: WinGet copy without mise on PATH' {
   param($e); & $wingetLocal $e ok | Out-Null
-} @{ exit = 0; stderrEmpty = $true; stdout = @('mise=', 'args=agent|--stdio') }
-
-Run-Case 'no runnable mise runs the worker directly and says why' {
-  param($e); Place-Mise $e.path broken | Out-Null; & $wingetLocal $e broken | Out-Null; & $wingetMachine $e broken | Out-Null
-} @{ exit = 0; notStdout = @('mise='); stdout = @('args=agent|--stdio')
-     stderr = @("agentworks: mise skipped: $(Join-Path $Scratch 'case-5\path\mise.exe') does not run and WinGet's package folders have no mise that does. Starting the worker without it.") }
+} @{ exit = 0; stderrEmpty = $true; stdout = @('mise={case}\local\', 'args=agent|--stdio') }
 
 Run-Case 'worker exit code propagates without mise' {
   param($e); $e.exit = '7'
@@ -153,5 +202,6 @@ Run-Case 'worker protocol probe passes through' {
 } @{ exit = 0; stdout = @('args=--worker-protocol') } -Arguments '--worker-protocol' -Exact
 
 Remove-Item -Recurse -Force $Scratch
+if ($skipped) { "$skipped symlink case(s) skipped." }
 if ($failures) { "$failures case(s) failed"; exit 1 }
 'All launch.cmd cases passed.'
